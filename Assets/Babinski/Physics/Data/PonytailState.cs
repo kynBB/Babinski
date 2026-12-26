@@ -1,0 +1,314 @@
+using System;
+using Babinski.Physics.Config;
+using Unity.Collections;
+using Unity.Mathematics;
+
+namespace Babinski.Physics.Data
+{
+    /// <summary>
+    /// Burst / Zero-GC 前提の SoA（Structure of Arrays）シミュレーション状態コンテナ。
+    /// Allocator.Persistent で一度だけ確保し、再利用・明示 Dispose を行う。
+    /// </summary>
+    public sealed class PonytailState : IDisposable
+    {
+        private const float StiffnessZeroThreshold = 1.0e-12f;
+        private const float MinInertia = 1.0e-10f;
+        private const float GoldenAngleRadians = 2.39996323f; // pi * (3 - sqrt(5))
+
+        public int RodCount { get; }
+        public int SegmentsPerRod { get; }
+        public int NodesPerRod { get; }
+        public int TotalNodeCount { get; }
+        public int TotalSegmentCount { get; }
+
+        /// <summary>現在の1セグメント自然長 l [m]。</summary>
+        public float SegmentLength { get; private set; }
+
+        /// <summary>1ロッドあたりの根元固定粒子（第0粒子）へ配分された質量 [kg]（総質量監査用）。</summary>
+        public float PinnedRootMassPerRod { get; private set; }
+
+        public bool IsCreated { get; private set; }
+
+        // 粒子配列（長さ: TotalNodeCount）
+        public NativeArray<float3> Positions;
+        public NativeArray<float3> PrevPositions;
+        public NativeArray<float3> Velocities;
+        public NativeArray<float> InvMasses;
+        public NativeArray<float> CollisionRadii;
+
+        // セグメント配列（長さ: TotalSegmentCount）
+        public NativeArray<quaternion> Orientations;
+        public NativeArray<quaternion> PrevOrientations;
+        public NativeArray<float3> AngularVelocities;
+        public NativeArray<float3> RestDarboux;
+        public NativeArray<float> InvInertias;
+        public NativeArray<float> BendCompliances;
+        public NativeArray<float> TwistCompliances;
+
+        // 制約ラグランジュ乗数配列（サブステップごとにゼロクリア）
+        public NativeArray<float3> LambdaStretchShear;
+        public NativeArray<float3> LambdaBendTwist;
+        public NativeArray<float> LambdaGrabPin;
+
+        // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
+        public NativeArray<float3> DefaultRodRootOffsets;
+
+        public PonytailState(in HairProfile rawProfile, Allocator allocator = Allocator.Persistent)
+        {
+            HairProfile profile = rawProfile.Sanitized();
+
+            RodCount = profile.RodCount;
+            SegmentsPerRod = profile.SegmentsPerRod;
+            NodesPerRod = SegmentsPerRod + 1;
+            TotalNodeCount = RodCount * NodesPerRod;
+            TotalSegmentCount = RodCount * SegmentsPerRod;
+
+            Positions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            PrevPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            Velocities = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            InvMasses = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            CollisionRadii = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+            Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            AngularVelocities = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            RestDarboux = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            InvInertias = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            BendCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            TwistCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+
+            LambdaStretchShear = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            LambdaBendTwist = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+
+            DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+
+            IsCreated = true;
+
+            ApplyProfileParameters(profile);
+            ResetPose(TieFrame.Identity);
+        }
+
+        public int GetNodeIndex(int rodIndex, int localNodeIndex)
+        {
+            return rodIndex * NodesPerRod + localNodeIndex;
+        }
+
+        public int GetSegmentIndex(int rodIndex, int localSegmentIndex)
+        {
+            return rodIndex * SegmentsPerRod + localSegmentIndex;
+        }
+
+        /// <summary>
+        /// 配列再確保ゼロで、長さ・質量テーパ・半径テーパ・剛性勾配コンプライアンス・既定根元オフセットを更新する。
+        /// </summary>
+        public void ApplyProfileParameters(in HairProfile rawProfile)
+        {
+            EnsureCreated();
+            HairProfile profile = rawProfile.Sanitized();
+
+            if (profile.RodCount != RodCount || profile.SegmentsPerRod != SegmentsPerRod)
+            {
+                throw new ArgumentException("RodCount and SegmentsPerRod cannot be changed without reallocating PonytailState.");
+            }
+
+            SegmentLength = profile.SegmentLength;
+            float rodMass = profile.EffectiveTotalMassKg / RodCount;
+
+            // 1ロッド内の線密度テーパ重み総和を計算（SI 質量保存）
+            float weightSum = 0.0f;
+            for (int seg = 0; seg < SegmentsPerRod; seg++)
+            {
+                float uCenter = (seg + 0.5f) / SegmentsPerRod;
+                weightSum += profile.EvaluateLinearMassWeight(uCenter);
+            }
+
+            float invWeightSum = 1.0f / math.max(1e-6f, weightSum);
+
+            // 第0粒子（固定端）へ配分される理論質量を記録
+            float firstSegMass = rodMass * profile.EvaluateLinearMassWeight(0.5f / SegmentsPerRod) * invWeightSum;
+            PinnedRootMassPerRod = 0.5f * firstSegMass;
+
+            // 結び目円盤上の決定論的フィボナッチ（Vogel）サンプリングで既定根元オフセットを生成
+            if (RodCount == 1)
+            {
+                DefaultRodRootOffsets[0] = float3.zero;
+            }
+            else
+            {
+                for (int r = 0; r < RodCount; r++)
+                {
+                    float frac = (r + 0.5f) / RodCount;
+                    float radius = profile.TieDiskRadiusMeters * math.sqrt(frac);
+                    float theta = r * GoldenAngleRadians;
+                    DefaultRodRootOffsets[r] = new float3(radius * math.cos(theta), radius * math.sin(theta), 0.0f);
+                }
+            }
+
+            for (int r = 0; r < RodCount; r++)
+            {
+                // 粒子配列（逆質量・反発半径）
+                for (int i = 0; i < NodesPerRod; i++)
+                {
+                    int nodeIdx = GetNodeIndex(r, i);
+                    float uNode = (float)i / SegmentsPerRod;
+                    CollisionRadii[nodeIdx] = profile.EvaluateCollisionRadius(uNode);
+
+                    if (i == 0)
+                    {
+                        // 第0粒子は Clamped Cantilever 固定端
+                        InvMasses[nodeIdx] = 0.0f;
+                        continue;
+                    }
+
+                    float nodeMass = 0.0f;
+                    float prevSegWeight = profile.EvaluateLinearMassWeight((i - 0.5f) / SegmentsPerRod);
+                    nodeMass += 0.5f * rodMass * (prevSegWeight * invWeightSum);
+
+                    if (i < SegmentsPerRod)
+                    {
+                        float nextSegWeight = profile.EvaluateLinearMassWeight((i + 0.5f) / SegmentsPerRod);
+                        nodeMass += 0.5f * rodMass * (nextSegWeight * invWeightSum);
+                    }
+
+                    InvMasses[nodeIdx] = 1.0f / math.max(1e-8f, nodeMass);
+                }
+
+                // セグメント配列（逆慣性・無応力曲率・Bend/Twist コンプライアンス）
+                for (int j = 0; j < SegmentsPerRod; j++)
+                {
+                    int segIdx = GetSegmentIndex(r, j);
+                    float uCenter = (j + 0.5f) / SegmentsPerRod;
+                    float segMass = rodMass * profile.EvaluateLinearMassWeight(uCenter) * invWeightSum;
+                    float segRadius = profile.EvaluateCollisionRadius(uCenter);
+
+                    // 細円柱ロッド要素の慣性スケール I = (1/12) * m * (l^2 + 3 * r^2)
+                    float inertia = (segMass / 12.0f) * (SegmentLength * SegmentLength + 3.0f * segRadius * segRadius);
+                    InvInertias[segIdx] = 1.0f / math.max(MinInertia, inertia);
+                    RestDarboux[segIdx] = profile.RestDarbouxCurvature;
+
+                    // Bend-Twist 制約はセグメント j と j+1 の接合点（弧長比 u = (j+1)/N）に定義される
+                    if (j < SegmentsPerRod - 1)
+                    {
+                        float uJoint = (float)(j + 1) / SegmentsPerRod;
+                        float ei = profile.EvaluateBendingStiffness(uJoint);
+                        float gj = ei * profile.TwistToBendRatio;
+
+                        BendCompliances[segIdx] = ei > StiffnessZeroThreshold
+                            ? SegmentLength / ei
+                            : float.PositiveInfinity;
+
+                        TwistCompliances[segIdx] = gj > StiffnessZeroThreshold
+                            ? SegmentLength / gj
+                            : float.PositiveInfinity;
+                    }
+                    else
+                    {
+                        BendCompliances[segIdx] = float.PositiveInfinity;
+                        TwistCompliances[segIdx] = float.PositiveInfinity;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 指定した TieFrame から無応力直線形状（結び目法線 +Z 方向）へ全ロッドを初期配置する。
+        /// </summary>
+        public void ResetPose(in TieFrame tieFrame, NativeArray<float3> customRootOffsets = default)
+        {
+            EnsureCreated();
+
+            quaternion rot = math.normalizesafe(tieFrame.Rotation);
+            float3 dir = math.mul(rot, new float3(0.0f, 0.0f, 1.0f));
+            bool useCustomOffsets = customRootOffsets.IsCreated;
+            if (useCustomOffsets && customRootOffsets.Length < RodCount)
+            {
+                throw new ArgumentException(
+                    $"customRootOffsets length ({customRootOffsets.Length}) must be at least RodCount ({RodCount}).",
+                    nameof(customRootOffsets));
+            }
+
+            for (int r = 0; r < RodCount; r++)
+            {
+                float3 localOffset = useCustomOffsets ? customRootOffsets[r] : DefaultRodRootOffsets[r];
+                float3 rootWorld = tieFrame.Position + math.mul(rot, localOffset);
+
+                for (int i = 0; i < NodesPerRod; i++)
+                {
+                    int nodeIdx = GetNodeIndex(r, i);
+                    float3 pos = rootWorld + dir * (i * SegmentLength);
+                    Positions[nodeIdx] = pos;
+                    PrevPositions[nodeIdx] = pos;
+                    Velocities[nodeIdx] = float3.zero;
+                }
+
+                for (int j = 0; j < SegmentsPerRod; j++)
+                {
+                    int segIdx = GetSegmentIndex(r, j);
+                    Orientations[segIdx] = rot;
+                    PrevOrientations[segIdx] = rot;
+                    AngularVelocities[segIdx] = float3.zero;
+                }
+            }
+
+            ClearLagrangeMultipliers();
+        }
+
+        /// <summary>
+        /// サブステップ開始時に全ラグランジュ乗数を Zero-GC でゼロクリアする。
+        /// </summary>
+        public void ClearLagrangeMultipliers()
+        {
+            EnsureCreated();
+
+            for (int i = 0; i < TotalSegmentCount; i++)
+            {
+                LambdaStretchShear[i] = float3.zero;
+                LambdaBendTwist[i] = float3.zero;
+            }
+
+            for (int i = 0; i < LambdaGrabPin.Length; i++)
+            {
+                LambdaGrabPin[i] = 0.0f;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (!IsCreated)
+            {
+                return;
+            }
+
+            if (Positions.IsCreated) Positions.Dispose();
+            if (PrevPositions.IsCreated) PrevPositions.Dispose();
+            if (Velocities.IsCreated) Velocities.Dispose();
+            if (InvMasses.IsCreated) InvMasses.Dispose();
+            if (CollisionRadii.IsCreated) CollisionRadii.Dispose();
+
+            if (Orientations.IsCreated) Orientations.Dispose();
+            if (PrevOrientations.IsCreated) PrevOrientations.Dispose();
+            if (AngularVelocities.IsCreated) AngularVelocities.Dispose();
+            if (RestDarboux.IsCreated) RestDarboux.Dispose();
+            if (InvInertias.IsCreated) InvInertias.Dispose();
+            if (BendCompliances.IsCreated) BendCompliances.Dispose();
+            if (TwistCompliances.IsCreated) TwistCompliances.Dispose();
+
+            if (LambdaStretchShear.IsCreated) LambdaStretchShear.Dispose();
+            if (LambdaBendTwist.IsCreated) LambdaBendTwist.Dispose();
+            if (LambdaGrabPin.IsCreated) LambdaGrabPin.Dispose();
+
+            if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
+
+            IsCreated = false;
+        }
+
+        private void EnsureCreated()
+        {
+            if (!IsCreated)
+            {
+                throw new ObjectDisposedException(nameof(PonytailState));
+            }
+        }
+    }
+}

@@ -1,0 +1,102 @@
+using Unity.Mathematics;
+
+namespace Babinski.Physics.Config
+{
+    /// <summary>
+    /// XPBD + Cosserat Rod ソルバの数値・減衰・空気抵抗・摩擦パラメータ（SI 単位系）。
+    /// </summary>
+    public struct SolverConfig
+    {
+        /// <summary>固定サブステップ刻み幅 dt [s]（既定: 1/960 s）。</summary>
+        public float FixedSubstepDt;
+
+        /// <summary>1フレームあたりの最大サブステップ数（スパイク時の発散防止）。</summary>
+        public int MaxSubstepsPerFrame;
+
+        /// <summary>1サブステップ内の制約射影反復回数（既定: 2）。</summary>
+        public int ConstraintIterations;
+
+        /// <summary>重力加速度 [m/s^2]（既定: (0, -9.81, 0)）。</summary>
+        public float3 Gravity;
+
+        /// <summary>根元固定端クォータニオン拘束の極小コンプライアンス。</summary>
+        public float RootOrientationCompliance;
+
+        /// <summary>Bend-Twist 制約内粘性減衰比 beta_bt [s]（既定: 0.004 s）。</summary>
+        public float ConstraintDampingBeta;
+
+        /// <summary>異方性空気抵抗（単位質量あたり：低速線形 [1/s]・高速二次 [1/m]）。</summary>
+        public float DragLinearNormal;
+        public float DragLinearTangent;
+        public float DragQuadNormal;
+        public float DragQuadTangent;
+
+        /// <summary>ボディ SDF に対する静止／動クーロン摩擦係数。</summary>
+        public float BodyStaticFriction;
+        public float BodyDynamicFriction;
+
+        /// <summary>ガイドロッド間の毛束摩擦係数。</summary>
+        public float HairFriction;
+
+        /// <summary>ガイドロッド間ソフト体積保存反発のコンプライアンス。</summary>
+        public float RodRepulsionCompliance;
+
+        /// <summary>異常発散防止用の速度・角速度上限クランプ [m/s], [rad/s]。</summary>
+        public float MaxLinearSpeed;
+        public float MaxAngularSpeed;
+
+        public static SolverConfig Default => new SolverConfig
+        {
+            FixedSubstepDt = 1.0f / 960.0f,
+            MaxSubstepsPerFrame = 32,
+            ConstraintIterations = 2,
+            Gravity = new float3(0.0f, -9.81f, 0.0f),
+            RootOrientationCompliance = 1.0e-5f,
+            ConstraintDampingBeta = 0.004f,
+            DragLinearNormal = 0.45f,
+            DragLinearTangent = 0.06f,
+            DragQuadNormal = 0.80f,
+            DragQuadTangent = 0.10f,
+            BodyStaticFriction = 0.45f,
+            BodyDynamicFriction = 0.30f,
+            HairFriction = 0.15f,
+            RodRepulsionCompliance = 5.0e-4f,
+            MaxLinearSpeed = 40.0f,
+            MaxAngularSpeed = 250.0f
+        };
+
+        /// <summary>根元姿勢拘束コンプライアンスの正の下限（極小値）。</summary>
+        public const float MinRootOrientationCompliance = 1.0e-7f;
+
+        /// <summary>
+        /// 安全な数値範囲へサニタイズしたコピーを返す。
+        /// </summary>
+        public SolverConfig Sanitized()
+        {
+            SolverConfig result = this;
+            result.FixedSubstepDt = math.clamp(result.FixedSubstepDt, 1.0f / 4800.0f, 1.0f / 60.0f);
+            result.MaxSubstepsPerFrame = math.max(1, result.MaxSubstepsPerFrame);
+            result.ConstraintIterations = math.max(1, result.ConstraintIterations);
+            if (!math.all(math.isfinite(result.Gravity)))
+            {
+                result.Gravity = Default.Gravity;
+            }
+
+            result.RootOrientationCompliance = math.isfinite(result.RootOrientationCompliance)
+                ? math.max(MinRootOrientationCompliance, result.RootOrientationCompliance)
+                : Default.RootOrientationCompliance;
+            result.ConstraintDampingBeta = math.max(0.0f, result.ConstraintDampingBeta);
+            result.DragLinearNormal = math.max(0.0f, result.DragLinearNormal);
+            result.DragLinearTangent = math.max(0.0f, result.DragLinearTangent);
+            result.DragQuadNormal = math.max(0.0f, result.DragQuadNormal);
+            result.DragQuadTangent = math.max(0.0f, result.DragQuadTangent);
+            result.BodyStaticFriction = math.max(0.0f, result.BodyStaticFriction);
+            result.BodyDynamicFriction = math.clamp(result.BodyDynamicFriction, 0.0f, result.BodyStaticFriction);
+            result.HairFriction = math.max(0.0f, result.HairFriction);
+            result.RodRepulsionCompliance = math.max(0.0f, result.RodRepulsionCompliance);
+            result.MaxLinearSpeed = math.max(1.0f, result.MaxLinearSpeed);
+            result.MaxAngularSpeed = math.max(1.0f, result.MaxAngularSpeed);
+            return result;
+        }
+    }
+}
