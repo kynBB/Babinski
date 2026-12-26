@@ -360,6 +360,128 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
+        public void Stage2GrabPin_PrepareResetsLambdaAcrossDeactivateReactivateAndClearsStaleTelemetry()
+        {
+            HairProfile profile = PhysicsKpiMeasurer.CreateSingleRepresentativeRodProfile(HairProfile.Default);
+            SolverConfig config = SolverConfig.Default;
+            float dt = config.FixedSubstepDt;
+            float dtSq = dt * dt;
+            float invDtSq = 1.0f / dtSq;
+
+            using var state = new PonytailState(profile, Allocator.Temp);
+            int tipNode = profile.SegmentsPerRod;
+            int tipIdx = state.GetNodeIndex(0, tipNode);
+            float w = state.InvMasses[tipIdx];
+            Assert.Greater(w, 0.0f);
+
+            const float compliance = 1.0e-3f;
+            const float maxTension = 1.5f;
+            float alphaTilde = compliance * invDtSq;
+
+            // 1. 過大な引っ張りで張力上限を超過させ、LambdaGrabPin[0] に破断時 λ（-maxTension * dt^2）を蓄積させる
+            float3 tipStart = state.Positions[tipIdx];
+            Stage2Input slipGrab = Stage2Input.Empty;
+            slipGrab.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = tipStart + new float3(0.50f, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, slipGrab);
+            Stage2Constraints.ProjectGrabPins(state, slipGrab, dt);
+
+            Assert.AreEqual(1, state.GrabPinSlipped[0]);
+            Assert.AreEqual(maxTension * dtSq, math.abs(state.LambdaGrabPin[0]), 1e-10f);
+            Assert.AreEqual(maxTension, state.GrabPinTensionsNewtons[0], 1e-4f);
+
+            // 2. ClearLagrangeMultipliers を呼ばずに PrepareGrabPinsForSubstep 単体で非アクティブ化しても、
+            //    LambdaGrabPin / GrabPinSlipped / GrabPinTensionsNewtons が確実に 0 リセットされること
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, Stage2Input.Empty);
+
+            Assert.AreEqual(0.0f, state.LambdaGrabPin[0], 1e-12f, "Deactivating a grab pin must clear LambdaGrabPin.");
+            Assert.AreEqual(0, state.GrabPinSlipped[0], "Deactivating a grab pin must clear GrabPinSlipped.");
+            Assert.AreEqual(0.0f, state.GrabPinTensionsNewtons[0], 1e-6f, "Deactivating a grab pin must clear GrabPinTensionsNewtons.");
+
+            // 3. 同一スロットを小さな変位で再アクティブ化した際、前回 λ が残留せず張力が 0 から厳密に積み上がること
+            float3 posBeforeReactivate = state.Positions[tipIdx];
+            const float gentleOffset = 0.002f;
+            float expectedLambda = -gentleOffset / (w + alphaTilde);
+            float expectedTension = math.abs(expectedLambda) * invDtSq;
+            Assert.Greater(expectedTension, 0.01f);
+            Assert.Less(expectedTension, maxTension * 0.5f);
+
+            Stage2Input gentleReactivate = Stage2Input.Empty;
+            gentleReactivate.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = posBeforeReactivate + new float3(gentleOffset, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, gentleReactivate);
+            Stage2Constraints.ProjectGrabPins(state, gentleReactivate, dt);
+
+            Assert.AreEqual(0, state.GrabPinSlipped[0], "Reactivated gentle grab must not slip from stale lambda.");
+            Assert.AreEqual(expectedLambda, state.LambdaGrabPin[0], 1e-10f, "Reactivated grab pin must accumulate lambda from 0.");
+            Assert.AreEqual(expectedTension, state.GrabPinTensionsNewtons[0], 1e-4f, "Reactivated grab pin tension must build from 0.");
+
+            // 4. 次サブステップで早期 continue 経路（dist <= DistanceEpsilon および無効 NodeIndex）を通っても
+            //    前回サブステップの張力テレメトリが stale 残留せず 0 N になること
+            Stage2Input zeroDistGrab = Stage2Input.Empty;
+            zeroDistGrab.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = state.Positions[tipIdx],
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, zeroDistGrab);
+            Stage2Constraints.ProjectGrabPins(state, zeroDistGrab, dt);
+            Assert.AreEqual(0.0f, state.LambdaGrabPin[0], 1e-12f);
+            Assert.AreEqual(0.0f, state.GrabPinTensionsNewtons[0], 1e-6f, "Zero-distance early continue must not retain stale tension.");
+
+            // 一度張力を発生させた後、無効ターゲット（NodeIndex=0）へ切り替えて早期 continue を踏む
+            Stage2Input freshGentle = Stage2Input.Empty;
+            freshGentle.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = state.Positions[tipIdx] + new float3(gentleOffset, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, freshGentle);
+            Stage2Constraints.ProjectGrabPins(state, freshGentle, dt);
+            Assert.Greater(state.GrabPinTensionsNewtons[0], 0.0f);
+
+            Stage2Input invalidNodeGrab = Stage2Input.Empty;
+            invalidNodeGrab.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = 0,
+                TargetWorldPos = state.Positions[tipIdx] + new float3(0.05f, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.ProjectGrabPins(state, invalidNodeGrab, dt);
+            Assert.AreEqual(0.0f, state.LambdaGrabPin[0], 1e-12f);
+            Assert.AreEqual(0.0f, state.GrabPinTensionsNewtons[0], 1e-6f, "Invalid-node early continue must clear stale tension.");
+        }
+
+        [Test]
         public void Stage2DynamicSphere_PushesAndPartsHairStrandsWithoutPenetration()
         {
             HairProfile profile = HairProfile.Default;

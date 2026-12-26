@@ -14,7 +14,14 @@ namespace Babinski.Physics.Constraints
         private const float DistanceEpsilon = 1.0e-7f;
 
         /// <summary>
-        /// サブステップ開始時に、非アクティブ化された掴みピンのすり抜けフラグと張力テレメトリをクリアする。
+        /// サブステップ開始時に掴みピン制約の内部状態を初期化する。
+        /// 標準的な XPBD 運用（PonytailState.ClearLagrangeMultipliers と同方針）に従い、
+        /// サブステップ間の warm start は行わず全スロットの LambdaGrabPin を毎サブステップ 0 リセットする。
+        /// これにより、張力 F = |lambda| / dt^2 が常に現サブステップの拘束違反のみに対応し、
+        /// 非アクティブ化→再アクティブ化時の残留 λ による即すり抜け・過大補正を防ぐ。
+        /// また、非アクティブピンはすり抜けフラグと張力テレメトリを 0 クリアし、
+        /// 未すり抜けのアクティブピンも張力テレメトリを 0 クリアして早期 continue 時の stale 値を防ぐ
+        /// （すり抜け済みのアクティブピンは解放されるまで破断時のクランプ済み張力を保持する）。
         /// </summary>
         public static void PrepareGrabPinsForSubstep(PonytailState state, in Stage2Input stage2Input)
         {
@@ -22,10 +29,16 @@ namespace Babinski.Physics.Constraints
 
             for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
             {
+                state.LambdaGrabPin[p] = 0.0f;
+
                 bool active = p < count && stage2Input.GetGrabPin(p).Active;
                 if (!active)
                 {
                     state.GrabPinSlipped[p] = 0;
+                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                }
+                else if (state.GrabPinSlipped[p] == 0)
+                {
                     state.GrabPinTensionsNewtons[p] = 0.0f;
                 }
             }
@@ -38,7 +51,7 @@ namespace Babinski.Physics.Constraints
         public static void ProjectGrabPins(PonytailState state, in Stage2Input stage2Input, float dt)
         {
             int count = math.clamp(stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
-            if (count <= 0)
+            if (count <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
                 return;
             }
@@ -49,7 +62,14 @@ namespace Babinski.Physics.Constraints
             for (int p = 0; p < count; p++)
             {
                 GrabPinInput pin = stage2Input.GetGrabPin(p);
-                if (!pin.Active || state.GrabPinSlipped[p] != 0)
+                if (!pin.Active)
+                {
+                    state.LambdaGrabPin[p] = 0.0f;
+                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    continue;
+                }
+
+                if (state.GrabPinSlipped[p] != 0)
                 {
                     continue;
                 }
@@ -57,6 +77,8 @@ namespace Babinski.Physics.Constraints
                 if (pin.RodIndex < 0 || pin.RodIndex >= state.RodCount ||
                     pin.NodeIndex <= 0 || pin.NodeIndex >= state.NodesPerRod)
                 {
+                    state.LambdaGrabPin[p] = 0.0f;
+                    state.GrabPinTensionsNewtons[p] = 0.0f;
                     continue;
                 }
 
@@ -64,14 +86,24 @@ namespace Babinski.Physics.Constraints
                 float w = state.InvMasses[nodeIdx];
                 if (w <= 0.0f)
                 {
+                    state.LambdaGrabPin[p] = 0.0f;
+                    state.GrabPinTensionsNewtons[p] = 0.0f;
                     continue;
                 }
 
                 float3 x = state.Positions[nodeIdx];
                 float3 diff = x - pin.TargetWorldPos;
                 float dist = math.length(diff);
-                if (dist <= DistanceEpsilon || !math.isfinite(dist))
+                if (!math.isfinite(dist))
                 {
+                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    continue;
+                }
+
+                if (dist <= DistanceEpsilon)
+                {
+                    // 同サブステップの前反復で収束済みならその累積張力を維持し、初回から目標一致なら 0 N を反映する
+                    state.GrabPinTensionsNewtons[p] = math.abs(state.LambdaGrabPin[p]) * invDtSq;
                     continue;
                 }
 
@@ -80,6 +112,7 @@ namespace Babinski.Physics.Constraints
                 float denom = w + alphaTilde;
                 if (denom <= 1.0e-20f)
                 {
+                    state.GrabPinTensionsNewtons[p] = math.abs(state.LambdaGrabPin[p]) * invDtSq;
                     continue;
                 }
 
