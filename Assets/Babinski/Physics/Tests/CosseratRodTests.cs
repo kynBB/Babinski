@@ -221,7 +221,7 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
-        public void PonytailSolver_ZeroStiffnessRootAllowsFreePivotWithoutNaN()
+        public void PonytailSolver_ZeroStiffnessKeepsRootClampedWhileChainDropsWithoutNaN()
         {
             HairProfile chainProfile = HairProfile.Default;
             chainProfile.RodCount = 1;
@@ -230,21 +230,55 @@ namespace Babinski.Physics.Tests
             chainProfile.BendingStiffnessRoot = 0.0f;
             chainProfile.BendingStiffnessTip = 0.0f;
 
+            // 既定の RootOrientationCompliance（極小値）を維持したまま曲げ剛性のみゼロにする
             SolverConfig config = SolverConfig.Default;
-            config.DragLinearNormal = 0.0f;
-            config.DragLinearTangent = 0.0f;
-            config.DragQuadNormal = 0.0f;
-            config.DragQuadTangent = 0.0f;
-
-            // TieFrame は水平 (+Z) のままでも、剛性ゼロなら第0セグメントは固定されず真下へ振り落ちる
             TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
             using var solver = new PonytailSolver(chainProfile, config, tie, Allocator.Temp);
 
-            solver.StepSubsteps(480, config.FixedSubstepDt, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+            solver.StepSubsteps(1440, config.FixedSubstepDt, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
             AssertAllFinite(solver.State);
 
+            // 第0粒子は TieFrame 根元へ完全固定され続ける
+            float3 rootPos = solver.State.Positions[solver.State.GetNodeIndex(0, 0)];
+            AssertFloat3Close(tie.Position, rootPos, 1e-6f);
+
+            // 根元姿勢拘束は曲げ剛性と独立のため、曲げ剛性ゼロでも第0セグメント姿勢は TieFrame（+Z）に拘束され続ける
             float3 d3Root = CosseratMath.Director3(solver.State.Orientations[solver.State.GetSegmentIndex(0, 0)]);
-            Assert.Less(d3Root.y, -0.25f, "Zero-stiffness chain must pivot freely downward at root rather than clamping to +Z.");
+            Assert.Greater(d3Root.z, 0.95f, "Root orientation constraint must keep segment 0 clamped to TieFrame +Z even when bending stiffness is zero.");
+
+            // 第1セグメント以降の鎖は曲げ剛性ゼロのため重力で下方向へ垂れ下がる
+            float3 d3Next = CosseratMath.Director3(solver.State.Orientations[solver.State.GetSegmentIndex(0, 1)]);
+            Assert.Less(d3Next.y, -0.50f, "Segments beyond the clamped root should drop downward under gravity when bending stiffness is zero.");
+
+            float3 tipPos = solver.State.Positions[solver.State.GetNodeIndex(0, chainProfile.SegmentsPerRod)];
+            Assert.Less(tipPos.y, rootPos.y - 0.25f, "Zero-stiffness chain tip should droop significantly below the root.");
+        }
+
+        [Test]
+        public void PonytailSolver_InfiniteRootOrientationComplianceExplicitlyAllowsFreePivotWithoutNaN()
+        {
+            HairProfile chainProfile = HairProfile.Default;
+            chainProfile.RodCount = 1;
+            chainProfile.SegmentsPerRod = 20;
+            chainProfile.MassTipRatio = 1.0f;
+            chainProfile.BendingStiffnessRoot = 0.0f;
+            chainProfile.BendingStiffnessTip = 0.0f;
+
+            // 根元姿勢拘束のコンプライアンスを明示的に PositiveInfinity とした場合のみ自由ヒンジ化する
+            SolverConfig config = SolverConfig.Default;
+            config.RootOrientationCompliance = float.PositiveInfinity;
+
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            using var solver = new PonytailSolver(chainProfile, config, tie, Allocator.Temp);
+
+            solver.StepSubsteps(1440, config.FixedSubstepDt, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+            AssertAllFinite(solver.State);
+
+            float3 rootPos = solver.State.Positions[solver.State.GetNodeIndex(0, 0)];
+            AssertFloat3Close(tie.Position, rootPos, 1e-6f);
+
+            float3 d3Root = CosseratMath.Director3(solver.State.Orientations[solver.State.GetSegmentIndex(0, 0)]);
+            Assert.Less(d3Root.y, -0.50f, "Explicitly disabling root orientation compliance with +Infinity must allow segment 0 to pivot freely downward.");
         }
 
         [Test]
