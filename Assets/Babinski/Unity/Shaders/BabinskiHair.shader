@@ -62,6 +62,7 @@ Shader "Babinski/URP/HairRibbon"
         StructuredBuffer<RibbonPointGpu> _BabinskiRibbonPoints;
         uint _BabinskiPointsPerStrand;
         uint _BabinskiSegmentsPerStrand;
+        uint _BabinskiStrandStartOffset;
         uint _BabinskiActiveStrandCount;
 
         // グローバル検証フラグ（Shader.SetGlobalFloat("_BabinskiSilhouetteMode", 1.0) で即座に白黒シルエット化）
@@ -141,9 +142,9 @@ Shader "Babinski/URP/HairRibbon"
             uint vertsPerStrand = segs * 6u;
 
             // インスタンス描画（1インスタンス=1ストランド）と単一プロシージャル描画の両方へ透過対応
-            uint rawStrandIdx = instanceID + (vertexID / vertsPerStrand);
-            uint maxStrandIdx = max(_BabinskiActiveStrandCount, 1u) - 1u;
-            uint strandIdx = min(rawStrandIdx, maxStrandIdx);
+            uint rawLocalIdx = instanceID + (vertexID / vertsPerStrand);
+            uint maxLocalIdx = max(_BabinskiActiveStrandCount, 1u) - 1u;
+            uint strandIdx = _BabinskiStrandStartOffset + min(rawLocalIdx, maxLocalIdx);
 
             uint localVert = vertexID % vertsPerStrand;
             uint segIdx = min(localVert / 6u, segs - 1u);

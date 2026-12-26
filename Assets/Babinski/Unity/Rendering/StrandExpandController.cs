@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Babinski.Physics.Character;
 using Babinski.Physics.Data;
 using Babinski.Unity.Harness;
 using Unity.Collections;
@@ -31,6 +32,7 @@ namespace Babinski.Unity.Rendering
         private static readonly int StrandSeedsId = Shader.PropertyToID("_StrandSeeds");
         private static readonly int RibbonPointsId = Shader.PropertyToID("_RibbonPoints");
 
+        private static readonly int StrandStartOffsetId = Shader.PropertyToID("_StrandStartOffset");
         private static readonly int ActiveStrandCountId = Shader.PropertyToID("_ActiveStrandCount");
         private static readonly int GuideRodCountId = Shader.PropertyToID("_GuideRodCount");
         private static readonly int GuideNodesPerRodId = Shader.PropertyToID("_GuideNodesPerRod");
@@ -51,6 +53,7 @@ namespace Babinski.Unity.Rendering
         [Header("References")]
         [SerializeField] private PonytailSimulationRunner _runner;
         [SerializeField] private ComputeShader _expandComputeShader;
+        [SerializeField] private ScalpBaseHairController _baseHairController;
 
         [Header("Strand Capacity & Resolution (Allocated Once)")]
         [Range(MinActiveStrands, MaxSupportedStrands)]
@@ -95,7 +98,9 @@ namespace Babinski.Unity.Rendering
         private int _expandKernel = -1;
         private int _allocatedGuideNodeCount;
         private int _allocatedRodCount;
+        private int _allocatedBaseGuideCount;
         private int _allocatedNodesPerRod;
+        private int _allocatedBaseStrandCount;
         private int _allocatedMaxStrands;
         private int _allocatedPointsPerStrand;
         private float _allocatedFlyawayRatio;
@@ -105,11 +110,15 @@ namespace Babinski.Unity.Rendering
 
         public PonytailSimulationRunner Runner => _runner;
         public ComputeShader ExpandComputeShader => _expandComputeShader;
+        public ScalpBaseHairController BaseHairController => _baseHairController;
         public GraphicsBuffer GuideNodeBuffer => _guideNodeBuffer;
         public GraphicsBuffer StrandSeedBuffer => _strandSeedBuffer;
         public GraphicsBuffer RibbonPointBuffer => _ribbonPointBuffer;
 
         public int MaxStrandCount => _allocatedMaxStrands > 0 ? _allocatedMaxStrands : math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
+        public int BaseHairStrandCount => (_baseHairController != null && _baseHairController.EnableBaseHair && _allocatedBaseGuideCount > 0) ? _allocatedBaseStrandCount : 0;
+        public int StrandStartOffset => BaseHairStrandCount > 0 ? 0 : _allocatedBaseStrandCount;
+        public int TotalRenderedStrandCount => BaseHairStrandCount + ActiveStrandCount;
         public int SegmentsPerStrand => math.clamp(_segmentsPerStrand, MinSegmentsPerStrand, MaxSegmentsPerStrand);
         public int PointsPerStrand => SegmentsPerStrand + 1;
         public Bounds WorldBounds => _worldBounds;
@@ -125,7 +134,15 @@ namespace Babinski.Unity.Rendering
         public int ActiveStrandCount
         {
             get => math.clamp(_activeStrandCount, MinActiveStrands, MaxStrandCount);
-            set => _activeStrandCount = math.clamp(value, MinActiveStrands, MaxStrandCount);
+            set
+            {
+                int clamped = math.clamp(value, MinActiveStrands, MaxStrandCount);
+                _activeStrandCount = clamped;
+                if (_runner != null)
+                {
+                    _runner.TieDiskRadiusMeters = HairTieGeometry.ComputeBundleDiskRadiusMeters(clamped);
+                }
+            }
         }
 
         /// <summary>
@@ -163,13 +180,21 @@ namespace Babinski.Unity.Rendering
             set => _baseRibbonWidthMeters = math.clamp(value, 0.0004f, 0.0040f);
         }
 
-        public void Configure(PonytailSimulationRunner runner, ComputeShader expandComputeShader = null)
+        public void Configure(
+            PonytailSimulationRunner runner,
+            ComputeShader expandComputeShader = null,
+            ScalpBaseHairController baseHairController = null)
         {
             _runner = runner;
             if (expandComputeShader != null)
             {
                 _expandComputeShader = expandComputeShader;
                 _expandKernel = -1;
+            }
+
+            if (baseHairController != null)
+            {
+                _baseHairController = baseHairController;
             }
         }
 
@@ -178,6 +203,11 @@ namespace Babinski.Unity.Rendering
             if (_runner == null)
             {
                 _runner = GetComponent<PonytailSimulationRunner>();
+            }
+
+            if (_baseHairController == null)
+            {
+                _baseHairController = GetComponent<ScalpBaseHairController>();
             }
 
             SanitizeSerializedParameters();
@@ -211,7 +241,13 @@ namespace Babinski.Unity.Rendering
             }
 
             PonytailState state = _runner.State;
-            if (!EnsureBuffersAllocated(state))
+            int baseGuideCount = 0;
+            if (_baseHairController != null)
+            {
+                baseGuideCount = _baseHairController.EnsureGuideCurvesUpToDate(state.NodesPerRod, ActiveStrandCount);
+            }
+
+            if (!EnsureBuffersAllocated(state, baseGuideCount))
             {
                 _hasValidOutput = false;
                 return false;
@@ -222,30 +258,36 @@ namespace Babinski.Unity.Rendering
                 _expandKernel = _expandComputeShader.FindKernel(ExpandKernelName);
             }
 
-            UploadGuideNodesZeroGc(state);
-            UpdateWorldBounds(state);
-            DispatchCompute(state);
+            UploadGuideNodesAndUpdateBoundsZeroGc(state, baseGuideCount);
+            DispatchCompute(state, baseGuideCount);
 
             _hasValidOutput = true;
             return true;
         }
 
-        private bool EnsureBuffersAllocated(PonytailState state)
+        private bool EnsureBuffersAllocated(PonytailState state, int baseGuideCount)
         {
-            int targetGuideNodes = state.TotalNodeCount;
             int targetRodCount = state.RodCount;
+            int targetBaseGuideCount = math.max(0, baseGuideCount);
             int targetNodesPerRod = state.NodesPerRod;
+            int targetGuideNodes = (targetRodCount + targetBaseGuideCount) * targetNodesPerRod;
+            int targetBaseStrands = (_baseHairController != null && targetBaseGuideCount > 0)
+                ? _baseHairController.ConfiguredBaseHairStrandCount
+                : 0;
             int targetMaxStrands = math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
+            int targetTotalStrandCapacity = targetBaseStrands + targetMaxStrands;
             int targetPointsPerStrand = PointsPerStrand;
             float targetFlyaway = math.clamp(_flyawayRatio, 0.03f, 0.06f);
 
             bool guideLayoutChanged = _guideNodeBuffer == null || !_guideNodeBuffer.IsValid() ||
                                       _allocatedGuideNodeCount != targetGuideNodes ||
                                       _allocatedRodCount != targetRodCount ||
+                                      _allocatedBaseGuideCount != targetBaseGuideCount ||
                                       _allocatedNodesPerRod != targetNodesPerRod;
 
             bool strandCapacityChanged = _strandSeedBuffer == null || !_strandSeedBuffer.IsValid() ||
                                          _ribbonPointBuffer == null || !_ribbonPointBuffer.IsValid() ||
+                                         _allocatedBaseStrandCount != targetBaseStrands ||
                                          _allocatedMaxStrands != targetMaxStrands ||
                                          _allocatedPointsPerStrand != targetPointsPerStrand;
 
@@ -274,6 +316,7 @@ namespace Babinski.Unity.Rendering
                 _guideNodeStaging = new NativeArray<GuideNodeGpu>(targetGuideNodes, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
                 _allocatedGuideNodeCount = targetGuideNodes;
                 _allocatedRodCount = targetRodCount;
+                _allocatedBaseGuideCount = targetBaseGuideCount;
                 _allocatedNodesPerRod = targetNodesPerRod;
                 _bufferReallocationCount++;
             }
@@ -292,12 +335,13 @@ namespace Babinski.Unity.Rendering
                     _ribbonPointBuffer = null;
                 }
 
-                _strandSeedBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, targetMaxStrands, StrandSeedGpu.StrideBytes);
+                _strandSeedBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, targetTotalStrandCapacity, StrandSeedGpu.StrideBytes);
                 _ribbonPointBuffer = new GraphicsBuffer(
                     GraphicsBuffer.Target.Structured,
-                    targetMaxStrands * targetPointsPerStrand,
+                    targetTotalStrandCapacity * targetPointsPerStrand,
                     RibbonPointGpu.StrideBytes);
 
+                _allocatedBaseStrandCount = targetBaseStrands;
                 _allocatedMaxStrands = targetMaxStrands;
                 _allocatedPointsPerStrand = targetPointsPerStrand;
                 _activeStrandCount = math.clamp(_activeStrandCount, MinActiveStrands, _allocatedMaxStrands);
@@ -307,16 +351,29 @@ namespace Babinski.Unity.Rendering
             if (seedContentChanged)
             {
                 NativeArray<StrandSeedGpu> tempSeeds = new NativeArray<StrandSeedGpu>(
-                    _allocatedMaxStrands,
+                    _allocatedBaseStrandCount + _allocatedMaxStrands,
                     Allocator.Temp,
                     NativeArrayOptions.UninitializedMemory);
                 try
                 {
-                    StrandSeedGenerator.GeneratePonytailSeeds(
+                    if (_allocatedBaseStrandCount > 0 && _baseHairController != null)
+                    {
+                        StrandSeedGenerator.GenerateScalpBaseSeeds(
+                            tempSeeds,
+                            0,
+                            _allocatedBaseStrandCount,
+                            state.RodCount,
+                            _baseHairController.GetActiveScalpSamples());
+                    }
+
+                    StrandSeedGenerator.GeneratePonytailSeedsSlice(
                         tempSeeds,
+                        _allocatedBaseStrandCount,
+                        _allocatedMaxStrands,
                         state.RodCount,
                         state.DefaultRodRootOffsets,
                         targetFlyaway);
+
                     _strandSeedBuffer.SetData(tempSeeds);
                     _allocatedFlyawayRatio = targetFlyaway;
                 }
@@ -329,11 +386,14 @@ namespace Babinski.Unity.Rendering
             return true;
         }
 
-        private void UploadGuideNodesZeroGc(PonytailState state)
+        private void UploadGuideNodesAndUpdateBoundsZeroGc(PonytailState state, int baseGuideCount)
         {
             int rodCount = state.RodCount;
             int nodesPerRod = state.NodesPerRod;
             int segsPerRod = state.SegmentsPerRod;
+
+            float3 minPos = new float3(float.PositiveInfinity);
+            float3 maxPos = new float3(float.NegativeInfinity);
 
             for (int r = 0; r < rodCount; r++)
             {
@@ -358,34 +418,59 @@ namespace Babinski.Unity.Rendering
                         nodeRot = math.normalizesafe(new quaternion(qPrev.value + qNextVal));
                     }
 
+                    float3 p = state.Positions[nodeIdx];
                     _guideNodeStaging[nodeIdx] = new GuideNodeGpu
                     {
-                        Position = state.Positions[nodeIdx],
+                        Position = p,
                         Radius = state.CollisionRadii[nodeIdx],
                         Rotation = nodeRot.value
                     };
+
+                    minPos = math.min(minPos, p);
+                    maxPos = math.max(maxPos, p);
                 }
             }
 
-            _guideNodeBuffer.SetData(_guideNodeStaging, 0, 0, state.TotalNodeCount);
+            int totalGuideNodes = state.TotalNodeCount;
+            if (baseGuideCount > 0 && _baseHairController != null && _baseHairController.HasValidCurves)
+            {
+                _baseHairController.WriteWorldGuideNodesZeroGc(
+                    _guideNodeStaging,
+                    state.TotalNodeCount,
+                    ref minPos,
+                    ref maxPos);
+                totalGuideNodes += baseGuideCount * nodesPerRod;
+            }
+
+            _guideNodeBuffer.SetData(_guideNodeStaging, 0, 0, totalGuideNodes);
+
+            float margin = math.max(0.08f, state.MaxCollisionRadius * _bundleRadiusScale * 2.5f + _waveAmplitudeMeters * 4.0f);
+            float3 center = 0.5f * (minPos + maxPos);
+            float3 size = (maxPos - minPos) + new float3(margin * 2.0f);
+            _worldBounds = new Bounds(
+                new Vector3(center.x, center.y, center.z),
+                new Vector3(size.x, size.y, size.z));
         }
 
-        private void DispatchCompute(PonytailState state)
+        private void DispatchCompute(PonytailState state, int baseGuideCount)
         {
-            int activeStrands = ActiveStrandCount;
+            int activePonytailStrands = ActiveStrandCount;
+            int startOffset = StrandStartOffset;
+            int dispatchStrands = TotalRenderedStrandCount;
             int segs = SegmentsPerStrand;
             int pts = PointsPerStrand;
             float wetness = Wetness;
 
             // 毛量スライダーに応じてリボン幅を緩やかに補正し、2,000〜12,000 本の視認性を両立
-            float widthDensityScale = math.clamp(math.sqrt(8000.0f / math.max(1, activeStrands)), 0.84f, 1.45f);
+            float widthDensityScale = math.clamp(math.sqrt(8000.0f / math.max(1, activePonytailStrands)), 0.84f, 1.45f);
 
             _expandComputeShader.SetBuffer(_expandKernel, GuideNodesId, _guideNodeBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, StrandSeedsId, _strandSeedBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, RibbonPointsId, _ribbonPointBuffer);
 
-            _expandComputeShader.SetInt(ActiveStrandCountId, activeStrands);
-            _expandComputeShader.SetInt(GuideRodCountId, state.RodCount);
+            _expandComputeShader.SetInt(StrandStartOffsetId, startOffset);
+            _expandComputeShader.SetInt(ActiveStrandCountId, dispatchStrands);
+            _expandComputeShader.SetInt(GuideRodCountId, state.RodCount + baseGuideCount);
             _expandComputeShader.SetInt(GuideNodesPerRodId, state.NodesPerRod);
             _expandComputeShader.SetInt(SegmentsPerStrandId, segs);
             _expandComputeShader.SetInt(PointsPerStrandId, pts);
@@ -401,29 +486,8 @@ namespace Babinski.Unity.Rendering
             _expandComputeShader.SetFloat(TipWidthRatioId, _tipWidthRatio);
             _expandComputeShader.SetFloat(WidthDensityScaleId, widthDensityScale);
 
-            int groupsX = (activeStrands + ThreadGroupSizeX - 1) / ThreadGroupSizeX;
+            int groupsX = (dispatchStrands + ThreadGroupSizeX - 1) / ThreadGroupSizeX;
             _expandComputeShader.Dispatch(_expandKernel, groupsX, 1, 1);
-        }
-
-        private void UpdateWorldBounds(PonytailState state)
-        {
-            float3 minPos = new float3(float.PositiveInfinity);
-            float3 maxPos = new float3(float.NegativeInfinity);
-
-            int totalNodes = state.TotalNodeCount;
-            for (int i = 0; i < totalNodes; i++)
-            {
-                float3 p = state.Positions[i];
-                minPos = math.min(minPos, p);
-                maxPos = math.max(maxPos, p);
-            }
-
-            float margin = math.max(0.08f, state.MaxCollisionRadius * _bundleRadiusScale * 2.5f + _waveAmplitudeMeters * 4.0f);
-            float3 center = 0.5f * (minPos + maxPos);
-            float3 size = (maxPos - minPos) + new float3(margin * 2.0f);
-            _worldBounds = new Bounds(
-                new Vector3(center.x, center.y, center.z),
-                new Vector3(size.x, size.y, size.z));
         }
 
         private void SanitizeSerializedParameters()
@@ -470,7 +534,9 @@ namespace Babinski.Unity.Rendering
 
             _allocatedGuideNodeCount = 0;
             _allocatedRodCount = 0;
+            _allocatedBaseGuideCount = 0;
             _allocatedNodesPerRod = 0;
+            _allocatedBaseStrandCount = 0;
             _allocatedMaxStrands = 0;
             _allocatedPointsPerStrand = 0;
             _hasValidOutput = false;

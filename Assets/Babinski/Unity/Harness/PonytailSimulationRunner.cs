@@ -63,6 +63,8 @@ namespace Babinski.Unity.Harness
         [SerializeField] private float _stiffnessScale = 1.0f;
         [Range(0.0f, 1.0f)]
         [SerializeField] private float _wetness = 0.0f;
+        [Range(0.005f, 0.025f)]
+        [SerializeField] private float _tieDiskRadiusMeters = 0.0111f;
 
         [Header("Collision & Wind")]
         [SerializeField] private bool _enableBodySdf = true;
@@ -182,6 +184,20 @@ namespace Babinski.Unity.Harness
                 if (math.abs(clamped - _wetness) > 1e-5f)
                 {
                     _wetness = clamped;
+                    ApplyRuntimeProfile();
+                }
+            }
+        }
+
+        public float TieDiskRadiusMeters
+        {
+            get => _tieDiskRadiusMeters;
+            set
+            {
+                float clamped = math.clamp(value, 0.005f, 0.025f);
+                if (math.abs(clamped - _tieDiskRadiusMeters) > 1e-4f)
+                {
+                    _tieDiskRadiusMeters = clamped;
                     ApplyRuntimeProfile();
                 }
             }
@@ -551,12 +567,19 @@ namespace Babinski.Unity.Harness
 
             if (_isPaused && !runSingleSubstep && !runSingleFrame)
             {
-                // 一時停止中でも結び目高さスライダー変更が静止画上で反映されるように最新 SDF のみ更新
+                // 一時停止中でも結び目高さスライダー変更時にベース髪・ヘアゴム・ガイドロッド根元が破綻なく連動するように更新
                 PrepareHumanoidPoseBeforePhysics(_motionTime, 0.0f);
+                MotionFrameSample prevPaused = _currMotionSample;
                 _currMotionSample = EvaluateCurrentPose(_motionTime, captureFreshBonePose: true);
                 if (_hasBonePoseSnapshot)
                 {
                     _prevBonePose = _currBonePose;
+                }
+
+                if (math.distancesq(prevPaused.TieFrame.Position, _currMotionSample.TieFrame.Position) > 1e-8f)
+                {
+                    RigidShiftRodsToMatchTieFrame(prevPaused.TieFrame, _currMotionSample.TieFrame);
+                    _prevMotionSample = _currMotionSample;
                 }
 
                 _lastBodySdfRigPair = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
@@ -708,6 +731,33 @@ namespace Babinski.Unity.Harness
             }
         }
 
+        private void RigidShiftRodsToMatchTieFrame(in TieFrame fromTie, in TieFrame toTie)
+        {
+            if (_solver == null || _solver.IsDisposed)
+            {
+                return;
+            }
+
+            PonytailState state = _solver.State;
+            quaternion invFrom = math.conjugate(math.normalizesafe(fromTie.Rotation));
+            quaternion deltaRot = math.normalizesafe(math.mul(toTie.Rotation, invFrom));
+
+            for (int i = 0; i < state.TotalNodeCount; i++)
+            {
+                float3 rel = state.Positions[i] - fromTie.Position;
+                float3 nextPos = toTie.Position + math.mul(deltaRot, rel);
+                state.Positions[i] = nextPos;
+                state.PrevPositions[i] = nextPos;
+            }
+
+            for (int j = 0; j < state.TotalSegmentCount; j++)
+            {
+                quaternion nextQ = math.normalizesafe(math.mul(deltaRot, state.Orientations[j]));
+                state.Orientations[j] = nextQ;
+                state.PrevOrientations[j] = nextQ;
+            }
+        }
+
         private HairProfile BuildHairProfile()
         {
             HairProfile profile = HairProfile.Default;
@@ -721,6 +771,7 @@ namespace Babinski.Unity.Harness
 
             profile.StiffnessScale = math.clamp(_stiffnessScale, 0.2f, 3.0f);
             profile.Wetness = math.clamp(_wetness, 0.0f, 1.0f);
+            profile.TieDiskRadiusMeters = math.clamp(_tieDiskRadiusMeters, 0.005f, 0.025f);
             return profile;
         }
 

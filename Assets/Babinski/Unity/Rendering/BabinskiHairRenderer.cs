@@ -24,6 +24,7 @@ namespace Babinski.Unity.Rendering
         private static readonly int RibbonPointsId = Shader.PropertyToID("_BabinskiRibbonPoints");
         private static readonly int PointsPerStrandId = Shader.PropertyToID("_BabinskiPointsPerStrand");
         private static readonly int SegmentsPerStrandId = Shader.PropertyToID("_BabinskiSegmentsPerStrand");
+        private static readonly int StrandStartOffsetId = Shader.PropertyToID("_BabinskiStrandStartOffset");
         private static readonly int ActiveStrandCountId = Shader.PropertyToID("_BabinskiActiveStrandCount");
 
         private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
@@ -246,7 +247,8 @@ namespace Babinski.Unity.Rendering
                 return;
             }
 
-            int activeStrands = _expandController.ActiveStrandCount;
+            int strandStartOffset = _expandController.StrandStartOffset;
+            int activeStrands = _expandController.TotalRenderedStrandCount;
             int segs = _expandController.SegmentsPerStrand;
             int ptsPerStrand = _expandController.PointsPerStrand;
             if (activeStrands <= 0 || segs <= 0)
@@ -268,6 +270,7 @@ namespace Babinski.Unity.Rendering
             _propertyBlock.SetBuffer(RibbonPointsId, ribbonBuffer);
             _propertyBlock.SetInt(PointsPerStrandId, ptsPerStrand);
             _propertyBlock.SetInt(SegmentsPerStrandId, segs);
+            _propertyBlock.SetInt(StrandStartOffsetId, strandStartOffset);
             _propertyBlock.SetInt(ActiveStrandCountId, activeStrands);
             _propertyBlock.SetFloat(WetnessId, Wetness);
 
