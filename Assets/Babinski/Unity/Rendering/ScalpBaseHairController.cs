@@ -82,10 +82,10 @@ namespace Babinski.Unity.Rendering
         }
 
         /// <summary>
-        /// 結び目高さ・頭部形状・節点数に変化があった場合のみ頭部ローカルの集束カーブを再生成する。
-        /// 設計書（docs/phase2_rendering_spec.md 第4章）に従い、毛量変更（activePonytailStrands）では再計算しない。
+        /// 結び目高さ・頭部形状・節点数・明示的 dirty フラグに変化があった場合のみ頭部ローカルの集束カーブを再生成する。
+        /// 設計書（docs/phase2_rendering_spec.md 第4章）に従い、毛量変更では再計算しない。
         /// </summary>
-        public int EnsureGuideCurvesUpToDate(int nodesPerCurve, int activePonytailStrands = 8000)
+        public int EnsureGuideCurvesUpToDate(int nodesPerCurve)
         {
             if (!_enableBaseHair)
             {

@@ -9,6 +9,37 @@ using UnityEngine;
 namespace Babinski.Unity.Rendering
 {
     /// <summary>
+    /// 共通シード／リボンバッファにおけるベース髪・ポニーテール本体のディスパッチ範囲および単一描画範囲。
+    /// シードおよびリボンバッファの配置は [0, allocatedBase) がベース髪、[allocatedBase, allocatedBase + maxStrands) が
+    /// ポニーテール本体で固定される。
+    /// </summary>
+    public readonly struct StrandDispatchLayout
+    {
+        public readonly int BaseHairDispatchOffset;
+        public readonly int BaseHairDispatchCount;
+        public readonly int PonytailDispatchOffset;
+        public readonly int PonytailDispatchCount;
+        public readonly int RenderStartOffset;
+        public readonly int RenderStrandCount;
+
+        public StrandDispatchLayout(
+            int baseHairDispatchOffset,
+            int baseHairDispatchCount,
+            int ponytailDispatchOffset,
+            int ponytailDispatchCount,
+            int renderStartOffset,
+            int renderStrandCount)
+        {
+            BaseHairDispatchOffset = baseHairDispatchOffset;
+            BaseHairDispatchCount = baseHairDispatchCount;
+            PonytailDispatchOffset = ponytailDispatchOffset;
+            PonytailDispatchCount = ponytailDispatchCount;
+            RenderStartOffset = renderStartOffset;
+            RenderStrandCount = renderStrandCount;
+        }
+    }
+
+    /// <summary>
     /// CPU 物理層（PonytailSimulationRunner / PonytailState）から GPU へガイドロッドを転送し、
     /// StrandExpand.compute をディスパッチして高密度リボン頂点バッファ（RibbonPointGpu）を生成するコントローラ。
     ///
@@ -116,9 +147,65 @@ namespace Babinski.Unity.Rendering
         public GraphicsBuffer RibbonPointBuffer => _ribbonPointBuffer;
 
         public int MaxStrandCount => _allocatedMaxStrands > 0 ? _allocatedMaxStrands : math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
+
+        /// <summary>現在有効な頭頂部ベース髪ストランド本数（バッファ先頭 [0, BaseHairStrandCount) を占有）。</summary>
         public int BaseHairStrandCount => (_baseHairController != null && _baseHairController.EnableBaseHair && _allocatedBaseGuideCount > 0) ? _allocatedBaseStrandCount : 0;
-        public int StrandStartOffset => BaseHairStrandCount > 0 ? 0 : _allocatedBaseStrandCount;
+
+        /// <summary>
+        /// 共通シード／リボンバッファにおけるポニーテール本体の固定開始オフセット。
+        /// シード配置は [0, _allocatedBaseStrandCount) がベース髪、[_allocatedBaseStrandCount, +MaxStrandCount) がポニーテールで固定のため、
+        /// ベース髪の有効・無効によらず常に _allocatedBaseStrandCount を返す。
+        /// </summary>
+        public int StrandStartOffset => _allocatedBaseStrandCount;
+
+        /// <summary>
+        /// BabinskiHairRenderer が単一ドローコールで連続描画するストランド領域の開始オフセット。
+        /// ベース髪有効時は [0, BaseHairStrandCount + ActiveStrandCount) を一括描画するため 0、
+        /// 無効時はポニーテール領域 [StrandStartOffset, StrandStartOffset + ActiveStrandCount) のみ描画するため StrandStartOffset を返す。
+        /// </summary>
+        public int RenderStrandStartOffset => BaseHairStrandCount > 0 ? 0 : _allocatedBaseStrandCount;
+
         public int TotalRenderedStrandCount => BaseHairStrandCount + ActiveStrandCount;
+
+        /// <summary>
+        /// 確保済みベース髪本数・ガイド数・有効状態・毛量から、ベース髪／ポニーテールの各ディスパッチ範囲と
+        /// 単一ドローコール描画範囲を決定論的に算出する（純粋関数・Zero-GC）。
+        /// </summary>
+        public static StrandDispatchLayout ComputeDispatchLayout(
+            int allocatedBaseStrandCount,
+            int allocatedBaseGuideCount,
+            bool baseHairEnabled,
+            int activePonytailStrands,
+            int maxPonytailStrands)
+        {
+            int safeAllocatedBase = math.max(0, allocatedBaseStrandCount);
+            int safeMaxPonytail = math.max(0, maxPonytailStrands);
+            int safeActivePonytail = math.clamp(activePonytailStrands, 0, safeMaxPonytail);
+            int activeBase = (baseHairEnabled && allocatedBaseGuideCount > 0) ? safeAllocatedBase : 0;
+
+            int ponytailStartOffset = safeAllocatedBase;
+            int renderStartOffset = activeBase > 0 ? 0 : ponytailStartOffset;
+            int renderStrandCount = activeBase + safeActivePonytail;
+
+            return new StrandDispatchLayout(
+                baseHairDispatchOffset: 0,
+                baseHairDispatchCount: activeBase,
+                ponytailDispatchOffset: ponytailStartOffset,
+                ponytailDispatchCount: safeActivePonytail,
+                renderStartOffset: renderStartOffset,
+                renderStrandCount: renderStrandCount);
+        }
+
+        public StrandDispatchLayout GetCurrentDispatchLayout()
+        {
+            return ComputeDispatchLayout(
+                _allocatedBaseStrandCount,
+                _allocatedBaseGuideCount,
+                _baseHairController != null && _baseHairController.EnableBaseHair,
+                ActiveStrandCount,
+                MaxStrandCount);
+        }
+
         public int SegmentsPerStrand => math.clamp(_segmentsPerStrand, MinSegmentsPerStrand, MaxSegmentsPerStrand);
         public int PointsPerStrand => SegmentsPerStrand + 1;
         public Bounds WorldBounds => _worldBounds;
@@ -244,7 +331,7 @@ namespace Babinski.Unity.Rendering
             int baseGuideCount = 0;
             if (_baseHairController != null)
             {
-                baseGuideCount = _baseHairController.EnsureGuideCurvesUpToDate(state.NodesPerRod, ActiveStrandCount);
+                baseGuideCount = _baseHairController.EnsureGuideCurvesUpToDate(state.NodesPerRod);
             }
 
             if (!EnsureBuffersAllocated(state, baseGuideCount))
@@ -294,7 +381,7 @@ namespace Babinski.Unity.Rendering
             bool seedContentChanged = guideLayoutChanged || strandCapacityChanged ||
                                       math.abs(_allocatedFlyawayRatio - targetFlyaway) > 1e-4f;
 
-            if (!guideLayoutChanged && !strandCapacityChanged && !seedContentChanged)
+            if (!seedContentChanged)
             {
                 return true;
             }
@@ -454,9 +541,8 @@ namespace Babinski.Unity.Rendering
 
         private void DispatchCompute(PonytailState state, int baseGuideCount)
         {
-            int activePonytailStrands = ActiveStrandCount;
-            int startOffset = StrandStartOffset;
-            int dispatchStrands = TotalRenderedStrandCount;
+            StrandDispatchLayout layout = GetCurrentDispatchLayout();
+            int activePonytailStrands = layout.PonytailDispatchCount;
             int segs = SegmentsPerStrand;
             int pts = PointsPerStrand;
             float wetness = Wetness;
@@ -468,8 +554,6 @@ namespace Babinski.Unity.Rendering
             _expandComputeShader.SetBuffer(_expandKernel, StrandSeedsId, _strandSeedBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, RibbonPointsId, _ribbonPointBuffer);
 
-            _expandComputeShader.SetInt(StrandStartOffsetId, startOffset);
-            _expandComputeShader.SetInt(ActiveStrandCountId, dispatchStrands);
             _expandComputeShader.SetInt(GuideRodCountId, state.RodCount + baseGuideCount);
             _expandComputeShader.SetInt(GuideNodesPerRodId, state.NodesPerRod);
             _expandComputeShader.SetInt(SegmentsPerStrandId, segs);
@@ -486,8 +570,23 @@ namespace Babinski.Unity.Rendering
             _expandComputeShader.SetFloat(TipWidthRatioId, _tipWidthRatio);
             _expandComputeShader.SetFloat(WidthDensityScaleId, widthDensityScale);
 
-            int groupsX = (dispatchStrands + ThreadGroupSizeX - 1) / ThreadGroupSizeX;
-            _expandComputeShader.Dispatch(_expandKernel, groupsX, 1, 1);
+            // 1. 頭頂部ベース髪領域 [0, BaseHairDispatchCount) をオフセット 0 で展開（有効時のみ）
+            if (layout.BaseHairDispatchCount > 0)
+            {
+                _expandComputeShader.SetInt(StrandStartOffsetId, layout.BaseHairDispatchOffset);
+                _expandComputeShader.SetInt(ActiveStrandCountId, layout.BaseHairDispatchCount);
+                int baseGroupsX = (layout.BaseHairDispatchCount + ThreadGroupSizeX - 1) / ThreadGroupSizeX;
+                _expandComputeShader.Dispatch(_expandKernel, baseGroupsX, 1, 1);
+            }
+
+            // 2. ポニーテール本体領域 [StrandStartOffset, StrandStartOffset + ActiveStrandCount) を固定オフセットで展開
+            if (layout.PonytailDispatchCount > 0)
+            {
+                _expandComputeShader.SetInt(StrandStartOffsetId, layout.PonytailDispatchOffset);
+                _expandComputeShader.SetInt(ActiveStrandCountId, layout.PonytailDispatchCount);
+                int ponytailGroupsX = (layout.PonytailDispatchCount + ThreadGroupSizeX - 1) / ThreadGroupSizeX;
+                _expandComputeShader.Dispatch(_expandKernel, ponytailGroupsX, 1, 1);
+            }
         }
 
         private void SanitizeSerializedParameters()
@@ -507,7 +606,7 @@ namespace Babinski.Unity.Rendering
             _wetnessOverride = math.clamp(_wetnessOverride, 0.0f, 1.0f);
         }
 
-        private void ReleaseBuffers()
+        public void ReleaseBuffers()
         {
             if (_guideNodeBuffer != null)
             {

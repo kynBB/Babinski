@@ -247,7 +247,7 @@ namespace Babinski.Unity.Rendering
                 return;
             }
 
-            int strandStartOffset = _expandController.StrandStartOffset;
+            int strandStartOffset = _expandController.RenderStrandStartOffset;
             int activeStrands = _expandController.TotalRenderedStrandCount;
             int segs = _expandController.SegmentsPerStrand;
             int ptsPerStrand = _expandController.PointsPerStrand;
