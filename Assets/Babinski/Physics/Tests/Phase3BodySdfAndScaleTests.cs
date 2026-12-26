@@ -89,6 +89,90 @@ namespace Babinski.Physics.Tests
             SiUnitValidationReport nanReport = SiUnitScaleGuard.Validate(nanMetrics);
             Assert.IsFalse(nanReport.IsValid);
             Assert.AreEqual(SiScaleErrorKind.NonFinite, nanReport.ErrorKind);
+
+            // 7. 毛先長未実測（ValidateBodyOnly）では素体合格でも「検証済み（IsValid=true）」と扱わない
+            SiUnitValidationReport bodyOnlyReport = SiUnitScaleGuard.ValidateBodyOnly(valid);
+            Assert.IsTrue(bodyOnlyReport.IsBodyScaleValid, bodyOnlyReport.SummaryMessage);
+            Assert.IsFalse(bodyOnlyReport.PonytailLengthMeasured);
+            Assert.IsFalse(bodyOnlyReport.PonytailLengthOk);
+            Assert.IsFalse(bodyOnlyReport.IsValid);
+            Assert.AreEqual(SiScaleErrorKind.PonytailLengthUnmeasured, bodyOnlyReport.ErrorKind);
+
+            // 8. ValidateBodyOnly でも cm スケール事故は即座に不合格とする
+            SiUnitValidationReport bodyOnlyCmReport = SiUnitScaleGuard.ValidateBodyOnly(cmMistake);
+            Assert.IsFalse(bodyOnlyCmReport.IsBodyScaleValid);
+            Assert.IsFalse(bodyOnlyCmReport.IsValid);
+            Assert.AreEqual(SiScaleErrorKind.CentimeterScaleDetected, bodyOnlyCmReport.ErrorKind);
+        }
+
+        [Test]
+        public void BodySdfBoneRigBuilder_AutoFitDetectsScaleAccidentsAndSanitizedClampsOffsets()
+        {
+            HumanoidBonePoseSnapshot validPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(
+                float3.zero,
+                quaternion.identity,
+                uniformScale: 1.0f);
+
+            BodySdfAutoFitResult validFit = BodySdfBoneRigBuilder.TryAutoFitProfileFromPose(validPose);
+            Assert.IsTrue(validFit.IsValid, validFit.SummaryMessage);
+            Assert.AreEqual(SiScaleErrorKind.None, validFit.ErrorKind);
+
+            // cm スケール事故（100 倍）をクランプで隠蔽せずエラー検知すること
+            HumanoidBonePoseSnapshot cmPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(
+                float3.zero,
+                quaternion.identity,
+                uniformScale: 100.0f);
+            BodySdfAutoFitResult cmFit = BodySdfBoneRigBuilder.TryAutoFitProfileFromPose(cmPose);
+            Assert.IsFalse(cmFit.IsValid);
+            Assert.AreEqual(SiScaleErrorKind.CentimeterScaleDetected, cmFit.ErrorKind);
+            Assert.Throws<InvalidOperationException>(() => BodySdfBoneRigBuilder.AutoFitProfileFromPose(cmPose));
+
+            // mm スケール事故（1000 倍）
+            HumanoidBonePoseSnapshot mmPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(
+                float3.zero,
+                quaternion.identity,
+                uniformScale: 1000.0f);
+            BodySdfAutoFitResult mmFit = BodySdfBoneRigBuilder.TryAutoFitProfileFromPose(mmPose);
+            Assert.IsFalse(mmFit.IsValid);
+            Assert.AreEqual(SiScaleErrorKind.MillimeterScaleDetected, mmFit.ErrorKind);
+
+            // 極小スケール事故（0.01 倍）
+            HumanoidBonePoseSnapshot tinyPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(
+                float3.zero,
+                quaternion.identity,
+                uniformScale: 0.01f);
+            BodySdfAutoFitResult tinyFit = BodySdfBoneRigBuilder.TryAutoFitProfileFromPose(tinyPose);
+            Assert.IsFalse(tinyFit.IsValid);
+            Assert.AreEqual(SiScaleErrorKind.TooSmall, tinyFit.ErrorKind);
+
+            // NaN ボーン座標の検知
+            HumanoidBonePoseSnapshot nanPose = validPose;
+            nanPose.HeadPosition = new float3(float.NaN, 1.5f, 0.0f);
+            BodySdfAutoFitResult nanFit = BodySdfBoneRigBuilder.TryAutoFitProfileFromPose(nanPose);
+            Assert.IsFalse(nanFit.IsValid);
+            Assert.AreEqual(SiScaleErrorKind.NonFinite, nanFit.ErrorKind);
+
+            // Sanitized() がオフセット群の NaN / 過大値を有限値・妥当域へクランプすること
+            BodySdfFitProfile dirty = BodySdfFitProfile.DefaultHs2;
+            dirty.HeadLocalCenter = new float3(float.NaN, 5.0f, -5.0f);
+            dirty.ClavicleVerticalOffset = float.PositiveInfinity;
+            dirty.ClavicleBackOffset = -10.0f;
+            dirty.UpperTorsoLocalOffset = new float3(10.0f, float.NegativeInfinity, 10.0f);
+            dirty.UpperBackLocalOffset = new float3(-10.0f, 10.0f, float.NaN);
+            dirty.PelvisLocalOffset = new float3(float.NaN, -10.0f, 10.0f);
+
+            BodySdfFitProfile clean = dirty.Sanitized();
+            Assert.IsTrue(math.all(math.isfinite(clean.HeadLocalCenter)));
+            Assert.That(clean.HeadLocalCenter.y, Is.InRange(-0.05f, 0.25f));
+            Assert.That(clean.HeadLocalCenter.z, Is.InRange(-0.15f, 0.15f));
+            Assert.IsTrue(math.isfinite(clean.ClavicleVerticalOffset));
+            Assert.That(clean.ClavicleBackOffset, Is.InRange(-0.12f, 0.10f));
+            Assert.IsTrue(math.all(math.isfinite(clean.UpperTorsoLocalOffset)));
+            Assert.That(clean.UpperTorsoLocalOffset.x, Is.InRange(-0.20f, 0.20f));
+            Assert.IsTrue(math.all(math.isfinite(clean.UpperBackLocalOffset)));
+            Assert.That(clean.UpperBackLocalOffset.x, Is.InRange(-0.20f, 0.20f));
+            Assert.IsTrue(math.all(math.isfinite(clean.PelvisLocalOffset)));
+            Assert.That(clean.PelvisLocalOffset.y, Is.InRange(-0.25f, 0.20f));
         }
 
         [Test]
@@ -113,10 +197,22 @@ namespace Babinski.Physics.Tests
             BodySdfRigPair rig8 = BodySdfBoneRigBuilder.BuildRigPair(pose0, pose0, fit8);
             Assert.AreEqual(8, rig8.PrimitiveCount);
 
-            // 10 プリミティブ構成（上背部肩甲骨＋骨盤あり）
+            // 10 プリミティブ構成（上背部肩甲骨=スロット8＋骨盤=スロット9）
             BodySdfFitProfile fit10 = BodySdfBoneRigBuilder.AutoFitProfileFromPose(pose0, 0.030f, includeUpperBack: true, includePelvis: true);
             BodySdfRigPair rig10 = BodySdfBoneRigBuilder.BuildRigPair(pose0, pose0, fit10);
             Assert.AreEqual(10, rig10.PrimitiveCount);
+            Assert.AreEqual(SdfPrimitiveType.Ellipsoid, rig10.GetPrimitive(BodySdfBoneRigBuilder.UpperBackSlotIndex).Type);
+            Assert.AreEqual(SdfPrimitiveType.Ellipsoid, rig10.GetPrimitive(BodySdfBoneRigBuilder.PelvisSlotIndex).Type);
+
+            // オプションプリミティブのスロット固定: 上背部無効・骨盤有効でもスロット8を予約し骨盤をスロット9へ配置
+            BodySdfFitProfile fitPelvisOnly = BodySdfBoneRigBuilder.AutoFitProfileFromPose(pose0, 0.030f, includeUpperBack: false, includePelvis: true);
+            BodySdfRigPair rigPelvisOnly = BodySdfBoneRigBuilder.BuildRigPair(pose0, pose0, fitPelvisOnly);
+            Assert.AreEqual(10, rigPelvisOnly.PrimitiveCount);
+            Assert.AreEqual(SdfPrimitiveType.None, rigPelvisOnly.GetPrimitive(BodySdfBoneRigBuilder.UpperBackSlotIndex).Type);
+            Assert.AreEqual(SdfPrimitiveType.Ellipsoid, rigPelvisOnly.GetPrimitive(BodySdfBoneRigBuilder.PelvisSlotIndex).Type);
+            Assert.Less(
+                math.distance(rigPelvisOnly.GetPrimitive(BodySdfBoneRigBuilder.PelvisSlotIndex).Curr.Position, pose0.HipsPosition),
+                0.15f);
 
             // 首〜右鎖骨肩の継ぎ目で Polynomial Smooth-Min が sharp min より滑らかに橋渡しすることを確認
             float3 neckShoulderCrease = math.lerp(pose0.NeckPosition, pose0.RightUpperArmPosition, 0.45f) + new float3(0.0f, 0.04f, -0.02f);
@@ -204,7 +300,9 @@ namespace Babinski.Physics.Tests
             colorCfg.TargetSampleCount = 48;
 
             ScalpSamplePoint[] colorSamples = ScalpMeshSampler.ExtractSamples(verts, normals, uvs, colors, tris, colorCfg);
+            ScalpSamplePoint[] colorSamplesRepeat = ScalpMeshSampler.ExtractSamples(verts, normals, uvs, colors, tris, colorCfg);
             Assert.AreEqual(48, colorSamples.Length);
+            AssertSamplesIdentical(colorSamples, colorSamplesRepeat, "VertexColorChannel");
             for (int i = 0; i < colorSamples.Length; i++)
             {
                 Assert.IsTrue(math.all(math.isfinite(colorSamples[i].LocalPosition)));
@@ -212,7 +310,7 @@ namespace Babinski.Physics.Tests
                 Assert.GreaterOrEqual(colorSamples[i].LocalPosition.y, fit.HeadLocalCenter.y - 0.02f);
             }
 
-            // 2. UV 矩形マスク抽出（v in [0.55, 1.0]）
+            // 2. UV 矩形マスク抽出（v in [0.55, 1.0]）: 抽出点が UvMin/UvMax 範囲と対応する上半球位置を満たすことを検証
             ScalpExtractionConfig uvCfg = ScalpExtractionConfig.Default;
             uvCfg.MaskMode = ScalpMaskMode.UvRect;
             uvCfg.UvMin = new float2(0.0f, 0.55f);
@@ -220,19 +318,50 @@ namespace Babinski.Physics.Tests
             uvCfg.TargetSampleCount = 40;
 
             ScalpSamplePoint[] uvSamples = ScalpMeshSampler.ExtractSamples(verts, normals, uvs, colors, tris, uvCfg);
+            ScalpSamplePoint[] uvSamplesRepeat = ScalpMeshSampler.ExtractSamples(verts, normals, uvs, colors, tris, uvCfg);
             Assert.AreEqual(40, uvSamples.Length);
+            AssertSamplesIdentical(uvSamples, uvSamplesRepeat, "UvRect");
+            float expectedMinUvY = fit.HeadLocalCenter.y + fit.HeadRadii.y * math.sin((0.55f - 0.5f) * math.PI) - 1e-3f;
+            for (int i = 0; i < uvSamples.Length; i++)
+            {
+                ScalpSamplePoint s = uvSamples[i];
+                Assert.IsTrue(math.all(math.isfinite(s.LocalPosition)));
+                Assert.AreEqual(1.0f, math.length(s.LocalNormal), 1e-4f);
+                Assert.GreaterOrEqual(s.ScalpUv.x, uvCfg.UvMin.x - 1e-5f);
+                Assert.LessOrEqual(s.ScalpUv.x, uvCfg.UvMax.x + 1e-5f);
+                Assert.GreaterOrEqual(s.ScalpUv.y, uvCfg.UvMin.y - 1e-5f, $"UV sample {i} violated v >= 0.55.");
+                Assert.LessOrEqual(s.ScalpUv.y, uvCfg.UvMax.y + 1e-5f);
+                Assert.GreaterOrEqual(s.LocalPosition.y, expectedMinUvY, $"UV sample {i} height did not match v >= 0.55 band.");
+                Assert.Greater(math.dot(s.LocalNormal, s.LocalPosition - fit.HeadLocalCenter), 0.0f);
+            }
 
-            // 3. 幾何ヘッドキャップ抽出（未マスク頭部メッシュのフォールバック）
+            // 3. 幾何ヘッドキャップ抽出（頭頂キャップ条件: 中心以上の高さ・上向き法線・楕円球表面近傍・決定性）
             ScalpExtractionConfig capCfg = ScalpExtractionConfig.Default;
             capCfg.MaskMode = ScalpMaskMode.GeometricHeadCap;
+            capCfg.MinElevationDegrees = 10.0f;
             capCfg.TargetSampleCount = 64;
 
             ScalpSamplePoint[] capSamples = ScalpMeshSampler.ExtractSamples(verts, normals, uvs, colors, tris, capCfg);
+            ScalpSamplePoint[] capSamplesRepeat = ScalpMeshSampler.ExtractSamples(verts, normals, uvs, colors, tris, capCfg);
             Assert.AreEqual(64, capSamples.Length);
+            AssertSamplesIdentical(capSamples, capSamplesRepeat, "GeometricHeadCap");
+            for (int i = 0; i < capSamples.Length; i++)
+            {
+                ScalpSamplePoint s = capSamples[i];
+                Assert.IsTrue(math.all(math.isfinite(s.LocalPosition)));
+                Assert.AreEqual(1.0f, math.length(s.LocalNormal), 1e-4f);
+                Assert.GreaterOrEqual(s.LocalPosition.y, fit.HeadLocalCenter.y, $"Head cap sample {i} fell below head center.");
+                Assert.Greater(s.LocalNormal.y, 0.0f, $"Head cap sample {i} must have upward-pointing normal.");
+                Assert.Greater(math.dot(s.LocalNormal, s.LocalPosition - fit.HeadLocalCenter), 0.0f);
+                float normalizedEllipsoidRadius = math.length((s.LocalPosition - fit.HeadLocalCenter) / fit.HeadRadii);
+                Assert.That(normalizedEllipsoidRadius, Is.InRange(0.92f, 1.02f), $"Head cap sample {i} strayed from head ellipsoid surface.");
+            }
 
-            // 4. 解析フォールバックサンプラが全領域（生え際・頭頂・側頭・後頭）をカバーすることを確認
+            // 4. 解析フォールバックサンプラが全領域（生え際・頭頂・側頭・後頭）をカバーし決定論的であることを確認
             ScalpSamplePoint[] synthetic = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(fit.HeadLocalCenter, fit.HeadRadii, 64);
+            ScalpSamplePoint[] syntheticRepeat = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(fit.HeadLocalCenter, fit.HeadRadii, 64);
             Assert.AreEqual(64, synthetic.Length);
+            AssertSamplesIdentical(synthetic, syntheticRepeat, "SyntheticHeadCap");
 
             bool hasHairline = false;
             bool hasCrown = false;
@@ -256,6 +385,19 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(hasCrown, "Synthetic scalp samples should cover crown.");
             Assert.IsTrue(hasLeft && hasRight, "Synthetic scalp samples should cover both left and right sides.");
             Assert.IsTrue(hasOcciput, "Synthetic scalp samples should cover occiput.");
+        }
+
+        private static void AssertSamplesIdentical(ScalpSamplePoint[] a, ScalpSamplePoint[] b, string modeLabel)
+        {
+            Assert.AreEqual(a.Length, b.Length, $"{modeLabel}: sample count must be deterministic.");
+            for (int i = 0; i < a.Length; i++)
+            {
+                Assert.AreEqual(a[i].LocalPosition, b[i].LocalPosition, $"{modeLabel}[{i}]: LocalPosition mismatch.");
+                Assert.AreEqual(a[i].LocalNormal, b[i].LocalNormal, $"{modeLabel}[{i}]: LocalNormal mismatch.");
+                Assert.AreEqual(a[i].ScalpUv, b[i].ScalpUv, $"{modeLabel}[{i}]: ScalpUv mismatch.");
+                Assert.AreEqual(a[i].MaskWeight, b[i].MaskWeight, $"{modeLabel}[{i}]: MaskWeight mismatch.");
+                Assert.AreEqual(a[i].Region, b[i].Region, $"{modeLabel}[{i}]: Region mismatch.");
+            }
         }
 
         private static void CreateSyntheticUvSphereMesh(

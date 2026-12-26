@@ -14,6 +14,9 @@ namespace Babinski.Unity.Character
     /// </summary>
     public sealed class ScalpMeshExtractor : MonoBehaviour, IScalpMeshSource
     {
+        public const int MinTargetSampleCount = 16;
+        public const int MaxTargetSampleCount = 256;
+
         public enum VertexColorChannel
         {
             Red = 0,
@@ -42,14 +45,16 @@ namespace Babinski.Unity.Character
         [SerializeField] private float _maxFrontNormalizedZ = 0.78f;
 
         [Header("Sampling & Fallback")]
-        [Range(16, 256)]
+        [Range(MinTargetSampleCount, MaxTargetSampleCount)]
         [SerializeField] private int _targetSampleCount = 64;
         [SerializeField] private bool _fallbackToSyntheticEllipsoid = true;
         [SerializeField] private bool _drawScalpGizmos = false;
 
         private ScalpSamplePoint[] _cachedSamples = Array.Empty<ScalpSamplePoint>();
+        private bool _hasAttemptedExtraction;
 
         public bool HasValidScalpSamples => _cachedSamples != null && _cachedSamples.Length > 0;
+        public bool HasAttemptedExtraction => _hasAttemptedExtraction;
         public int SampleCount => _cachedSamples != null ? _cachedSamples.Length : 0;
 
         public float3 HeadCenterLocal => _rigBinding != null
@@ -62,7 +67,7 @@ namespace Babinski.Unity.Character
 
         public ScalpSamplePoint[] GetScalpSamples()
         {
-            if (_cachedSamples == null || _cachedSamples.Length == 0)
+            if (!_hasAttemptedExtraction)
             {
                 ExtractNow();
             }
@@ -71,10 +76,20 @@ namespace Babinski.Unity.Character
         }
 
         /// <summary>
+        /// 抽出済みキャッシュと試行済みフラグをクリアし、次回の GetScalpSamples() で再抽出させる。
+        /// </summary>
+        public void InvalidateCache()
+        {
+            _hasAttemptedExtraction = false;
+            _cachedSamples = Array.Empty<ScalpSamplePoint>();
+        }
+
+        /// <summary>
         /// 構成済みメッシュ（またはフォールバック楕円球）から頭皮サンプリング点を再抽出する。
         /// </summary>
         public ScalpSamplePoint[] ExtractNow()
         {
+            _hasAttemptedExtraction = true;
             if (_rigBinding == null)
             {
                 _rigBinding = GetComponent<Hs2CharacterRigBinding>();
@@ -157,7 +172,7 @@ namespace Babinski.Unity.Character
                 HeadRadiiLocal = HeadRadiiLocal,
                 MinElevationDegrees = _minCapElevationDegrees,
                 MaxFrontNormalizedZ = _maxFrontNormalizedZ,
-                TargetSampleCount = math.clamp(_targetSampleCount, 8, 512),
+                TargetSampleCount = math.clamp(_targetSampleCount, MinTargetSampleCount, MaxTargetSampleCount),
                 SeedSalt = 0x5CA19001u
             };
         }

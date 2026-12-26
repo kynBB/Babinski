@@ -1,3 +1,4 @@
+using System;
 using Babinski.Physics.Data;
 using Unity.Mathematics;
 
@@ -137,23 +138,80 @@ namespace Babinski.Physics.Character
 
         public BodySdfFitProfile Sanitized()
         {
+            BodySdfFitProfile defaults = DefaultHs2;
             BodySdfFitProfile p = this;
-            p.SmoothMinK = math.clamp(p.SmoothMinK, 0.0f, 0.08f);
-            p.HeadRadii = math.clamp(p.HeadRadii, new float3(0.05f), new float3(0.16f));
-            p.TieSurfaceMarginMeters = math.clamp(p.TieSurfaceMarginMeters, 0.0f, 0.03f);
-            p.NeckRadius = math.clamp(p.NeckRadius, 0.025f, 0.08f);
-            p.NeckMinHalfLength = math.clamp(p.NeckMinHalfLength, 0.015f, 0.10f);
-            p.ClavicleInnerRadius = math.clamp(p.ClavicleInnerRadius, 0.025f, 0.09f);
-            p.ClavicleOuterRadius = math.clamp(p.ClavicleOuterRadius, 0.022f, 0.08f);
-            p.UpperTorsoRadii = math.clamp(p.UpperTorsoRadii, new float3(0.06f), new float3(0.25f));
-            p.LowerTorsoRadius = math.clamp(p.LowerTorsoRadius, 0.06f, 0.22f);
-            p.LowerTorsoHalfLength = math.clamp(p.LowerTorsoHalfLength, 0.04f, 0.22f);
-            p.UpperArmRadius = math.clamp(p.UpperArmRadius, 0.02f, 0.08f);
-            p.DefaultUpperArmLength = math.clamp(p.DefaultUpperArmLength, 0.15f, 0.40f);
-            p.UpperBackRadii = math.clamp(p.UpperBackRadii, new float3(0.05f), new float3(0.22f));
-            p.PelvisRadii = math.clamp(p.PelvisRadii, new float3(0.07f), new float3(0.26f));
+            p.SmoothMinK = SanitizeFloat(p.SmoothMinK, 0.0f, 0.08f, defaults.SmoothMinK);
+            p.HeadLocalCenter = SanitizeFloat3(
+                p.HeadLocalCenter,
+                new float3(-0.15f, -0.05f, -0.15f),
+                new float3(0.15f, 0.25f, 0.15f),
+                defaults.HeadLocalCenter);
+            p.HeadRadii = SanitizeFloat3(p.HeadRadii, new float3(0.05f), new float3(0.16f), defaults.HeadRadii);
+            p.TieSurfaceMarginMeters = SanitizeFloat(p.TieSurfaceMarginMeters, 0.0f, 0.03f, defaults.TieSurfaceMarginMeters);
+            p.NeckRadius = SanitizeFloat(p.NeckRadius, 0.025f, 0.08f, defaults.NeckRadius);
+            p.NeckMinHalfLength = SanitizeFloat(p.NeckMinHalfLength, 0.015f, 0.10f, defaults.NeckMinHalfLength);
+            p.ClavicleInnerRadius = SanitizeFloat(p.ClavicleInnerRadius, 0.025f, 0.09f, defaults.ClavicleInnerRadius);
+            p.ClavicleOuterRadius = SanitizeFloat(p.ClavicleOuterRadius, 0.022f, 0.08f, defaults.ClavicleOuterRadius);
+            p.ClavicleVerticalOffset = SanitizeFloat(p.ClavicleVerticalOffset, -0.10f, 0.12f, defaults.ClavicleVerticalOffset);
+            p.ClavicleBackOffset = SanitizeFloat(p.ClavicleBackOffset, -0.12f, 0.10f, defaults.ClavicleBackOffset);
+            p.UpperTorsoLocalOffset = SanitizeFloat3(
+                p.UpperTorsoLocalOffset,
+                new float3(-0.20f, -0.20f, -0.20f),
+                new float3(0.20f, 0.25f, 0.20f),
+                defaults.UpperTorsoLocalOffset);
+            p.UpperTorsoRadii = SanitizeFloat3(p.UpperTorsoRadii, new float3(0.06f), new float3(0.25f), defaults.UpperTorsoRadii);
+            p.LowerTorsoRadius = SanitizeFloat(p.LowerTorsoRadius, 0.06f, 0.22f, defaults.LowerTorsoRadius);
+            p.LowerTorsoHalfLength = SanitizeFloat(p.LowerTorsoHalfLength, 0.04f, 0.22f, defaults.LowerTorsoHalfLength);
+            p.UpperArmRadius = SanitizeFloat(p.UpperArmRadius, 0.02f, 0.08f, defaults.UpperArmRadius);
+            p.DefaultUpperArmLength = SanitizeFloat(p.DefaultUpperArmLength, 0.15f, 0.40f, defaults.DefaultUpperArmLength);
+            p.UpperBackLocalOffset = SanitizeFloat3(
+                p.UpperBackLocalOffset,
+                new float3(-0.20f, -0.20f, -0.25f),
+                new float3(0.20f, 0.25f, 0.15f),
+                defaults.UpperBackLocalOffset);
+            p.UpperBackRadii = SanitizeFloat3(p.UpperBackRadii, new float3(0.05f), new float3(0.22f), defaults.UpperBackRadii);
+            p.PelvisLocalOffset = SanitizeFloat3(
+                p.PelvisLocalOffset,
+                new float3(-0.20f, -0.25f, -0.20f),
+                new float3(0.20f, 0.20f, 0.20f),
+                defaults.PelvisLocalOffset);
+            p.PelvisRadii = SanitizeFloat3(p.PelvisRadii, new float3(0.07f), new float3(0.26f), defaults.PelvisRadii);
             return p;
         }
+
+        private static float SanitizeFloat(float value, float min, float max, float fallback)
+        {
+            if (!math.isfinite(value))
+            {
+                return math.clamp(fallback, min, max);
+            }
+
+            return math.clamp(value, min, max);
+        }
+
+        private static float3 SanitizeFloat3(float3 value, float3 min, float3 max, float3 fallback)
+        {
+            return new float3(
+                SanitizeFloat(value.x, min.x, max.x, fallback.x),
+                SanitizeFloat(value.y, min.y, max.y, fallback.y),
+                SanitizeFloat(value.z, min.z, max.z, fallback.z));
+        }
+    }
+
+    /// <summary>
+    /// AutoFitProfileFromPose の生計測値・SI 妥当性判定結果。
+    /// クランプで cm/m スケール事故を隠蔽せず、範囲外をエラーとして報告する。
+    /// </summary>
+    public struct BodySdfAutoFitResult
+    {
+        public bool IsValid;
+        public SiScaleErrorKind ErrorKind;
+        public float RawShoulderSpanMeters;
+        public float RawNeckToHeadMeters;
+        public float RawHipsToChestMeters;
+        public float RawBodyScale;
+        public BodySdfFitProfile Profile;
+        public string SummaryMessage;
     }
 
     /// <summary>
@@ -174,32 +232,154 @@ namespace Babinski.Physics.Character
     /// </summary>
     public static class BodySdfBoneRigBuilder
     {
+        public const int HeadSlotIndex = 0;
+        public const int NeckSlotIndex = 1;
+        public const int LeftClavicleSlotIndex = 2;
+        public const int RightClavicleSlotIndex = 3;
+        public const int UpperTorsoSlotIndex = 4;
+        public const int LowerTorsoSlotIndex = 5;
+        public const int LeftUpperArmSlotIndex = 6;
+        public const int RightUpperArmSlotIndex = 7;
+        public const int UpperBackSlotIndex = 8;
+        public const int PelvisSlotIndex = 9;
+
+        private const float ReferenceShoulderSpanMeters = 0.34f;
+        private const float MinNeckToHeadMeters = 0.04f;
+        private const float MaxNeckToHeadMeters = 0.22f;
+        private const float MinHipsToChestMeters = 0.16f;
+        private const float MaxHipsToChestMeters = 0.55f;
+        private const float MinUpperArmLengthMeters = 0.15f;
+        private const float MaxUpperArmLengthMeters = 0.42f;
+        private const float MinAutoFitBodyScale = 0.70f;
+        private const float MaxAutoFitBodyScale = 1.55f;
+
         /// <summary>
         /// T-Pose / 静止姿勢の Humanoid ボーン間隔から SI 単位系の初期 BodySdfFitProfile を自動推定する。
+        /// 生の距離・スケールが SI 妥当域を外れた場合はクランプで隠蔽せず、IsValid=false の結果を返す。
         /// </summary>
-        public static BodySdfFitProfile AutoFitProfileFromPose(
+        public static BodySdfAutoFitResult TryAutoFitProfileFromPose(
             in HumanoidBonePoseSnapshot pose,
             float smoothMinK = 0.030f,
             bool includeUpperBack = true,
             bool includePelvis = true)
         {
+            BodySdfFitProfile fallback = BodySdfFitProfile.DefaultHs2;
+            fallback.SmoothMinK = smoothMinK;
+            fallback.IncludeUpperBackScapula = includeUpperBack;
+            fallback.IncludePelvisHip = includePelvis;
+            fallback = fallback.Sanitized();
+
+            BodySdfAutoFitResult result = new BodySdfAutoFitResult
+            {
+                IsValid = false,
+                ErrorKind = SiScaleErrorKind.None,
+                Profile = fallback,
+                SummaryMessage = string.Empty
+            };
+
+            if (!math.all(math.isfinite(pose.HipsPosition)) ||
+                !math.all(math.isfinite(pose.ChestPosition)) ||
+                !math.all(math.isfinite(pose.NeckPosition)) ||
+                !math.all(math.isfinite(pose.HeadPosition)) ||
+                !math.all(math.isfinite(pose.LeftUpperArmPosition)) ||
+                !math.all(math.isfinite(pose.RightUpperArmPosition)) ||
+                (pose.HasLowerArms && (!math.all(math.isfinite(pose.LeftLowerArmPosition)) ||
+                                       !math.all(math.isfinite(pose.RightLowerArmPosition)))) ||
+                !math.isfinite(smoothMinK))
+            {
+                result.ErrorKind = SiScaleErrorKind.NonFinite;
+                result.SummaryMessage = "[Babinski AutoFit] Non-finite bone position or smoothMinK detected.";
+                return result;
+            }
+
+            float shoulderSpan = math.distance(pose.LeftUpperArmPosition, pose.RightUpperArmPosition);
+            float neckToHead = math.distance(pose.NeckPosition, pose.HeadPosition);
+            float hipsToChest = math.distance(pose.HipsPosition, pose.ChestPosition);
+            float rawBodyScale = shoulderSpan / ReferenceShoulderSpanMeters;
+
+            result.RawShoulderSpanMeters = shoulderSpan;
+            result.RawNeckToHeadMeters = neckToHead;
+            result.RawHipsToChestMeters = hipsToChest;
+            result.RawBodyScale = rawBodyScale;
+
+            if (!math.isfinite(shoulderSpan) || !math.isfinite(neckToHead) || !math.isfinite(hipsToChest) ||
+                shoulderSpan <= 0.0f || neckToHead <= 0.0f || hipsToChest <= 0.0f)
+            {
+                result.ErrorKind = SiScaleErrorKind.NonFinite;
+                result.SummaryMessage = "[Babinski AutoFit] Non-positive or non-finite bone span detected.";
+                return result;
+            }
+
+            // 生の肩幅で cm / mm スケール事故をクランプ前に即検知する
+            if (shoulderSpan >= SiUnitScaleGuard.MinShoulderWidthMeters * 500.0f &&
+                shoulderSpan <= SiUnitScaleGuard.MaxShoulderWidthMeters * 2000.0f)
+            {
+                result.ErrorKind = SiScaleErrorKind.MillimeterScaleDetected;
+                result.SummaryMessage =
+                    $"[Babinski AutoFit] Millimeter-scale bone pose detected (raw shoulderSpan={shoulderSpan:F3} m, expected {SiUnitScaleGuard.MinShoulderWidthMeters:F2}-{SiUnitScaleGuard.MaxShoulderWidthMeters:F2} m).";
+                return result;
+            }
+
+            if (shoulderSpan >= SiUnitScaleGuard.MinShoulderWidthMeters * 40.0f &&
+                shoulderSpan <= SiUnitScaleGuard.MaxShoulderWidthMeters * 200.0f)
+            {
+                result.ErrorKind = SiScaleErrorKind.CentimeterScaleDetected;
+                result.SummaryMessage =
+                    $"[Babinski AutoFit] Centimeter-scale bone pose detected (raw shoulderSpan={shoulderSpan:F3} m, expected {SiUnitScaleGuard.MinShoulderWidthMeters:F2}-{SiUnitScaleGuard.MaxShoulderWidthMeters:F2} m).";
+                return result;
+            }
+
+            if (shoulderSpan < SiUnitScaleGuard.MinShoulderWidthMeters || rawBodyScale < MinAutoFitBodyScale)
+            {
+                result.ErrorKind = SiScaleErrorKind.TooSmall;
+                result.SummaryMessage =
+                    $"[Babinski AutoFit] Raw shoulderSpan={shoulderSpan:F4} m (rawBodyScale={rawBodyScale:F3}) is below SI valid range [{SiUnitScaleGuard.MinShoulderWidthMeters:F2}, {SiUnitScaleGuard.MaxShoulderWidthMeters:F2}] m.";
+                return result;
+            }
+
+            if (shoulderSpan > SiUnitScaleGuard.MaxShoulderWidthMeters || rawBodyScale > MaxAutoFitBodyScale)
+            {
+                result.ErrorKind = SiScaleErrorKind.TooLarge;
+                result.SummaryMessage =
+                    $"[Babinski AutoFit] Raw shoulderSpan={shoulderSpan:F4} m (rawBodyScale={rawBodyScale:F3}) exceeds SI valid range [{SiUnitScaleGuard.MinShoulderWidthMeters:F2}, {SiUnitScaleGuard.MaxShoulderWidthMeters:F2}] m.";
+                return result;
+            }
+
+            if (neckToHead < MinNeckToHeadMeters || neckToHead > MaxNeckToHeadMeters ||
+                hipsToChest < MinHipsToChestMeters || hipsToChest > MaxHipsToChestMeters)
+            {
+                result.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
+                result.SummaryMessage =
+                    $"[Babinski AutoFit] Raw bone spans outside SI anatomy range: neckToHead={neckToHead:F3} m [{MinNeckToHeadMeters:F2}-{MaxNeckToHeadMeters:F2}], hipsToChest={hipsToChest:F3} m [{MinHipsToChestMeters:F2}-{MaxHipsToChestMeters:F2}].";
+                return result;
+            }
+
+            float avgArmLen = fallback.DefaultUpperArmLength;
+            if (pose.HasLowerArms)
+            {
+                avgArmLen = 0.5f * (
+                    math.distance(pose.LeftUpperArmPosition, pose.LeftLowerArmPosition) +
+                    math.distance(pose.RightUpperArmPosition, pose.RightLowerArmPosition));
+                if (!math.isfinite(avgArmLen) || avgArmLen < MinUpperArmLengthMeters || avgArmLen > MaxUpperArmLengthMeters)
+                {
+                    result.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
+                    result.SummaryMessage =
+                        $"[Babinski AutoFit] Raw upper-arm length {avgArmLen:F3} m is outside SI range [{MinUpperArmLengthMeters:F2}, {MaxUpperArmLengthMeters:F2}] m.";
+                    return result;
+                }
+            }
+
+            float bodyScale = rawBodyScale;
             BodySdfFitProfile fit = BodySdfFitProfile.DefaultHs2;
             fit.SmoothMinK = smoothMinK;
             fit.IncludeUpperBackScapula = includeUpperBack;
             fit.IncludePelvisHip = includePelvis;
 
-            float shoulderSpan = math.distance(pose.LeftUpperArmPosition, pose.RightUpperArmPosition);
-            float neckToHead = math.distance(pose.NeckPosition, pose.HeadPosition);
-            float hipsToChest = math.distance(pose.HipsPosition, pose.ChestPosition);
-
-            // 基準肩幅 0.34 m に対するスケール比で各プリミティブ半径を安全に按分
-            float bodyScale = shoulderSpan > 0.12f ? math.clamp(shoulderSpan / 0.34f, 0.78f, 1.28f) : 1.0f;
-
             fit.HeadLocalCenter = new float3(0.0f, 0.095f * bodyScale, 0.012f * bodyScale);
             fit.HeadRadii = new float3(0.082f, 0.102f, 0.094f) * bodyScale;
 
             fit.NeckRadius = 0.046f * bodyScale;
-            fit.NeckMinHalfLength = math.clamp(neckToHead * 0.45f, 0.025f, 0.065f);
+            fit.NeckMinHalfLength = neckToHead * 0.45f;
 
             fit.ClavicleInnerRadius = 0.052f * bodyScale;
             fit.ClavicleOuterRadius = 0.045f * bodyScale;
@@ -208,38 +388,70 @@ namespace Babinski.Physics.Character
 
             fit.UpperTorsoLocalOffset = new float3(0.0f, 0.035f * bodyScale, 0.005f * bodyScale);
             fit.UpperTorsoRadii = new float3(
-                math.max(0.095f, shoulderSpan * 0.375f),
+                shoulderSpan * 0.375f,
                 0.125f * bodyScale,
                 0.095f * bodyScale);
 
-            fit.LowerTorsoRadius = math.max(0.085f, shoulderSpan * 0.305f);
-            fit.LowerTorsoHalfLength = math.clamp(hipsToChest * 0.42f, 0.065f, 0.15f);
+            fit.LowerTorsoRadius = shoulderSpan * 0.305f;
+            fit.LowerTorsoHalfLength = hipsToChest * 0.42f;
 
             fit.UpperArmRadius = 0.041f * bodyScale;
-            if (pose.HasLowerArms)
-            {
-                float avgArmLen = 0.5f * (
-                    math.distance(pose.LeftUpperArmPosition, pose.LeftLowerArmPosition) +
-                    math.distance(pose.RightUpperArmPosition, pose.RightLowerArmPosition));
-                if (avgArmLen > 0.12f)
-                {
-                    fit.DefaultUpperArmLength = avgArmLen;
-                }
-            }
+            fit.DefaultUpperArmLength = avgArmLen;
 
             fit.UpperBackLocalOffset = new float3(0.0f, 0.080f * bodyScale, -0.042f * bodyScale);
             fit.UpperBackRadii = new float3(
-                math.max(0.10f, shoulderSpan * 0.39f),
+                shoulderSpan * 0.39f,
                 0.088f * bodyScale,
                 0.068f * bodyScale);
 
             fit.PelvisLocalOffset = new float3(0.0f, -0.025f * bodyScale, -0.008f * bodyScale);
             fit.PelvisRadii = new float3(
-                math.max(0.11f, shoulderSpan * 0.42f),
+                shoulderSpan * 0.42f,
                 0.095f * bodyScale,
                 0.112f * bodyScale);
 
-            return fit.Sanitized();
+            // 生の算出半径・寸法が Sanitized 許容域を外れていないか検査し、異常な丸め込みを防止する
+            if (fit.HeadRadii.x < 0.05f || fit.HeadRadii.y > 0.16f ||
+                fit.NeckRadius < 0.025f || fit.NeckRadius > 0.08f ||
+                fit.NeckMinHalfLength < 0.015f || fit.NeckMinHalfLength > 0.10f ||
+                fit.UpperTorsoRadii.x < 0.06f || fit.UpperTorsoRadii.x > 0.25f ||
+                fit.LowerTorsoRadius < 0.06f || fit.LowerTorsoRadius > 0.22f ||
+                fit.LowerTorsoHalfLength < 0.04f || fit.LowerTorsoHalfLength > 0.22f ||
+                fit.UpperArmRadius < 0.02f || fit.UpperArmRadius > 0.08f ||
+                fit.UpperBackRadii.x < 0.05f || fit.UpperBackRadii.x > 0.22f ||
+                fit.PelvisRadii.x < 0.07f || fit.PelvisRadii.x > 0.26f)
+            {
+                result.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
+                result.SummaryMessage =
+                    $"[Babinski AutoFit] Derived raw SDF radii fell outside valid SI bounds (rawBodyScale={rawBodyScale:F3}, shoulderSpan={shoulderSpan:F3} m).";
+                return result;
+            }
+
+            result.IsValid = true;
+            result.ErrorKind = SiScaleErrorKind.None;
+            result.Profile = fit.Sanitized();
+            result.SummaryMessage =
+                $"[Babinski AutoFit] OK (shoulderSpan={shoulderSpan:F3} m, neckToHead={neckToHead:F3} m, hipsToChest={hipsToChest:F3} m, bodyScale={bodyScale:F3}).";
+            return result;
+        }
+
+        /// <summary>
+        /// T-Pose / 静止姿勢の Humanoid ボーン間隔から SI 単位系の初期 BodySdfFitProfile を自動推定する。
+        /// 生の距離・半径が SI 妥当域を外れた場合は InvalidOperationException を送出する（クランプ隠蔽を行わない）。
+        /// </summary>
+        public static BodySdfFitProfile AutoFitProfileFromPose(
+            in HumanoidBonePoseSnapshot pose,
+            float smoothMinK = 0.030f,
+            bool includeUpperBack = true,
+            bool includePelvis = true)
+        {
+            BodySdfAutoFitResult result = TryAutoFitProfileFromPose(pose, smoothMinK, includeUpperBack, includePelvis);
+            if (!result.IsValid)
+            {
+                throw new InvalidOperationException(result.SummaryMessage);
+            }
+
+            return result.Profile;
         }
 
         /// <summary>
@@ -321,23 +533,29 @@ namespace Babinski.Physics.Character
                 Curr = BuildUpperArmPose(currPose, fit, isLeft: false)
             });
 
-            int nextSlot = 8;
-
-            // 8 (任意): 上背部・肩甲骨帯（Ellipsoid）
+            // 8 (任意): 上背部・肩甲骨帯（Ellipsoid）を常に固定スロット 8 へ配置（無効時も詰めない）
             if (fit.IncludeUpperBackScapula)
             {
-                rig.SetPrimitive(nextSlot++, new BodySdfPrimitivePair
+                rig.SetPrimitive(UpperBackSlotIndex, new BodySdfPrimitivePair
                 {
                     Type = SdfPrimitiveType.Ellipsoid,
                     Prev = BuildUpperBackPose(prevPose, fit),
                     Curr = BuildUpperBackPose(currPose, fit)
                 });
             }
+            else if (fit.IncludePelvisHip)
+            {
+                // スロット 9 を有効にする際、スロット 8 を明示的に None で予約して番号ズレを防ぐ
+                rig.SetPrimitive(UpperBackSlotIndex, new BodySdfPrimitivePair
+                {
+                    Type = SdfPrimitiveType.None
+                });
+            }
 
-            // 9 (任意): 骨盤・ヒップ帯（Ellipsoid）
+            // 9 (任意): 骨盤・ヒップ帯（Ellipsoid）を常に固定スロット 9 へ配置
             if (fit.IncludePelvisHip)
             {
-                rig.SetPrimitive(nextSlot++, new BodySdfPrimitivePair
+                rig.SetPrimitive(PelvisSlotIndex, new BodySdfPrimitivePair
                 {
                     Type = SdfPrimitiveType.Ellipsoid,
                     Prev = BuildPelvisPose(prevPose, fit),

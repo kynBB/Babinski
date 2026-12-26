@@ -21,14 +21,13 @@ namespace Babinski.Unity.Character
         {
             "o_hair",
             "ct_hair",
+            "p_cf_hair",
+            "cf_o_hair",
+            "cm_o_hair",
             "hair_f",
             "hair_b",
             "hair_s",
-            "hair_o",
-            "ponytail",
-            "twintail",
-            "bangs",
-            "ahoge"
+            "hair_o"
         };
 
         [Header("Humanoid Target (Imported under Assets/LocalAssets/)")]
@@ -38,7 +37,10 @@ namespace Babinski.Unity.Character
 
         [Header("SI Unit Scale Guard (m / kg / s)")]
         [SerializeField] private bool _rejectSimulationOnScaleError = true;
-        [Range(0.25f, 0.55f)]
+        [Tooltip("Optional tip Transform for direct tie-to-tip measurement during BindAndValidate. When unset, ponytail length remains unmeasured until PonytailSimulationRunner supplies an actual measured length.")]
+        [SerializeField] private Transform _ponytailTipReference;
+        [Tooltip("Configuration reference only (NOT treated as a real-asset measurement during BindAndValidate).")]
+        [Range(SiUnitScaleGuard.MinImportPonytailLengthMeters, SiUnitScaleGuard.MaxImportPonytailLengthMeters)]
         [SerializeField] private float _expectedPonytailLengthMeters = 0.40f;
         [Range(0.16f, 0.28f)]
         [SerializeField] private float _fallbackHeadHeightMeters = 0.21f;
@@ -86,6 +88,7 @@ namespace Babinski.Unity.Character
         private Transform _leftLowerArm;
         private Transform _rightLowerArm;
 
+        private bool _hasResolvedBones;
         private bool _isBound;
         private int _detectedLegacyHairRendererCount;
         private SiUnitValidationReport _lastScaleReport;
@@ -93,10 +96,17 @@ namespace Babinski.Unity.Character
         private Renderer[] _bodyRenderers = Array.Empty<Renderer>();
 
         public Animator TargetAnimator => _animator;
+        /// <summary>Humanoid Animator と必須上半身ボーンの解決が完了しているか（SI 検証成否とは分離）。</summary>
+        public bool HasResolvedBones => _hasResolvedBones;
+        /// <summary>ボーン解決かつ SI 検証（実測毛先長含む）が合格している場合のみ true。</summary>
         public bool IsBound => _isBound;
+        /// <summary>素体寸法（身長・頭〜肩・肩幅・頭部高さ）の SI 検証が合格しているか。</summary>
+        public bool IsBodyScaleValid => _hasResolvedBones && _lastScaleReport.IsBodyScaleValid;
+        /// <summary>実測毛先長が SI レンジ内で検証済みか。</summary>
+        public bool IsPonytailLengthVerified => _lastScaleReport.PonytailLengthMeasured && _lastScaleReport.PonytailLengthOk;
         public bool IsScaleValid => _lastScaleReport.IsValid;
         public bool RejectSimulationOnScaleError => _rejectSimulationOnScaleError;
-        public bool IsReadyForSimulation => _isBound && (!_rejectSimulationOnScaleError || _lastScaleReport.IsValid);
+        public bool IsReadyForSimulation => _hasResolvedBones && (_lastScaleReport.IsValid || !_rejectSimulationOnScaleError);
         public SiUnitValidationReport LastScaleReport => _lastScaleReport;
         public int DetectedLegacyHairRendererCount => _detectedLegacyHairRendererCount;
         public Renderer[] BodyRenderers => _bodyRenderers;
@@ -133,7 +143,16 @@ namespace Babinski.Unity.Character
         public float ExpectedPonytailLengthMeters
         {
             get => _expectedPonytailLengthMeters;
-            set => _expectedPonytailLengthMeters = math.clamp(value, 0.20f, 0.65f);
+            set => _expectedPonytailLengthMeters = math.clamp(
+                value,
+                SiUnitScaleGuard.MinImportPonytailLengthMeters,
+                SiUnitScaleGuard.MaxImportPonytailLengthMeters);
+        }
+
+        public Transform PonytailTipReference
+        {
+            get => _ponytailTipReference;
+            set => _ponytailTipReference = value;
         }
 
         public void Configure(Animator animator)
@@ -143,11 +162,14 @@ namespace Babinski.Unity.Character
         }
 
         /// <summary>
-        /// Animator の Humanoid ボーンを解決し、元髪チェック・SI 単位系検証・SDF 初期フィッティングを実行する。
+        /// Animator の Humanoid ボーンを解決し、元髪チェック・SI 単位系検証（実測ベース）・SDF 初期フィッティングを実行する。
+        /// 毛先長の実測源（_ponytailTipReference）が無い構成では素体単独検証のみを行い、
+        /// 未実測を「検証済み（IsBound=true）」と扱わない。
         /// </summary>
         public bool BindAndValidate()
         {
             SyncFitProfileFromInspector();
+            _hasResolvedBones = false;
             _isBound = false;
             _detectedLegacyHairRendererCount = 0;
 
@@ -161,6 +183,8 @@ namespace Babinski.Unity.Character
                 _lastScaleReport = new SiUnitValidationReport
                 {
                     IsValid = false,
+                    IsBodyScaleValid = false,
+                    PonytailLengthMeasured = false,
                     ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio,
                     SuggestedScaleFactor = 1.0f,
                     SummaryMessage = "[Babinski HS2 Binding] Valid Humanoid Animator not found. Assign an HS2 Humanoid character imported under Assets/LocalAssets/."
@@ -188,6 +212,8 @@ namespace Babinski.Unity.Character
                 _lastScaleReport = new SiUnitValidationReport
                 {
                     IsValid = false,
+                    IsBodyScaleValid = false,
+                    PonytailLengthMeasured = false,
                     ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio,
                     SuggestedScaleFactor = 1.0f,
                     SummaryMessage = "[Babinski HS2 Binding] Required Humanoid upper-body bones (Hips/Spine/Chest/Neck/Head/LeftUpperArm/RightUpperArm) are missing."
@@ -197,72 +223,189 @@ namespace Babinski.Unity.Character
             }
 
             InspectAndFilterRenderers();
-            _isBound = true;
+            _hasResolvedBones = true;
 
-            SiUnitValidationReport report = ValidateSiScale(_expectedPonytailLengthMeters);
-            if (!report.IsValid)
+            SiUnitValidationReport report = TryMeasurePonytailLengthMeters(out float measuredPonytailLength)
+                ? ValidateSiScale(measuredPonytailLength)
+                : ValidateBodyScaleOnly();
+
+            if (!report.IsBodyScaleValid)
             {
+                _isBound = false;
                 Debug.LogError(report.SummaryMessage, this);
                 return false;
             }
 
-            if (_autoFitSdfOnBind)
+            if (_autoFitSdfOnBind && !AutoFitSdfFromCurrentPose())
             {
-                AutoFitSdfFromCurrentPose();
+                _isBound = false;
+                return false;
             }
 
+            if (!report.IsValid)
+            {
+                _isBound = false;
+                if (report.ErrorKind == SiScaleErrorKind.PonytailLengthUnmeasured)
+                {
+                    Debug.LogWarning(
+                        $"{report.SummaryMessage} Waiting for actual ponytail length measurement from PonytailSimulationRunner or PonytailTipReference.",
+                        this);
+                }
+                else
+                {
+                    Debug.LogError(report.SummaryMessage, this);
+                }
+
+                return false;
+            }
+
+            _isBound = true;
             Debug.Log(report.SummaryMessage, this);
             return true;
         }
 
         /// <summary>
-        /// 現在のボーン姿勢とバウンディング高さから SI 単位系検証を実行する。
+        /// _ponytailTipReference が設定されている場合、現在の結び目 TieFrame 位置から毛先参照点までの実測距離 [m] を返す。
         /// </summary>
-        public SiUnitValidationReport ValidateSiScale(float ponytailLengthMeters)
+        public bool TryMeasurePonytailLengthMeters(out float measuredLengthMeters)
         {
-            if (!_isBound)
+            if (!_hasResolvedBones || _ponytailTipReference == null)
             {
+                measuredLengthMeters = 0.0f;
+                return false;
+            }
+
+            HumanoidBonePoseSnapshot pose = CapturePoseSnapshot();
+            TieFrame tie = EvaluateTieFrame(pose);
+            float dist = math.distance(tie.Position, ToFloat3(_ponytailTipReference.position));
+            if (!math.isfinite(dist) || dist <= 1e-4f)
+            {
+                measuredLengthMeters = 0.0f;
+                return false;
+            }
+
+            measuredLengthMeters = dist;
+            return true;
+        }
+
+        /// <summary>
+        /// 現在のボーン姿勢・バウンディング高さ・実測毛先長から SI 単位系検証を実行する。
+        /// 検証失敗時は _isBound を false へ戻す。
+        /// </summary>
+        public SiUnitValidationReport ValidateSiScale(float measuredPonytailLengthMeters)
+        {
+            if (!_hasResolvedBones)
+            {
+                _isBound = false;
                 _lastScaleReport = new SiUnitValidationReport
                 {
                     IsValid = false,
+                    IsBodyScaleValid = false,
+                    PonytailLengthMeasured = false,
                     ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio,
                     SuggestedScaleFactor = 1.0f,
-                    SummaryMessage = "[Babinski SI Guard] Cannot validate scale before Humanoid rig is bound."
+                    SummaryMessage = "[Babinski SI Guard] Cannot validate scale before Humanoid bones are resolved."
                 };
                 return _lastScaleReport;
             }
 
-            HumanoidBonePoseSnapshot pose = CapturePoseSnapshot();
-            float boundsHeight = MeasureCharacterBoundsHeight();
-            float headHeight = EstimateHeadHeight(boundsHeight);
-            CharacterScaleMetrics metrics = BodySdfBoneRigBuilder.MeasureCharacterScaleMetrics(
-                pose,
-                boundsHeight,
-                headHeight,
-                ponytailLengthMeters);
-
-            _lastScaleReport = SiUnitScaleGuard.Validate(metrics);
+            CharacterScaleMetrics metrics = CaptureScaleMetrics(measuredPonytailLengthMeters);
+            _lastScaleReport = SiUnitScaleGuard.Validate(metrics, hasMeasuredPonytailLength: true);
+            _isBound = _lastScaleReport.IsValid;
             return _lastScaleReport;
         }
 
         /// <summary>
-        /// 現在の Humanoid ボーン間隔から 8〜10 プリミティブ SDF 寸法を自動推定して Inspector 値へ反映する。
+        /// 実測毛先長が未取得の構成（髪抜き素体単体等）で素体寸法のみ SI 検証する。
+        /// 毛先長未実測のため IsValid=false / IsBound=false を維持する。
         /// </summary>
-        public void AutoFitSdfFromCurrentPose()
+        public SiUnitValidationReport ValidateBodyScaleOnly()
         {
-            if (!_isBound)
+            if (!_hasResolvedBones)
             {
-                return;
+                _isBound = false;
+                _lastScaleReport = new SiUnitValidationReport
+                {
+                    IsValid = false,
+                    IsBodyScaleValid = false,
+                    PonytailLengthMeasured = false,
+                    ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio,
+                    SuggestedScaleFactor = 1.0f,
+                    SummaryMessage = "[Babinski SI Guard] Cannot validate body scale before Humanoid bones are resolved."
+                };
+                return _lastScaleReport;
+            }
+
+            CharacterScaleMetrics metrics = CaptureScaleMetrics(float.NaN);
+            _lastScaleReport = SiUnitScaleGuard.ValidateBodyOnly(metrics);
+            _isBound = false;
+            return _lastScaleReport;
+        }
+
+        /// <summary>
+        /// Inspector 設定の期待毛先長（_expectedPonytailLengthMeters）に対する事前チェック（設定確認専用）。
+        /// 実アセット計測とは別物であり、_isBound / _lastScaleReport を検証済みへ昇格させない。
+        /// </summary>
+        public SiUnitValidationReport ValidateExpectedPonytailLengthConfiguration()
+        {
+            if (!_hasResolvedBones)
+            {
+                return new SiUnitValidationReport
+                {
+                    IsValid = false,
+                    IsBodyScaleValid = false,
+                    PonytailLengthMeasured = false,
+                    ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio,
+                    SuggestedScaleFactor = 1.0f,
+                    SummaryMessage = "[Babinski SI Guard] Cannot preview expected ponytail configuration before Humanoid bones are resolved."
+                };
+            }
+
+            CharacterScaleMetrics metrics = CaptureScaleMetrics(_expectedPonytailLengthMeters);
+            SiUnitValidationReport preview = SiUnitScaleGuard.Validate(metrics, hasMeasuredPonytailLength: true);
+            preview.PonytailLengthMeasured = false;
+            return preview;
+        }
+
+        /// <summary>
+        /// 現在の Humanoid ボーン間隔から 8〜10 プリミティブ SDF 寸法を自動推定して Inspector 値へ反映する。
+        /// 生ボーン距離が SI 妥当域を外れた場合はクランプ隠蔽せずエラー報告して false を返す。
+        /// </summary>
+        public bool AutoFitSdfFromCurrentPose()
+        {
+            if (!_hasResolvedBones)
+            {
+                return false;
             }
 
             HumanoidBonePoseSnapshot pose = CapturePoseSnapshot();
-            BodySdfFitProfile fitted = BodySdfBoneRigBuilder.AutoFitProfileFromPose(
+            BodySdfAutoFitResult fitResult = BodySdfBoneRigBuilder.TryAutoFitProfileFromPose(
                 pose,
                 _smoothMinK,
                 _includeUpperBackScapula,
                 _includePelvisHip);
 
-            ApplyFitProfileToInspector(fitted);
+            if (!fitResult.IsValid)
+            {
+                _isBound = false;
+                _lastScaleReport = new SiUnitValidationReport
+                {
+                    IsValid = false,
+                    IsBodyScaleValid = false,
+                    PonytailLengthMeasured = _lastScaleReport.PonytailLengthMeasured,
+                    ErrorKind = fitResult.ErrorKind,
+                    SuggestedScaleFactor = fitResult.ErrorKind == SiScaleErrorKind.CentimeterScaleDetected
+                        ? 0.01f
+                        : (fitResult.ErrorKind == SiScaleErrorKind.MillimeterScaleDetected ? 0.001f : 1.0f),
+                    Measured = _lastScaleReport.Measured,
+                    SummaryMessage = fitResult.SummaryMessage
+                };
+                Debug.LogError(fitResult.SummaryMessage, this);
+                return false;
+            }
+
+            ApplyFitProfileToInspector(fitResult.Profile);
+            return true;
         }
 
         /// <summary>
@@ -270,7 +413,7 @@ namespace Babinski.Unity.Character
         /// </summary>
         public HumanoidBonePoseSnapshot CapturePoseSnapshot()
         {
-            if (!_isBound)
+            if (!_hasResolvedBones)
             {
                 return BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
             }
@@ -344,7 +487,7 @@ namespace Babinski.Unity.Character
         }
 
         /// <summary>
-        /// レンダラ名が HS2 等の元髪メッシュらしいかを判定する（髪抜きチェック用）。
+        /// レンダラ名が HS2 固有の元髪メッシュらしいかを判定する（汎用名・Babinski 管理名は除外）。
         /// </summary>
         public static bool IsLikelyLegacyHairName(string objectName)
         {
@@ -354,7 +497,11 @@ namespace Babinski.Unity.Character
             }
 
             string lower = objectName.ToLowerInvariant();
-            if (lower.Contains("eyelash") || lower.Contains("eyebrow") || lower.Contains("mayuge") || lower.Contains("matsuge"))
+            if (lower.Contains("babinski") ||
+                lower.Contains("eyelash") ||
+                lower.Contains("eyebrow") ||
+                lower.Contains("mayuge") ||
+                lower.Contains("matsuge"))
             {
                 return false;
             }
@@ -368,6 +515,62 @@ namespace Babinski.Unity.Character
             }
 
             return lower == "hair" || lower.StartsWith("hair_") || lower.EndsWith("_hair");
+        }
+
+        /// <summary>
+        /// 指定 Renderer が HS2 等の元髪メッシュであり、Babinski 自身のコンポーネント管理対象でないかを判定する。
+        /// </summary>
+        public static bool IsLegacyHairRenderer(Renderer renderer)
+        {
+            if (renderer == null)
+            {
+                return false;
+            }
+
+            if (HasBabinskiManagedComponent(renderer.gameObject))
+            {
+                return false;
+            }
+
+            return IsLikelyLegacyHairName(renderer.name);
+        }
+
+        private static bool HasBabinskiManagedComponent(GameObject target)
+        {
+            if (target == null)
+            {
+                return false;
+            }
+
+            MonoBehaviour[] behaviours = target.GetComponents<MonoBehaviour>();
+            for (int i = 0; i < behaviours.Length; i++)
+            {
+                MonoBehaviour mb = behaviours[i];
+                if (mb == null || mb is Hs2CharacterRigBinding)
+                {
+                    continue;
+                }
+
+                string ns = mb.GetType().Namespace;
+                if (!string.IsNullOrEmpty(ns) && ns.StartsWith("Babinski.", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private CharacterScaleMetrics CaptureScaleMetrics(float ponytailLengthMeters)
+        {
+            HumanoidBonePoseSnapshot pose = CapturePoseSnapshot();
+            float boundsHeight = MeasureCharacterBoundsHeight();
+            float headHeight = EstimateHeadHeight(boundsHeight);
+            return BodySdfBoneRigBuilder.MeasureCharacterScaleMetrics(
+                pose,
+                boundsHeight,
+                headHeight,
+                ponytailLengthMeters);
         }
 
         private void Awake()
@@ -398,7 +601,7 @@ namespace Babinski.Unity.Character
                     continue;
                 }
 
-                if (IsLikelyLegacyHairName(r.name))
+                if (IsLegacyHairRenderer(r))
                 {
                     _detectedLegacyHairRendererCount++;
                     if (_autoDisableLegacyHairRenderers && r.enabled)
@@ -415,6 +618,12 @@ namespace Babinski.Unity.Character
                             r);
                     }
 
+                    continue;
+                }
+
+                // Babinski 自身の描画用コンポーネントを持つオブジェクトは元髪として無効化しない（素体身長計測にも混ぜない）
+                if (HasBabinskiManagedComponent(r.gameObject))
+                {
                     continue;
                 }
 
