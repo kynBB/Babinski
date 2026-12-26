@@ -87,7 +87,6 @@ namespace Babinski.Physics.Constraints
                 float dLambda = -(dist + alphaTilde * lambda) / denom;
                 float nextLambda = lambda + dLambda;
                 float tensionNewtons = math.abs(nextLambda) * invDtSq;
-                state.GrabPinTensionsNewtons[p] = tensionNewtons;
 
                 // 保持限界張力を超えたら指からすり抜け解除する
                 if (pin.MaxTensionNewtons > 0.0f && tensionNewtons > pin.MaxTensionNewtons)
@@ -99,11 +98,13 @@ namespace Babinski.Physics.Constraints
                     float clampedNextLambda = math.clamp(nextLambda, -maxLambda, maxLambda);
                     float clampedDeltaLambda = clampedNextLambda - lambda;
                     state.LambdaGrabPin[p] = clampedNextLambda;
+                    state.GrabPinTensionsNewtons[p] = math.abs(clampedNextLambda) * invDtSq;
                     state.Positions[nodeIdx] = x + (w * clampedDeltaLambda) * dir;
                     continue;
                 }
 
                 state.LambdaGrabPin[p] = nextLambda;
+                state.GrabPinTensionsNewtons[p] = tensionNewtons;
                 state.Positions[nodeIdx] = x + (w * dLambda) * dir;
             }
         }
@@ -136,7 +137,7 @@ namespace Babinski.Physics.Constraints
                 float3 deltaSphere = currCenter - prevCenter;
 
                 float muStatic = math.max(0.0f, sphere.Friction);
-                float muDynamic = muStatic * 0.7f;
+                float muDynamic = muStatic * (2.0f / 3.0f);
 
                 for (int r = 0; r < state.RodCount; r++)
                 {
