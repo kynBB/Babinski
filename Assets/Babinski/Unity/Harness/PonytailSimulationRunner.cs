@@ -36,6 +36,7 @@ namespace Babinski.Unity.Harness
         private const int PeriodHistoryCapacity = 360;
         private const float PeriodSampleInterval = 1.0f / 60.0f;
         private const float SingleFrameStepDt = 1.0f / 60.0f;
+        private const float ReferenceLengthMeters = 0.40f;
 
         [Header("References")]
         [SerializeField] private StandardMotionDriver _motionDriver;
@@ -52,6 +53,7 @@ namespace Babinski.Unity.Harness
         [SerializeField] private float _lengthMeters = 0.40f;
         [Range(0.03f, 0.25f)]
         [SerializeField] private float _totalMassKg = 0.090f;
+        [SerializeField] private bool _scaleMassWithLength = true;
         [Range(0.2f, 3.0f)]
         [SerializeField] private float _stiffnessScale = 1.0f;
         [Range(0.0f, 1.0f)]
@@ -64,7 +66,9 @@ namespace Babinski.Unity.Harness
         [Range(-180.0f, 180.0f)]
         [SerializeField] private float _windAzimuthDegrees = 90.0f;
         [Range(0.0f, 4.0f)]
-        [SerializeField] private float _windTurbulenceAmplitude = 0.5f;
+        [SerializeField] private float _windTurbulenceAmplitude = 0.0f;
+        [Range(0.2f, 4.0f)]
+        [SerializeField] private float _windTurbulenceFrequency = 1.2f;
 
         [Header("Playback Control")]
         [Range(0.05f, 1.0f)]
@@ -75,8 +79,13 @@ namespace Babinski.Unity.Harness
         private MotionFrameSample _prevMotionSample;
         private MotionFrameSample _currMotionSample;
         private BodySdfRigPair _lastBodySdfRigPair;
+        private WindField _lastWindField;
         private float _motionTime;
         private bool _hasInitializedPose;
+
+        private float _gustRemainingSeconds;
+        private float _gustDurationSeconds;
+        private float _gustPeakBoostMetersPerSec;
 
         private int _pendingFrameSteps;
         private int _pendingSingleSubsteps;
@@ -96,7 +105,9 @@ namespace Babinski.Unity.Harness
         public StandardMotionDriver MotionDriver => _motionDriver;
         public MotionFrameSample CurrentMotionSample => _currMotionSample;
         public BodySdfRigPair LastBodySdfRigPair => _lastBodySdfRigPair;
+        public WindField LastWindField => _lastWindField;
         public RuntimeKpiSnapshot LatestKpi => _latestKpi;
+        public bool IsGustActive => _gustRemainingSeconds > 0.0f;
 
         public int RodCount => _rodCount;
         public int SegmentsPerRod => _segmentsPerRod;
@@ -167,6 +178,43 @@ namespace Babinski.Unity.Harness
             set => _windTurbulenceAmplitude = math.clamp(value, 0.0f, 4.0f);
         }
 
+        public float WindTurbulenceFrequency
+        {
+            get => _windTurbulenceFrequency;
+            set => _windTurbulenceFrequency = math.clamp(value, 0.2f, 4.0f);
+        }
+
+        public float TieElevationDegrees
+        {
+            get => _motionDriver != null ? _motionDriver.TieElevationDegrees : 22.0f;
+            set
+            {
+                if (_motionDriver != null)
+                {
+                    _motionDriver.TieElevationDegrees = math.clamp(value, -25.0f, 50.0f);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 現在の風向へ一時的な滑らかガスト（突風パルス）を WindField へ注入する（Zero-GC）。
+        /// </summary>
+        public void TriggerWindGust(float peakBoostMetersPerSec = 4.5f, float durationSeconds = 0.90f)
+        {
+            _gustPeakBoostMetersPerSec = math.clamp(peakBoostMetersPerSec, 0.5f, 12.0f);
+            _gustDurationSeconds = math.clamp(durationSeconds, 0.15f, 4.0f);
+            _gustRemainingSeconds = _gustDurationSeconds;
+        }
+
+        /// <summary>風速・乱流・進行中ガストをすべて無風状態へ戻す。</summary>
+        public void ClearWind()
+        {
+            _windSpeedMetersPerSec = 0.0f;
+            _windTurbulenceAmplitude = 0.0f;
+            _gustRemainingSeconds = 0.0f;
+            _lastWindField = WindField.Calm;
+        }
+
         public float TimeScale
         {
             get => _timeScale;
@@ -219,6 +267,8 @@ namespace Babinski.Unity.Harness
             EnsureSolverCreated();
 
             _motionTime = 0.0f;
+            _gustRemainingSeconds = 0.0f;
+            _lastWindField = WindField.Calm;
             _pendingFrameSteps = 0;
             _pendingSingleSubsteps = 0;
             _historyHead = 0;
@@ -316,12 +366,18 @@ namespace Babinski.Unity.Harness
             }
 
             _motionTime += simDt;
+            if (_gustRemainingSeconds > 0.0f)
+            {
+                _gustRemainingSeconds = math.max(0.0f, _gustRemainingSeconds - simDt);
+            }
+
             _currMotionSample = EvaluateCurrentPose(_motionTime);
 
             TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, _currMotionSample.TieFrame);
             BodySdfRigPair bodySdf = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
             _lastBodySdfRigPair = bodySdf;
             WindField wind = BuildWindField();
+            _lastWindField = wind;
 
             _stepStopwatch.Restart();
             int executedSubsteps;
@@ -386,7 +442,11 @@ namespace Babinski.Unity.Harness
             profile.RodCount = math.clamp(_rodCount, 1, 24);
             profile.SegmentsPerRod = math.clamp(_segmentsPerRod, 4, 32);
             profile.LengthMeters = math.clamp(_lengthMeters, 0.20f, 0.65f);
-            profile.TotalMassKg = math.clamp(_totalMassKg, 0.02f, 0.30f);
+
+            // design_spec_v2 §3.3: 長さ変更時はセグメント長 l と総質量 M_total を比例更新する
+            float lengthRatio = _scaleMassWithLength ? (profile.LengthMeters / ReferenceLengthMeters) : 1.0f;
+            profile.TotalMassKg = math.clamp(_totalMassKg * lengthRatio, 0.02f, 0.30f);
+
             profile.StiffnessScale = math.clamp(_stiffnessScale, 0.2f, 3.0f);
             profile.Wetness = math.clamp(_wetness, 0.0f, 1.0f);
             return profile;
@@ -396,11 +456,22 @@ namespace Babinski.Unity.Harness
         {
             float azRad = math.radians(_windAzimuthDegrees);
             float3 dir = new float3(math.sin(azRad), 0.0f, math.cos(azRad));
+
+            float gustEnvelope = 0.0f;
+            if (_gustRemainingSeconds > 0.0f && _gustDurationSeconds > 1e-4f)
+            {
+                float progress = 1.0f - math.saturate(_gustRemainingSeconds / _gustDurationSeconds);
+                gustEnvelope = math.sin(math.PI * progress);
+            }
+
+            float effectiveSpeed = _windSpeedMetersPerSec + _gustPeakBoostMetersPerSec * gustEnvelope;
+            float effectiveTurbulence = _windTurbulenceAmplitude + (_gustPeakBoostMetersPerSec * 0.35f) * gustEnvelope;
+
             return new WindField
             {
-                BaseVelocity = dir * _windSpeedMetersPerSec,
-                TurbulenceAmplitude = _windSpeedMetersPerSec > 0.01f ? _windTurbulenceAmplitude : 0.0f,
-                TurbulenceFrequency = 1.2f,
+                BaseVelocity = dir * effectiveSpeed,
+                TurbulenceAmplitude = effectiveTurbulence,
+                TurbulenceFrequency = math.clamp(_windTurbulenceFrequency, 0.2f, 4.0f),
                 Time = (float)_solver.TotalSimulatedTime
             };
         }

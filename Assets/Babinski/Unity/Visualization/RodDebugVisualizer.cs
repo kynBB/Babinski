@@ -29,6 +29,7 @@ namespace Babinski.Unity.Visualization
         [SerializeField] private bool _showTipTrails = true;
         [SerializeField] private bool _showTieFrame = false;
         [SerializeField] private bool _whiteBackgroundSilhouette = false;
+        [SerializeField] private bool _manageCameraBackground = true;
 
         [Header("Dimensions")]
         [SerializeField] private float _materialFrameAxisLength = 0.016f;
@@ -75,6 +76,12 @@ namespace Babinski.Unity.Visualization
         {
             get => _showTieFrame;
             set => _showTieFrame = value;
+        }
+
+        public bool ManageCameraBackground
+        {
+            get => _manageCameraBackground;
+            set => _manageCameraBackground = value;
         }
 
         public bool WhiteBackgroundSilhouette
@@ -215,6 +222,11 @@ namespace Babinski.Unity.Visualization
 
         private void SyncCameraBackground()
         {
+            if (!_manageCameraBackground)
+            {
+                return;
+            }
+
             Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
             if (cam == null)
             {
@@ -263,11 +275,11 @@ namespace Babinski.Unity.Visualization
             _indices.Clear();
 
             Color32 rodColor = _whiteBackgroundSilhouette
-                ? new Color32(15, 15, 15, 255)
+                ? new Color32(0, 0, 0, 255)
                 : new Color32(248, 248, 250, 255);
 
             Color32 rodTipColor = _whiteBackgroundSilhouette
-                ? new Color32(40, 40, 40, 255)
+                ? new Color32(0, 0, 0, 255)
                 : new Color32(215, 232, 255, 255);
 
             if (_showGuideRods)
@@ -288,7 +300,7 @@ namespace Babinski.Unity.Visualization
             if (_showBodySdf)
             {
                 Color32 sdfColor = _whiteBackgroundSilhouette
-                    ? new Color32(120, 120, 120, 160)
+                    ? new Color32(0, 0, 0, 255)
                     : new Color32(70, 195, 225, 180);
                 AppendBodySdf(_runner.LastBodySdfRigPair, sdfColor);
             }

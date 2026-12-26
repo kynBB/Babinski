@@ -1,4 +1,6 @@
+using Babinski.Physics.Data;
 using Babinski.Unity.Harness;
+using Babinski.Unity.Rendering;
 using Babinski.Unity.Visualization;
 using Unity.Mathematics;
 using UnityEngine;
@@ -6,13 +8,18 @@ using UnityEngine;
 namespace Babinski.Unity.UI
 {
     /// <summary>
-    /// Phase 1 デバッグハーネス用の軽量 IMGUI オーバーレイ。
-    /// 外部 UI アセット・Legacy Input Manager に依存せず、リアルタイム KPI・スロー再生・
-    /// コマ送り・標準テスト動作切替・簡易物理スライダー・可視化トグルを提供する。
+    /// Stage 1 展示・検証スタジオ用の軽量 IMGUI オーバーレイ UI。
+    /// 外部 UI アセット・Legacy Input Manager に依存せず以下をリアルタイム統合制御する:
+    /// - 自由オービットカメラ制御（プリセット・Follow Tie・リセット）
+    /// - 再生制御（スローモーション 1x / 0.5x / 0.25x / 0.1x、一時停止＋1フレーム／1サブステップコマ送り）
+    /// - 環境制御（風向・風速・ガスト／乱流振幅＆周波数・突風パルス -> WindField）
+    /// - 必須の物理スライダー5種（長さ・毛量・硬さ・湿り気・結び目位置 -> Physics + Compute Shader + Hair Shader）
+    /// - 検証・可視化トグル（ガイドロッド・SDF ボディ・毛先トレイル・白黒シルエットモード・リアルタイム KPI HUD）
     /// </summary>
     public sealed class KpiHudOverlay : MonoBehaviour
     {
         private static readonly float[] SlowMoPresets = { 1.0f, 0.5f, 0.25f, 0.1f };
+        private static readonly string[] SlowMoLabels = { "1x", "0.5x", "0.25x", "0.1x" };
         private static readonly MotionPreset[] MotionPresets =
         {
             MotionPreset.Idle,
@@ -22,21 +29,70 @@ namespace Babinski.Unity.UI
             MotionPreset.JumpLanding,
             MotionPreset.ShoulderTiltTest
         };
+        private static readonly string[] MotionPresetLabels =
+        {
+            StandardMotionDriver.GetPresetDisplayName(MotionPreset.Idle),
+            StandardMotionDriver.GetPresetDisplayName(MotionPreset.SuddenTurn90),
+            StandardMotionDriver.GetPresetDisplayName(MotionPreset.Nodding),
+            StandardMotionDriver.GetPresetDisplayName(MotionPreset.FigureEightJogging),
+            StandardMotionDriver.GetPresetDisplayName(MotionPreset.JumpLanding),
+            StandardMotionDriver.GetPresetDisplayName(MotionPreset.ShoulderTiltTest)
+        };
+
+        private static readonly Color OkColor = new Color(0.55f, 1.0f, 0.65f);
+        private static readonly Color WarnColor = new Color(1.0f, 0.45f, 0.45f);
+        private static readonly Color ErrorColor = new Color(1.0f, 0.35f, 0.35f);
+        private static readonly Color ActiveBlueColor = new Color(0.65f, 0.9f, 1.0f);
+        private static readonly Color ActiveGreenColor = new Color(0.65f, 1.0f, 0.75f);
 
         [SerializeField] private PonytailSimulationRunner _runner;
         [SerializeField] private RodDebugVisualizer _visualizer;
         [SerializeField] private DebugOrbitCamera _orbitCamera;
+        [SerializeField] private StrandExpandController _strandExpand;
+        [SerializeField] private BabinskiHairRenderer _hairRenderer;
+
         [SerializeField] private bool _showControls = true;
+        [SerializeField] private bool _showKpiHud = true;
 
-        private Rect _kpiRect = new Rect(12.0f, 12.0f, 290.0f, 185.0f);
-        private Rect _controlRect = new Rect(0.0f, 12.0f, 320.0f, 640.0f);
+        private Rect _kpiRect = new Rect(12.0f, 12.0f, 305.0f, 224.0f);
+        private Rect _controlRect = new Rect(0.0f, 12.0f, 340.0f, 720.0f);
         private Vector2 _scrollPos;
+        private GUIStyle _cachedRichLabelStyle;
 
-        public void Configure(PonytailSimulationRunner runner, RodDebugVisualizer visualizer, DebugOrbitCamera orbitCamera = null)
+        public bool ShowControls
+        {
+            get => _showControls;
+            set => _showControls = value;
+        }
+
+        public bool ShowKpiHud
+        {
+            get => _showKpiHud;
+            set => _showKpiHud = value;
+        }
+
+        public void Configure(
+            PonytailSimulationRunner runner,
+            RodDebugVisualizer visualizer,
+            DebugOrbitCamera orbitCamera = null)
         {
             _runner = runner;
             _visualizer = visualizer;
             _orbitCamera = orbitCamera;
+        }
+
+        public void Configure(
+            PonytailSimulationRunner runner,
+            RodDebugVisualizer visualizer,
+            DebugOrbitCamera orbitCamera,
+            StrandExpandController strandExpand,
+            BabinskiHairRenderer hairRenderer)
+        {
+            _runner = runner;
+            _visualizer = visualizer;
+            _orbitCamera = orbitCamera;
+            _strandExpand = strandExpand;
+            _hairRenderer = hairRenderer;
         }
 
         /// <summary>
@@ -44,7 +100,7 @@ namespace Babinski.Unity.UI
         /// </summary>
         public bool IsPointerOverHud(Vector2 guiMousePos)
         {
-            if (_kpiRect.Contains(guiMousePos))
+            if (_showKpiHud && _kpiRect.Contains(guiMousePos))
             {
                 return true;
             }
@@ -63,6 +119,16 @@ namespace Babinski.Unity.UI
             {
                 _visualizer = GetComponent<RodDebugVisualizer>();
             }
+
+            if (_strandExpand == null)
+            {
+                _strandExpand = GetComponent<StrandExpandController>();
+            }
+
+            if (_hairRenderer == null)
+            {
+                _hairRenderer = GetComponent<BabinskiHairRenderer>();
+            }
         }
 
         private void OnGUI()
@@ -72,12 +138,16 @@ namespace Babinski.Unity.UI
                 return;
             }
 
+            EnsureStyles();
             HandleKeyboardShortcuts(Event.current);
 
-            DrawKpiPanel();
+            if (_showKpiHud)
+            {
+                DrawKpiPanel();
+            }
 
-            _controlRect.x = math.max(312.0f, Screen.width - _controlRect.width - 12.0f);
-            _controlRect.height = math.min(680.0f, math.max(240.0f, Screen.height - 24.0f));
+            _controlRect.x = math.max(324.0f, Screen.width - _controlRect.width - 12.0f);
+            _controlRect.height = math.min(760.0f, math.max(260.0f, Screen.height - 24.0f));
 
             if (_showControls)
             {
@@ -85,8 +155,8 @@ namespace Babinski.Unity.UI
             }
             else
             {
-                Rect toggleRect = new Rect(Screen.width - 128.0f, 12.0f, 116.0f, 26.0f);
-                if (GUI.Button(toggleRect, "Show HUD (H)"))
+                Rect toggleRect = new Rect(Screen.width - 134.0f, 12.0f, 122.0f, 26.0f);
+                if (GUI.Button(toggleRect, "Show Studio (H)"))
                 {
                     _showControls = true;
                 }
@@ -126,6 +196,16 @@ namespace Babinski.Unity.UI
                     _showControls = !_showControls;
                     e.Use();
                     break;
+
+                case KeyCode.K:
+                    _showKpiHud = !_showKpiHud;
+                    e.Use();
+                    break;
+
+                case KeyCode.B:
+                    SetUnifiedSilhouetteMode(!GetUnifiedSilhouetteMode());
+                    e.Use();
+                    break;
             }
         }
 
@@ -133,15 +213,22 @@ namespace Babinski.Unity.UI
         {
             RuntimeKpiSnapshot kpi = _runner.LatestKpi;
 
-            GUILayout.BeginArea(_kpiRect, "Babinski Phase 1 KPI", GUI.skin.window);
+            GUILayout.BeginArea(_kpiRect, "Babinski Stage 1 KPI", GUI.skin.window);
 
             GUILayout.Label($"FPS: {kpi.SmoothedFps:F1}   Time: {kpi.TotalSimulatedTime:F2} s");
             GUILayout.Label($"Physics: {kpi.PhysicsStepMilliseconds:F2} ms ({kpi.LastSubstepCount} substeps)");
-            GUILayout.Label($"Topology: {kpi.RodCount} rods x {kpi.SegmentsPerRod} segs");
+            GUILayout.Label($"Guides: {kpi.RodCount} rods x {kpi.SegmentsPerRod} segs");
+
+            if (_strandExpand != null)
+            {
+                string gpuState = _strandExpand.HasValidOutput ? "ACTIVE" : "NO COMPUTE";
+                GUILayout.Label(
+                    $"GPU Strands: {_strandExpand.ActiveStrandCount:N0} x {_strandExpand.SegmentsPerStrand} ({gpuState}, reallocs:{_strandExpand.BufferReallocationCount})");
+            }
 
             Color prevColor = GUI.color;
             bool lengthOk = math.isfinite(kpi.MaxLengthErrorRatio) && kpi.MaxLengthErrorRatio < 0.005f;
-            GUI.color = lengthOk ? new Color(0.55f, 1.0f, 0.65f) : new Color(1.0f, 0.45f, 0.45f);
+            GUI.color = lengthOk ? OkColor : WarnColor;
             GUILayout.Label($"Stretch Error: {kpi.MaxLengthErrorRatio * 100.0f:F3}%  (target < 0.5%)");
             GUI.color = prevColor;
 
@@ -150,23 +237,56 @@ namespace Babinski.Unity.UI
                 : "-- (settling / static)";
             GUILayout.Label($"Est. Period T1: {periodText}");
 
-            GUI.color = kpi.IsAllFinite ? new Color(0.55f, 1.0f, 0.65f) : new Color(1.0f, 0.35f, 0.35f);
+            WindField wind = _runner.LastWindField;
+            float windMag = math.length(wind.BaseVelocity);
+            string gustLabel = _runner.IsGustActive ? " [GUST]" : string.Empty;
+            GUILayout.Label($"Wind: {windMag:F1} m/s  Turb: {wind.TurbulenceAmplitude:F2} m/s{gustLabel}");
+
+            GUI.color = kpi.IsAllFinite ? OkColor : ErrorColor;
             GUILayout.Label(kpi.IsAllFinite ? "State: FINITE OK" : "State: NON-FINITE DETECTED!");
             GUI.color = prevColor;
 
             string playState = _runner.IsPaused ? "PAUSED" : $"PLAY {_runner.TimeScale:0.##}x";
-            GUILayout.Label($"Playback: {playState}  [Space/N/R/H]");
+            GUILayout.Label($"Playback: {playState}  [Space/N/R/B/K/H]");
 
             GUILayout.EndArea();
         }
 
         private void DrawControlPanel()
         {
-            GUILayout.BeginArea(_controlRect, "Phase 1 Debug Harness", GUI.skin.window);
+            GUILayout.BeginArea(_controlRect, "Babinski Stage 1 Studio", GUI.skin.window);
             _scrollPos = GUILayout.BeginScrollView(_scrollPos);
 
-            // 1. 再生制御
-            GUILayout.Label("<b>Playback Control</b>", RichLabelStyle());
+            DrawPlaybackSection();
+            GUILayout.Space(8.0f);
+
+            DrawPhysicsSlidersSection();
+            GUILayout.Space(8.0f);
+
+            DrawWindEnvironmentSection();
+            GUILayout.Space(8.0f);
+
+            DrawMotionPresetSection();
+            GUILayout.Space(8.0f);
+
+            DrawVisualizationSection();
+            GUILayout.Space(8.0f);
+
+            DrawCameraSection();
+
+            GUILayout.Space(6.0f);
+            if (GUILayout.Button("Hide Studio Panel (H)"))
+            {
+                _showControls = false;
+            }
+
+            GUILayout.EndScrollView();
+            GUILayout.EndArea();
+        }
+
+        private void DrawPlaybackSection()
+        {
+            GUILayout.Label("<b>1. Playback Control</b>", _cachedRichLabelStyle);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button(_runner.IsPaused ? "Resume (Space)" : "Pause (Space)"))
             {
@@ -205,10 +325,10 @@ namespace Babinski.Unity.UI
                 Color prev = GUI.color;
                 if (selected)
                 {
-                    GUI.color = new Color(0.65f, 0.9f, 1.0f);
+                    GUI.color = ActiveBlueColor;
                 }
 
-                if (GUILayout.Button($"{scale:0.##}x"))
+                if (GUILayout.Button(SlowMoLabels[i]))
                 {
                     _runner.TimeScale = scale;
                     _runner.IsPaused = false;
@@ -219,113 +339,222 @@ namespace Babinski.Unity.UI
 
             GUILayout.EndHorizontal();
 
-            GUILayout.Space(8.0f);
+            _runner.TimeScale = DrawLabeledSlider("Time Scale", _runner.TimeScale, 0.05f, 1.0f, "F2", "x");
+        }
 
-            // 2. 標準テスト動作プリセット
-            if (_runner.MotionDriver != null)
+        private void DrawPhysicsSlidersSection()
+        {
+            GUILayout.Label("<b>2. Hair Physics Sliders (5 Core)</b>", _cachedRichLabelStyle);
+
+            // 1. 長さ（0.20 - 0.65 m: l と M_total を比例更新）
+            _runner.LengthMeters = DrawLabeledSlider("Length", _runner.LengthMeters, 0.20f, 0.65f, "F2", " m");
+
+            // 2. 毛量（2,000 - 12,000 本: GPU バッファ再確保ゼロで activeStrandCount 切替）
+            if (_strandExpand != null)
             {
-                GUILayout.Label("<b>Standard Motion Presets</b>", RichLabelStyle());
-                MotionPreset active = _runner.MotionDriver.Preset;
-                for (int i = 0; i < MotionPresets.Length; i++)
-                {
-                    MotionPreset preset = MotionPresets[i];
-                    Color prev = GUI.color;
-                    if (preset == active)
-                    {
-                        GUI.color = new Color(0.65f, 1.0f, 0.75f);
-                    }
-
-                    if (GUILayout.Button(StandardMotionDriver.GetPresetDisplayName(preset)))
-                    {
-                        _runner.SelectMotionPreset(preset, resetSimulation: true);
-                        if (_visualizer != null)
-                        {
-                            _visualizer.ClearTrailHistory();
-                        }
-                    }
-
-                    GUI.color = prev;
-                }
-
-                GUILayout.Space(8.0f);
+                float nextStrands = DrawLabeledSlider(
+                    "Volume",
+                    _strandExpand.ActiveStrandCount,
+                    StrandExpandController.MinActiveStrands,
+                    _strandExpand.MaxStrandCount,
+                    "F0",
+                    " str");
+                int quantized = (int)(math.round(nextStrands / 100.0f) * 100.0f);
+                _strandExpand.ActiveStrandCount = math.clamp(
+                    quantized,
+                    StrandExpandController.MinActiveStrands,
+                    _strandExpand.MaxStrandCount);
             }
 
-            // 3. 簡易物理スライダー
-            GUILayout.Label("<b>Hair & Environment Sliders</b>", RichLabelStyle());
-
-            _runner.LengthMeters = DrawLabeledSlider("Length", _runner.LengthMeters, 0.20f, 0.65f, "F2", " m");
+            // 3. 硬さ（0.2x - 3.0x）
             _runner.StiffnessScale = DrawLabeledSlider("Stiffness", _runner.StiffnessScale, 0.2f, 3.0f, "F2", "x");
-            _runner.Wetness = DrawLabeledSlider("Wetness", _runner.Wetness, 0.0f, 1.0f, "F2", "");
 
+            // 4. 湿り気（0.0 - 1.0: 物理コア + Compute クランピング + シェーダ艶を同時連動）
+            float nextWetness = DrawLabeledSlider("Wetness", _runner.Wetness, 0.0f, 1.0f, "F2", "");
+            if (math.abs(nextWetness - _runner.Wetness) > 1e-4f)
+            {
+                _runner.Wetness = nextWetness;
+                if (_strandExpand != null)
+                {
+                    _strandExpand.Wetness = nextWetness;
+                }
+
+                if (_hairRenderer != null)
+                {
+                    _hairRenderer.Wetness = nextWetness;
+                }
+            }
+
+            // 5. 結び目位置（ハイポニー〜ローポニー）
             if (_runner.MotionDriver != null)
             {
-                _runner.MotionDriver.TieElevationDegrees = DrawLabeledSlider(
+                _runner.TieElevationDegrees = DrawLabeledSlider(
                     "Tie Height",
-                    _runner.MotionDriver.TieElevationDegrees,
+                    _runner.TieElevationDegrees,
                     -25.0f,
                     50.0f,
                     "F0",
                     " deg");
             }
+        }
 
-            _runner.WindSpeedMetersPerSec = DrawLabeledSlider("Wind Speed", _runner.WindSpeedMetersPerSec, 0.0f, 10.0f, "F1", " m/s");
+        private void DrawWindEnvironmentSection()
+        {
+            GUILayout.Label("<b>3. Environment (WindField)</b>", _cachedRichLabelStyle);
+
             _runner.WindAzimuthDegrees = DrawLabeledSlider("Wind Dir", _runner.WindAzimuthDegrees, -180.0f, 180.0f, "F0", " deg");
-            _runner.WindTurbulenceAmplitude = DrawLabeledSlider("Turbulence", _runner.WindTurbulenceAmplitude, 0.0f, 3.0f, "F2", " m/s");
+            _runner.WindSpeedMetersPerSec = DrawLabeledSlider("Wind Speed", _runner.WindSpeedMetersPerSec, 0.0f, 12.0f, "F1", " m/s");
+            _runner.WindTurbulenceAmplitude = DrawLabeledSlider("Gust / Turb", _runner.WindTurbulenceAmplitude, 0.0f, 4.0f, "F2", " m/s");
+            _runner.WindTurbulenceFrequency = DrawLabeledSlider("Turb Freq", _runner.WindTurbulenceFrequency, 0.2f, 4.0f, "F2", " Hz");
 
-            _runner.EnableBodySdf = GUILayout.Toggle(_runner.EnableBodySdf, "Enable Body Smooth-Min SDF");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Trigger Gust Pulse"))
+            {
+                _runner.TriggerWindGust(4.5f, 0.90f);
+            }
 
-            GUILayout.Space(8.0f);
+            if (GUILayout.Button("Calm Wind", GUILayout.Width(96.0f)))
+            {
+                _runner.ClearWind();
+            }
 
-            // 4. 可視化トグル
+            GUILayout.EndHorizontal();
+        }
+
+        private void DrawMotionPresetSection()
+        {
+            if (_runner.MotionDriver == null)
+            {
+                return;
+            }
+
+            GUILayout.Label("<b>4. Standard Motion Presets</b>", _cachedRichLabelStyle);
+            MotionPreset active = _runner.MotionDriver.Preset;
+            for (int i = 0; i < MotionPresets.Length; i++)
+            {
+                MotionPreset preset = MotionPresets[i];
+                Color prev = GUI.color;
+                if (preset == active)
+                {
+                    GUI.color = ActiveGreenColor;
+                }
+
+                if (GUILayout.Button(MotionPresetLabels[i]))
+                {
+                    _runner.SelectMotionPreset(preset, resetSimulation: true);
+                    if (_visualizer != null)
+                    {
+                        _visualizer.ClearTrailHistory();
+                    }
+                }
+
+                GUI.color = prev;
+            }
+        }
+
+        private void DrawVisualizationSection()
+        {
+            GUILayout.Label("<b>5. Verification & Visualization</b>", _cachedRichLabelStyle);
+
+            if (_hairRenderer != null)
+            {
+                _hairRenderer.RenderEnabled = GUILayout.Toggle(_hairRenderer.RenderEnabled, "Hair Strands (URP Ribbon)");
+                _hairRenderer.UseIndirectDraw = GUILayout.Toggle(_hairRenderer.UseIndirectDraw, "Use Indirect Draw (RenderPrimitivesIndirect)");
+            }
+
             if (_visualizer != null)
             {
-                GUILayout.Label("<b>Visualization</b>", RichLabelStyle());
-                _visualizer.ShowGuideRods = GUILayout.Toggle(_visualizer.ShowGuideRods, "Guide Rods (White Lines)");
+                _visualizer.ShowGuideRods = GUILayout.Toggle(_visualizer.ShowGuideRods, "Guide Rods (Lines)");
                 _visualizer.ShowMaterialFrames = GUILayout.Toggle(_visualizer.ShowMaterialFrames, "Material Frames (Twist d1/d2)");
-                _visualizer.ShowBodySdf = GUILayout.Toggle(_visualizer.ShowBodySdf, "Body Smooth-Min SDF Wireframe");
+                _visualizer.ShowBodySdf = GUILayout.Toggle(_visualizer.ShowBodySdf, "SDF Body Wireframe");
                 _visualizer.ShowTipTrails = GUILayout.Toggle(_visualizer.ShowTipTrails, "Tip Trails");
                 _visualizer.ShowTieFrame = GUILayout.Toggle(_visualizer.ShowTieFrame, "TieFrame Axes");
-                _visualizer.WhiteBackgroundSilhouette = GUILayout.Toggle(_visualizer.WhiteBackgroundSilhouette, "White BG / Black Lines Mode");
             }
 
-            // 5. カメラ視点プリセット
-            if (_orbitCamera != null)
+            _runner.EnableBodySdf = GUILayout.Toggle(_runner.EnableBodySdf, "Enable Body Smooth-Min SDF Collision");
+
+            bool prevSil = GetUnifiedSilhouetteMode();
+            bool nextSil = GUILayout.Toggle(prevSil, "B/W Silhouette Mode (B)");
+            if (nextSil != prevSil)
             {
-                GUILayout.Space(8.0f);
-                GUILayout.Label("<b>Camera Presets (RMB Orbit / Wheel)</b>", RichLabelStyle());
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("Back")) _orbitCamera.SetViewAngles(180.0f, 10.0f, 1.05f);
-                if (GUILayout.Button("Side")) _orbitCamera.SetViewAngles(90.0f, 8.0f, 1.10f);
-                if (GUILayout.Button("3/4")) _orbitCamera.SetViewAngles(140.0f, 14.0f, 1.15f);
-                GUILayout.EndHorizontal();
+                SetUnifiedSilhouetteMode(nextSil);
             }
 
-            GUILayout.Space(6.0f);
-            if (GUILayout.Button("Hide HUD (H)"))
+            _showKpiHud = GUILayout.Toggle(_showKpiHud, "Realtime KPI HUD (K)");
+        }
+
+        private void DrawCameraSection()
+        {
+            if (_orbitCamera == null)
             {
-                _showControls = false;
+                return;
             }
 
-            GUILayout.EndScrollView();
-            GUILayout.EndArea();
+            GUILayout.Label("<b>6. Free Orbit Camera (Drag / Wheel)</b>", _cachedRichLabelStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Back")) _orbitCamera.SetPresetView(CameraViewPreset.Back);
+            if (GUILayout.Button("Side")) _orbitCamera.SetPresetView(CameraViewPreset.Side);
+            if (GUILayout.Button("3/4")) _orbitCamera.SetPresetView(CameraViewPreset.ThreeQuarter);
+            if (GUILayout.Button("Front")) _orbitCamera.SetPresetView(CameraViewPreset.Front);
+            if (GUILayout.Button("Top")) _orbitCamera.SetPresetView(CameraViewPreset.Top);
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            _orbitCamera.FollowTiePosition = GUILayout.Toggle(_orbitCamera.FollowTiePosition, "Follow Tie");
+            _orbitCamera.AllowLeftDragOrbit = GUILayout.Toggle(_orbitCamera.AllowLeftDragOrbit, "LMB Orbit");
+            if (GUILayout.Button("Reset Cam", GUILayout.Width(84.0f)))
+            {
+                _orbitCamera.ResetCamera();
+            }
+
+            GUILayout.EndHorizontal();
+        }
+
+        private bool GetUnifiedSilhouetteMode()
+        {
+            if (_hairRenderer != null)
+            {
+                return _hairRenderer.SilhouetteMode;
+            }
+
+            return _visualizer != null && _visualizer.WhiteBackgroundSilhouette;
+        }
+
+        private void SetUnifiedSilhouetteMode(bool enabled)
+        {
+            if (_hairRenderer != null)
+            {
+                _hairRenderer.SilhouetteMode = enabled;
+            }
+            else
+            {
+                BabinskiHairRenderer.SetGlobalSilhouetteFlag(enabled);
+            }
+
+            if (_visualizer != null)
+            {
+                _visualizer.WhiteBackgroundSilhouette = enabled;
+            }
+        }
+
+        private void EnsureStyles()
+        {
+            if (_cachedRichLabelStyle == null)
+            {
+                _cachedRichLabelStyle = new GUIStyle(GUI.skin.label)
+                {
+                    richText = true
+                };
+            }
         }
 
         private static float DrawLabeledSlider(string label, float value, float min, float max, string format, string unit)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"{label}: {value.ToString(format)}{unit}", GUILayout.Width(135.0f));
+            GUILayout.Label($"{label}: {value.ToString(format)}{unit}", GUILayout.Width(148.0f));
             float next = GUILayout.HorizontalSlider(value, min, max);
             GUILayout.EndHorizontal();
             return next;
-        }
-
-        private static GUIStyle RichLabelStyle()
-        {
-            GUIStyle style = new GUIStyle(GUI.skin.label)
-            {
-                richText = true
-            };
-            return style;
         }
     }
 }
