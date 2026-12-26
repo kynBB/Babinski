@@ -26,16 +26,19 @@
 - `float4 rotation`（マテリアルフレーム・クォータニオン）
 - 計 32 bytes / node。24本 × 25ノード ＝ 600ノード（約 19 KB / frame と極小）。
 
-### 2.2 `StrandSeedGpu`（毛量・結び目変更時のみ再生成）
-各描画ストランド $s \in [0, S_{\max})$ が持つ不変属性：
-- `uint primaryGuideId`（主ガイドロッド ID）
-- `uint secondaryGuideId`（補間用隣接ガイド ID）
-- `float guideBlend`（隣接ガイドとのブレンド重み）
-- `float2 rootLocalOffset`（ガイド断面内の基準オフセット）
-- `float lengthScale`（毛先の自然な不揃い用、$0.88\text{–}1.04$）
-- `float clumpWeight`（主束への引き寄せ強度、湿り気スライダーと乗算）
-- `float frizzPhase` / `float frizzAmp`（微うねり・ほつれ毛用シード）
-- `uint regionFlag`（`0`: ポニーテール本体、`1`: 頭頂部ベース髪）
+### 2.2 `StrandSeedGpu`（毛量・結び目変更時のみ再生成、48 bytes 整列）
+各描画ストランド $s \in [0, S_{\max})$ が持つ不変属性（C# `HairGpuStructs.StrandSeedGpu` / HLSL `StrandExpand.compute` 厳密一致レイアウト）：
+- `uint primaryGuideId`（主ガイドロッド ID、offset 0..3）
+- `uint secondaryGuideId`（補間用隣接ガイド ID、offset 4..7）
+- `float guideBlend`（隣接ガイドとのブレンド重み $[0, 1]$、offset 8..11）
+- `float lengthScale`（毛先の自然な不揃い用長さ倍率 $0.88\text{–}1.04$、offset 12..15）
+- `float2 rootLocalOffset`（ガイド断面内の基準ローカルオフセット $(d_1, d_2)$、offset 16..23）
+- `float clumpWeight`（主束への引き寄せ強度、湿り気スライダーと乗算、offset 24..27）
+- `float frizzPhase`（微うねり位相シード $[\mathrm{rad}]$、offset 28..31）
+- `float frizzAmp`（微うねり・ほつれ毛振幅倍率、offset 32..35）
+- `uint regionFlag`（`0`: ポニーテール本体、`1`: 頭頂部ベース髪、offset 36..39）
+- `uint strandFlags`（ストランド特性ビットフラグ：`bit 0` = ほつれ毛 / Flyaway、offset 40..43）
+- `float widthScale`（ストランド個別のリボン幅ばらつき倍率、offset 44..47）
 
 ### 2.3 `RibbonPointGpu`（Compute 出力 → Vertex Shader 入力）
 - `float3 position`

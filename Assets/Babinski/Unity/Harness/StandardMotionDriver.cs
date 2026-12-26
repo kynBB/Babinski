@@ -19,12 +19,13 @@ namespace Babinski.Unity.Harness
     }
 
     /// <summary>
-    /// あるシミュレーション時刻におけるダミー上半身ルートと結び目（TieFrame）の姿勢スナップショット。
+    /// あるシミュレーション時刻におけるダミー上半身ルート・頭部ローカル回転・結び目（TieFrame）の姿勢スナップショット。
     /// </summary>
     public struct MotionFrameSample
     {
         public float3 BodyRootPosition;
         public quaternion BodyRootRotation;
+        public quaternion HeadLocalRotation;
         public TieFrame TieFrame;
     }
 
@@ -40,6 +41,14 @@ namespace Babinski.Unity.Harness
         private static readonly float3 LocalHeadRadii = new float3(0.085f, 0.105f, 0.095f);
         private const float TieSurfaceMarginMeters = 0.008f;
 
+        public const float MaxSmoothMinK = 0.06f;
+        public const float DefaultJogFrequencyHz = 2.6f;
+        public const float MinJogFrequencyHz = 0.5f;
+        public const float MaxJogFrequencyHz = 4.0f;
+        public const float DefaultJogHalfAmplitudeMeters = 0.04f;
+        public const float MinJogHalfAmplitudeMeters = 0.0f;
+        public const float MaxJogHalfAmplitudeMeters = 0.08f;
+
         [Header("Motion Preset")]
         [SerializeField] private MotionPreset _preset = MotionPreset.Idle;
 
@@ -48,12 +57,14 @@ namespace Babinski.Unity.Harness
         [SerializeField] private float _tieElevationDegrees = 22.0f;
 
         [Header("Smooth-Min SDF")]
-        [Range(0.0f, 0.06f)]
+        [Range(0.0f, MaxSmoothMinK)]
         [SerializeField] private float _smoothMinK = 0.03f;
 
         [Header("Figure-Eight Jogging Parameters")]
-        [SerializeField] private float _jogFrequencyHz = 2.6f;
-        [SerializeField] private float _jogHalfAmplitudeMeters = 0.04f;
+        [Range(MinJogFrequencyHz, MaxJogFrequencyHz)]
+        [SerializeField] private float _jogFrequencyHz = DefaultJogFrequencyHz;
+        [Range(MinJogHalfAmplitudeMeters, MaxJogHalfAmplitudeMeters)]
+        [SerializeField] private float _jogHalfAmplitudeMeters = DefaultJogHalfAmplitudeMeters;
 
         public MotionPreset Preset
         {
@@ -70,11 +81,28 @@ namespace Babinski.Unity.Harness
         public float SmoothMinK
         {
             get => _smoothMinK;
-            set => _smoothMinK = math.clamp(value, 0.0f, 0.08f);
+            set => _smoothMinK = math.clamp(value, 0.0f, MaxSmoothMinK);
         }
 
-        public float JogFrequencyHz => _jogFrequencyHz;
-        public float JogHalfAmplitudeMeters => _jogHalfAmplitudeMeters;
+        public float JogFrequencyHz
+        {
+            get => _jogFrequencyHz;
+            set => _jogFrequencyHz = SanitizeJogFrequency(value);
+        }
+
+        public float JogHalfAmplitudeMeters
+        {
+            get => _jogHalfAmplitudeMeters;
+            set => _jogHalfAmplitudeMeters = SanitizeJogHalfAmplitude(value);
+        }
+
+        private void OnValidate()
+        {
+            _tieElevationDegrees = math.clamp(_tieElevationDegrees, -25.0f, 50.0f);
+            _smoothMinK = math.clamp(_smoothMinK, 0.0f, MaxSmoothMinK);
+            _jogFrequencyHz = SanitizeJogFrequency(_jogFrequencyHz);
+            _jogHalfAmplitudeMeters = SanitizeJogHalfAmplitude(_jogHalfAmplitudeMeters);
+        }
 
         /// <summary>
         /// 指定したシミュレーション時刻 simTime [s] におけるダミー上半身と TieFrame 姿勢を決定論的に評価する。
@@ -86,15 +114,42 @@ namespace Babinski.Unity.Harness
 
         /// <summary>
         /// 前フレームと現フレームの姿勢スナップショットから Smooth-Min ダミー上半身 SDF ペアを構築する。
+        /// 頭部プリミティブ（index 0）へ HeadLocalRotation を反映し、うなずき等で TieFrame と頭部 SDF が乖離しないようにする。
         /// </summary>
         public BodySdfRigPair BuildBodySdfRigPair(in MotionFrameSample prev, in MotionFrameSample curr)
         {
-            return BodySdfEvaluator.CreateDummyUpperBodyRigPair(
+            return BuildUpperBodySdfRigPair(prev, curr, math.clamp(_smoothMinK, 0.0f, MaxSmoothMinK));
+        }
+
+        /// <summary>
+        /// 上半身 SDF リグペアを生成し、頭部プリミティブ（index 0）の姿勢へ頭部ローカル回転を一致させる。
+        /// </summary>
+        public static BodySdfRigPair BuildUpperBodySdfRigPair(
+            in MotionFrameSample prev,
+            in MotionFrameSample curr,
+            float smoothMinK = 0.03f)
+        {
+            BodySdfRigPair rig = BodySdfEvaluator.CreateDummyUpperBodyRigPair(
                 prev.BodyRootPosition,
                 prev.BodyRootRotation,
                 curr.BodyRootPosition,
                 curr.BodyRootRotation,
-                _smoothMinK);
+                math.clamp(smoothMinK, 0.0f, MaxSmoothMinK));
+
+            if (rig.PrimitiveCount > 0)
+            {
+                BodySdfPrimitivePair headPrim = rig.GetPrimitive(0);
+                quaternion prevBodyRot = NormalizeOrIdentity(prev.BodyRootRotation);
+                quaternion currBodyRot = NormalizeOrIdentity(curr.BodyRootRotation);
+                quaternion prevHeadLocal = NormalizeOrIdentity(prev.HeadLocalRotation);
+                quaternion currHeadLocal = NormalizeOrIdentity(curr.HeadLocalRotation);
+
+                headPrim.Prev.Rotation = math.normalizesafe(math.mul(prevBodyRot, prevHeadLocal));
+                headPrim.Curr.Rotation = math.normalizesafe(math.mul(currBodyRot, currHeadLocal));
+                rig.SetPrimitive(0, headPrim);
+            }
+
+            return rig;
         }
 
         /// <summary>
@@ -104,10 +159,12 @@ namespace Babinski.Unity.Harness
             MotionPreset preset,
             float simTime,
             float tieElevationDegrees = 22.0f,
-            float jogFrequencyHz = 2.6f,
-            float jogHalfAmplitudeMeters = 0.04f)
+            float jogFrequencyHz = DefaultJogFrequencyHz,
+            float jogHalfAmplitudeMeters = DefaultJogHalfAmplitudeMeters)
         {
             float t = math.max(0.0f, simTime);
+            float safeJogFreq = SanitizeJogFrequency(jogFrequencyHz);
+            float safeJogAmp = SanitizeJogHalfAmplitude(jogHalfAmplitudeMeters);
             float3 bodyPos = BaseChestPosition;
             quaternion bodyRot = quaternion.identity;
             quaternion headLocalRot = quaternion.identity;
@@ -161,7 +218,7 @@ namespace Babinski.Unity.Harness
                 case MotionPreset.FigureEightJogging:
                 {
                     // 純粋な上下正弦振動のみ（横強制入力ゼロ、既定 2.6 Hz・片振幅 4 cm）
-                    float dy = jogHalfAmplitudeMeters * math.sin(2.0f * math.PI * jogFrequencyHz * t);
+                    float dy = safeJogAmp * math.sin(2.0f * math.PI * safeJogFreq * t);
                     bodyPos = BaseChestPosition + new float3(0.0f, dy, 0.0f);
                     break;
                 }
@@ -247,8 +304,28 @@ namespace Babinski.Unity.Harness
             {
                 BodyRootPosition = bodyPos,
                 BodyRootRotation = bodyRot,
+                HeadLocalRotation = headLocalRot,
                 TieFrame = new TieFrame(worldTiePos, worldTieRot)
             };
+        }
+
+        private static float SanitizeJogFrequency(float value)
+        {
+            return math.isfinite(value)
+                ? math.clamp(value, MinJogFrequencyHz, MaxJogFrequencyHz)
+                : DefaultJogFrequencyHz;
+        }
+
+        private static float SanitizeJogHalfAmplitude(float value)
+        {
+            return math.isfinite(value)
+                ? math.clamp(value, MinJogHalfAmplitudeMeters, MaxJogHalfAmplitudeMeters)
+                : DefaultJogHalfAmplitudeMeters;
+        }
+
+        private static quaternion NormalizeOrIdentity(quaternion q)
+        {
+            return math.lengthsq(q.value) > 1.0e-12f ? math.normalizesafe(q) : quaternion.identity;
         }
 
         public static string GetPresetDisplayName(MotionPreset preset)

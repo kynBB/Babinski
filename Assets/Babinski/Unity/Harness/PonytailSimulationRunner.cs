@@ -6,6 +6,7 @@ using Babinski.Physics.Solver;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Serialization;
 
 namespace Babinski.Unity.Harness
 {
@@ -66,7 +67,8 @@ namespace Babinski.Unity.Harness
         [SerializeField] private float _wetness = 0.0f;
 
         [Header("Collision & Wind")]
-        [SerializeField] private bool _enableBodySdf = true;
+        [FormerlySerializedAs("_enableBodySdf")]
+        [SerializeField] private bool _enableBodySdfCollision = true;
         [Range(0.0f, 12.0f)]
         [SerializeField] private float _windSpeedMetersPerSec = 0.0f;
         [Range(-180.0f, 180.0f)]
@@ -85,8 +87,10 @@ namespace Babinski.Unity.Harness
         private MotionFrameSample _prevMotionSample;
         private MotionFrameSample _currMotionSample;
         private BodySdfRigPair _lastBodySdfRigPair;
+        private float _lastBodySdfEvalTau = 1.0f;
         private WindField _lastWindField;
         private float _motionTime;
+        private float _unconsumedMotionDt;
         private bool _hasInitializedPose;
 
         private float _gustRemainingSeconds;
@@ -111,6 +115,7 @@ namespace Babinski.Unity.Harness
         public StandardMotionDriver MotionDriver => _motionDriver;
         public MotionFrameSample CurrentMotionSample => _currMotionSample;
         public BodySdfRigPair LastBodySdfRigPair => _lastBodySdfRigPair;
+        public float LastBodySdfEvalTau => _lastBodySdfEvalTau;
         public WindField LastWindField => _lastWindField;
         public RuntimeKpiSnapshot LatestKpi => _latestKpi;
         public bool IsGustActive => _gustRemainingSeconds > 0.0f;
@@ -160,10 +165,20 @@ namespace Babinski.Unity.Harness
             }
         }
 
+        /// <summary>
+        /// 物理ソルバへのボディ SDF 衝突入力の有効／無効を制御する（可視化トグルとは独立）。
+        /// </summary>
+        public bool EnableBodySdfCollision
+        {
+            get => _enableBodySdfCollision;
+            set => _enableBodySdfCollision = value;
+        }
+
+        /// <summary>後方互換エイリアス（物理衝突入力の制御のみを行い、表示状態は変更しない）。</summary>
         public bool EnableBodySdf
         {
-            get => _enableBodySdf;
-            set => _enableBodySdf = value;
+            get => _enableBodySdfCollision;
+            set => _enableBodySdfCollision = value;
         }
 
         public float WindSpeedMetersPerSec
@@ -273,6 +288,7 @@ namespace Babinski.Unity.Harness
             EnsureSolverCreated();
 
             _motionTime = 0.0f;
+            _unconsumedMotionDt = 0.0f;
             _gustRemainingSeconds = 0.0f;
             _pendingFrameSteps = 0;
             _pendingSingleSubsteps = 0;
@@ -282,7 +298,8 @@ namespace Babinski.Unity.Harness
 
             _currMotionSample = EvaluateCurrentPose(0.0f);
             _prevMotionSample = _currMotionSample;
-            _lastBodySdfRigPair = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
+            _lastBodySdfRigPair = BuildVisualBodySdfRigPair(_prevMotionSample, _currMotionSample);
+            _lastBodySdfEvalTau = 1.0f;
 
             _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
             _solver.Reset(_currMotionSample.TieFrame);
@@ -342,9 +359,10 @@ namespace Babinski.Unity.Harness
 
             if (_isPaused && !runSingleSubstep && !runSingleFrame)
             {
-                // 一時停止中でも結び目高さ・風スライダー変更が静止画／KPI HUD に反映されるように最新状態を更新
+                // 一時停止中でも結び目高さ・風スライダー変更が静止画／KPI HUD に反映されるように可視化用 SDF と風状態を更新
                 _currMotionSample = EvaluateCurrentPose(_motionTime);
-                _lastBodySdfRigPair = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
+                _lastBodySdfRigPair = BuildVisualBodySdfRigPair(_currMotionSample, _currMotionSample);
+                _lastBodySdfEvalTau = 1.0f;
                 _lastWindField = BuildWindField();
                 UpdateKpiSnapshot(0.0f, 0);
                 return;
@@ -357,33 +375,42 @@ namespace Babinski.Unity.Harness
                 PreSettleAndPerturbForFigureEight();
             }
 
+            float fixedDt = _solver.Config.FixedSubstepDt;
             float simDt;
+            float candidateMotionTime;
+            float consumedHistoryDt;
+
             if (runSingleSubstep)
             {
                 _pendingSingleSubsteps--;
-                simDt = _solver.Config.FixedSubstepDt;
+                simDt = fixedDt;
+                candidateMotionTime = _motionTime + simDt;
+                consumedHistoryDt = simDt;
             }
             else if (runSingleFrame)
             {
                 _pendingFrameSteps--;
-                simDt = SingleFrameStepDt * _timeScale;
+                // 低速スローモーション時でもコマ送りが 0 サブステップにならないよう最低 1 サブステップ分を保証する
+                simDt = math.max(SingleFrameStepDt * _timeScale, fixedDt);
+                candidateMotionTime = _motionTime + _unconsumedMotionDt + simDt;
+                consumedHistoryDt = _unconsumedMotionDt + simDt;
             }
             else
             {
                 simDt = math.min(Time.deltaTime, 0.05f) * _timeScale;
+                candidateMotionTime = _motionTime + _unconsumedMotionDt + simDt;
+                consumedHistoryDt = _unconsumedMotionDt + simDt;
             }
 
-            _motionTime += simDt;
             if (_gustRemainingSeconds > 0.0f)
             {
                 _gustRemainingSeconds = math.max(0.0f, _gustRemainingSeconds - simDt);
             }
 
-            _currMotionSample = EvaluateCurrentPose(_motionTime);
-
-            TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, _currMotionSample.TieFrame);
-            BodySdfRigPair bodySdf = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
-            _lastBodySdfRigPair = bodySdf;
+            MotionFrameSample candidateSample = EvaluateCurrentPose(candidateMotionTime);
+            TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, candidateSample.TieFrame);
+            BodySdfRigPair visualBodySdf = BuildVisualBodySdfRigPair(_prevMotionSample, candidateSample);
+            BodySdfRigPair solverBodySdf = _enableBodySdfCollision ? visualBodySdf : BodySdfRigPair.Empty;
             WindField wind = BuildWindField();
             _lastWindField = wind;
 
@@ -391,21 +418,40 @@ namespace Babinski.Unity.Harness
             int executedSubsteps;
             if (runSingleSubstep)
             {
-                _solver.StepSubsteps(1, _solver.Config.FixedSubstepDt, tiePair, bodySdf, wind, Stage2Input.Empty);
+                _solver.StepSubsteps(1, fixedDt, tiePair, solverBodySdf, wind, Stage2Input.Empty);
                 executedSubsteps = 1;
             }
             else
             {
-                executedSubsteps = _solver.StepFrame(simDt, tiePair, bodySdf, wind, Stage2Input.Empty);
+                executedSubsteps = _solver.StepFrame(simDt, tiePair, solverBodySdf, wind, Stage2Input.Empty);
             }
 
             _stepStopwatch.Stop();
             float stepMs = (float)_stepStopwatch.Elapsed.TotalMilliseconds;
 
-            RecordTipLateralHistory(simDt);
-            UpdateKpiSnapshot(stepMs, executedSubsteps);
+            if (executedSubsteps > 0)
+            {
+                // サブステップが実行された場合にのみモーション時刻・補間基準サンプルを前進させる
+                _motionTime = candidateMotionTime;
+                if (!runSingleSubstep)
+                {
+                    _unconsumedMotionDt = 0.0f;
+                }
 
-            _prevMotionSample = _currMotionSample;
+                _prevMotionSample = candidateSample;
+                _currMotionSample = candidateSample;
+                _lastBodySdfRigPair = visualBodySdf;
+                _lastBodySdfEvalTau = 1.0f;
+
+                RecordTipLateralHistory(consumedHistoryDt);
+            }
+            else
+            {
+                // 0 サブステップのフレームでは未消費の補間区間を捨てずに次フレームへ持ち越す
+                _unconsumedMotionDt += simDt;
+            }
+
+            UpdateKpiSnapshot(stepMs, executedSubsteps);
         }
 
         private void OnDestroy()
@@ -431,7 +477,8 @@ namespace Babinski.Unity.Harness
             _solver = new PonytailSolver(profile, config, initial.TieFrame, Allocator.Persistent);
             _currMotionSample = initial;
             _prevMotionSample = initial;
-            _lastBodySdfRigPair = BuildBodySdfRigPair(initial, initial);
+            _lastBodySdfRigPair = BuildVisualBodySdfRigPair(initial, initial);
+            _lastBodySdfEvalTau = 1.0f;
         }
 
         private void ApplyRuntimeProfile()
@@ -499,6 +546,7 @@ namespace Babinski.Unity.Harness
                 {
                     BodyRootPosition = tie.Position + new float3(0.0f, -0.25f, 0.10f),
                     BodyRootRotation = quaternion.identity,
+                    HeadLocalRotation = quaternion.identity,
                     TieFrame = tie
                 };
             }
@@ -511,24 +559,24 @@ namespace Babinski.Unity.Harness
             return StandardMotionDriver.EvaluatePose(MotionPreset.Idle, simTime);
         }
 
-        private BodySdfRigPair BuildBodySdfRigPair(in MotionFrameSample prev, in MotionFrameSample curr)
+        private BodySdfRigPair BuildVisualBodySdfRigPair(in MotionFrameSample prev, in MotionFrameSample curr)
         {
-            if (!_enableBodySdf)
-            {
-                return BodySdfRigPair.Empty;
-            }
-
             if (_motionDriver != null)
             {
                 return _motionDriver.BuildBodySdfRigPair(prev, curr);
             }
 
-            return BodySdfEvaluator.CreateDummyUpperBodyRigPair(
-                prev.BodyRootPosition,
-                prev.BodyRootRotation,
-                curr.BodyRootPosition,
-                curr.BodyRootRotation,
-                0.03f);
+            return StandardMotionDriver.BuildUpperBodySdfRigPair(prev, curr, 0.03f);
+        }
+
+        private BodySdfRigPair BuildSolverBodySdfRigPair(in MotionFrameSample prev, in MotionFrameSample curr)
+        {
+            if (!_enableBodySdfCollision)
+            {
+                return BodySdfRigPair.Empty;
+            }
+
+            return BuildVisualBodySdfRigPair(prev, curr);
         }
 
         private void PreSettleAndPerturbForFigureEight()
@@ -541,7 +589,7 @@ namespace Babinski.Unity.Harness
             float dt = _solver.Config.FixedSubstepDt;
             TieFrame tie = _currMotionSample.TieFrame;
             TieFramePair stationary = TieFramePair.Stationary(tie);
-            BodySdfRigPair stationarySdf = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
+            BodySdfRigPair stationarySdf = BuildSolverBodySdfRigPair(_currMotionSample, _currMotionSample);
 
             // 0.8 秒分だけ重力下で自然静定させたあと、1 mm 相当の微小横回転摂動を与える
             int settleSteps = (int)math.round(0.8f / dt);
