@@ -45,38 +45,83 @@ namespace Babinski.Physics.Tests
             config.Gravity = float3.zero;
             float dt = config.FixedSubstepDt;
 
-            // ロッドは +Z 方向に直立。接線速度(+Z)と法線速度(+X)を同値で与えて減衰量を比較
+            // 仕様係数そのものの数値検証（c1_perp=0.45, c1_par=0.06, c2_perp=0.80, c2_par=0.10, 法線/接線比 約8倍）
+            Assert.AreEqual(0.45f, config.DragLinearNormal, 1e-6f);
+            Assert.AreEqual(0.06f, config.DragLinearTangent, 1e-6f);
+            Assert.AreEqual(0.80f, config.DragQuadNormal, 1e-6f);
+            Assert.AreEqual(0.10f, config.DragQuadTangent, 1e-6f);
+            Assert.AreEqual(7.5f, config.DragLinearNormal / config.DragLinearTangent, 1e-5f);
+            Assert.AreEqual(8.0f, config.DragQuadNormal / config.DragQuadTangent, 1e-5f);
+
+            // ロッドは +Z 方向に直立。接線速度(+Z)と法線速度(+X)を同値で与えて半陰的減衰量を数値検証
             using var dryState = new PonytailState(profile, Allocator.Temp);
             int midIdx = dryState.GetNodeIndex(0, 2);
-            dryState.Velocities[midIdx] = new float3(5.0f, 0.0f, 5.0f);
+            const float initialSpeed = 5.0f;
+            dryState.Velocities[midIdx] = new float3(initialSpeed, 0.0f, initialSpeed);
 
             AnisotropicDrag.PredictParticlesAndOrientations(dryState, profile, config, WindField.Calm, dt, 0.0f);
 
             float vxAfterDry = dryState.Velocities[midIdx].x; // 法線方向
             float vzAfterDry = dryState.Velocities[midIdx].z; // 接線方向
+            float expectedVxDry = initialSpeed / (1.0f + dt * (0.45f + 0.80f * initialSpeed));
+            float expectedVzDry = initialSpeed / (1.0f + dt * (0.06f + 0.10f * initialSpeed));
+            Assert.AreEqual(expectedVxDry, vxAfterDry, 1e-6f);
+            Assert.AreEqual(expectedVzDry, vzAfterDry, 1e-6f);
             Assert.Less(vxAfterDry, vzAfterDry, "Normal air drag must decelerate faster than tangent air drag.");
             Assert.Greater(vxAfterDry, 0.0f, "Semi-implicit drag must not reverse velocity sign.");
+
+            // 法線／接線減速比が約 8 倍（7.5〜8.2 倍）であること
+            float decelRatioMid = (initialSpeed - vxAfterDry) / (initialSpeed - vzAfterDry);
+            Assert.That(decelRatioMid, Is.InRange(7.5f, 8.2f));
+
+            // 低速域（線形項支配: c1_perp/c1_par = 7.5）と高速域（二次項支配: c2_perp/c2_par = 8.0）の分離検証
+            using var lowSpeedState = new PonytailState(profile, Allocator.Temp);
+            const float lowSpeed = 0.01f;
+            lowSpeedState.Velocities[midIdx] = new float3(lowSpeed, 0.0f, lowSpeed);
+            AnisotropicDrag.PredictParticlesAndOrientations(lowSpeedState, profile, config, WindField.Calm, dt, 0.0f);
+            float expectedLowX = lowSpeed / (1.0f + dt * (0.45f + 0.80f * lowSpeed));
+            float expectedLowZ = lowSpeed / (1.0f + dt * (0.06f + 0.10f * lowSpeed));
+            Assert.AreEqual(expectedLowX, lowSpeedState.Velocities[midIdx].x, 1e-7f);
+            Assert.AreEqual(expectedLowZ, lowSpeedState.Velocities[midIdx].z, 1e-7f);
+            float lowDecelRatio = (lowSpeed - lowSpeedState.Velocities[midIdx].x) / (lowSpeed - lowSpeedState.Velocities[midIdx].z);
+            Assert.That(lowDecelRatio, Is.InRange(7.3f, 7.7f));
+
+            using var highSpeedState = new PonytailState(profile, Allocator.Temp);
+            const float highSpeed = 20.0f;
+            highSpeedState.Velocities[midIdx] = new float3(highSpeed, 0.0f, highSpeed);
+            AnisotropicDrag.PredictParticlesAndOrientations(highSpeedState, profile, config, WindField.Calm, dt, 0.0f);
+            float expectedHighX = highSpeed / (1.0f + dt * (0.45f + 0.80f * highSpeed));
+            float expectedHighZ = highSpeed / (1.0f + dt * (0.06f + 0.10f * highSpeed));
+            Assert.AreEqual(expectedHighX, highSpeedState.Velocities[midIdx].x, 1e-5f);
+            Assert.AreEqual(expectedHighZ, highSpeedState.Velocities[midIdx].z, 1e-5f);
 
             // 湿り気 w = 1.0 では空気抵抗が弱まる（EffectiveDragScale = 0.65）ため減速が緩やかになる
             HairProfile wetProfile = profile;
             wetProfile.Wetness = 1.0f;
             using var wetState = new PonytailState(wetProfile, Allocator.Temp);
-            wetState.Velocities[midIdx] = new float3(5.0f, 0.0f, 5.0f);
+            wetState.Velocities[midIdx] = new float3(initialSpeed, 0.0f, initialSpeed);
 
             AnisotropicDrag.PredictParticlesAndOrientations(wetState, wetProfile, config, WindField.Calm, dt, 0.0f);
+            float expectedVxWet = initialSpeed / (1.0f + dt * 0.65f * (0.45f + 0.80f * initialSpeed));
+            float expectedVzWet = initialSpeed / (1.0f + dt * 0.65f * (0.06f + 0.10f * initialSpeed));
+            Assert.AreEqual(expectedVxWet, wetState.Velocities[midIdx].x, 1e-6f);
+            Assert.AreEqual(expectedVzWet, wetState.Velocities[midIdx].z, 1e-6f);
             Assert.Greater(wetState.Velocities[midIdx].x, vxAfterDry);
 
-            // 静止状態から +X 方向の定常風を受けると +X 方向へ加速されること
+            // 静止状態から +X 方向の定常風を受けると +X 方向へ仕様式どおり加速されること
             using var windState = new PonytailState(profile, Allocator.Temp);
+            const float windSpeed = 6.0f;
             WindField crossWind = new WindField
             {
-                BaseVelocity = new float3(6.0f, 0.0f, 0.0f),
+                BaseVelocity = new float3(windSpeed, 0.0f, 0.0f),
                 TurbulenceAmplitude = 0.0f,
                 TurbulenceFrequency = 1.0f,
                 Time = 0.0f
             };
 
             AnisotropicDrag.PredictParticlesAndOrientations(windState, profile, config, crossWind, dt, 0.0f);
+            float expectedWindVx = windSpeed - windSpeed / (1.0f + dt * (0.45f + 0.80f * windSpeed));
+            Assert.AreEqual(expectedWindVx, windState.Velocities[midIdx].x, 1e-6f);
             Assert.Greater(windState.Velocities[midIdx].x, 0.0f);
         }
 
@@ -145,6 +190,7 @@ namespace Babinski.Physics.Tests
 
                 solver.StepFrame(frameDt, pair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
                 AssertAllFinite(solver.State);
+                AssertSpeedsWithinClampLimits(solver.State, config);
 
                 for (int r = 0; r < profile.RodCount; r++)
                 {
@@ -156,6 +202,22 @@ namespace Babinski.Physics.Tests
             }
 
             Assert.Less(maxLengthError, 0.005f, $"Max length error during sudden 90 deg turn was {maxLengthError:P3}.");
+
+            // 厳しい上限値を設定した場合も速度・角速度がクランプ上限以下に抑えられることを検証
+            SolverConfig tightClampConfig = config;
+            tightClampConfig.MaxLinearSpeed = 3.0f;
+            tightClampConfig.MaxAngularSpeed = 20.0f;
+            using var clampedSolver = new PonytailSolver(profile, tightClampConfig, initialTie, Allocator.Temp);
+            TieFrame prevClampedTie = initialTie;
+            for (int f = 1; f <= turnFrames; f++)
+            {
+                float progress = (float)f / turnFrames;
+                TieFrame currTie = MakeHeadOrbitalTie(progress * (0.5f * math.PI), headRadius);
+                clampedSolver.StepFrame(frameDt, new TieFramePair(prevClampedTie, currTie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                AssertAllFinite(clampedSolver.State);
+                AssertSpeedsWithinClampLimits(clampedSolver.State, tightClampConfig);
+                prevClampedTie = currTie;
+            }
         }
 
         [Test]
@@ -212,6 +274,91 @@ namespace Babinski.Physics.Tests
             Assert.Greater(stiffTipY, softTipY + 0.02f, "Higher StiffnessScale should produce a higher ponytail arch.");
         }
 
+        [Test]
+        public void PonytailSolver_RootNodeRemainsPinnedToTieFrameEverySubstep()
+        {
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 3;
+            profile.SegmentsPerRod = 12;
+
+            SolverConfig config = SolverConfig.Default;
+            float dt = config.FixedSubstepDt;
+
+            TieFrame startTie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            TieFrame endTie = new TieFrame(new float3(0.25f, 1.65f, -0.15f), quaternion.EulerXYZ(0.3f, 1.1f, -0.25f));
+            TieFramePair fullPair = new TieFramePair(startTie, endTie);
+
+            using var solver = new PonytailSolver(profile, config, startTie, Allocator.Temp);
+
+            const int substepCount = 32;
+            TieFrame prevSubTie = startTie;
+            for (int k = 1; k <= substepCount; k++)
+            {
+                float tau = (float)k / substepCount;
+                TieFrame currSubTie = fullPair.Evaluate(tau);
+                TieFramePair subPair = new TieFramePair(prevSubTie, currSubTie);
+
+                solver.StepSubsteps(1, dt, subPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    int rootIdx = solver.State.GetNodeIndex(r, 0);
+                    float3 expectedRoot = currSubTie.TransformPoint(solver.State.DefaultRodRootOffsets[r]);
+                    AssertFloat3Close(expectedRoot, solver.State.Positions[rootIdx], 1e-6f);
+                    Assert.AreEqual(0.0f, solver.State.InvMasses[rootIdx], 1e-7f);
+                }
+
+                prevSubTie = currSubTie;
+            }
+
+            // カスタム根元オフセット指定時でも各ロッド第0粒子が厳密に一致すること
+            using var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
+            customOffsets[0] = new float3(0.01f, 0.005f, 0.0f);
+            customOffsets[1] = new float3(-0.008f, 0.012f, 0.002f);
+            customOffsets[2] = new float3(0.003f, -0.011f, -0.001f);
+
+            TieFrame nextTie = new TieFrame(new float3(0.30f, 1.55f, -0.10f), quaternion.RotateY(1.4f));
+            TieFramePair customPair = new TieFramePair(endTie, nextTie, customOffsets);
+            solver.StepSubsteps(8, dt, customPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                int rootIdx = solver.State.GetNodeIndex(r, 0);
+                float3 expectedRoot = nextTie.TransformPoint(customOffsets[r]);
+                AssertFloat3Close(expectedRoot, solver.State.Positions[rootIdx], 1e-6f);
+            }
+        }
+
+        [Test]
+        public void AnisotropicDrag_ComputesTangentFromPrePredictionPositionsWithoutMixingUpdatedNeighbors()
+        {
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 4;
+            profile.LengthMeters = 0.08f; // l = 0.02 m
+            profile.Wetness = 0.0f;
+
+            SolverConfig config = SolverConfig.Default;
+            config.Gravity = float3.zero;
+            float dt = config.FixedSubstepDt;
+
+            // ロッドは +Z 方向に直立（Positions == PrevPositions）。
+            // 粒子1に強い +X 速度を与えて予測中に大きく移動させても、粒子2の接線は予測前の +Z のまま算出されること。
+            using var state = new PonytailState(profile, Allocator.Temp);
+            int idx1 = state.GetNodeIndex(0, 1);
+            int idx2 = state.GetNodeIndex(0, 2);
+            state.Velocities[idx1] = new float3(30.0f, 0.0f, 0.0f);
+            state.Velocities[idx2] = new float3(0.0f, 0.0f, 5.0f);
+
+            AnisotropicDrag.PredictParticlesAndOrientations(state, profile, config, WindField.Calm, dt, 0.0f);
+
+            // もし更新済みの Positions[1] を使って接線を計算していたら、粒子2に法線抗力が混入し X 成分が非ゼロになる
+            float expectedVz = 5.0f / (1.0f + dt * (config.DragLinearTangent + config.DragQuadTangent * 5.0f));
+            Assert.AreEqual(0.0f, state.Velocities[idx2].x, 1e-6f);
+            Assert.AreEqual(0.0f, state.Velocities[idx2].y, 1e-6f);
+            Assert.AreEqual(expectedVz, state.Velocities[idx2].z, 1e-6f);
+        }
+
         private static TieFrame MakeHeadOrbitalTie(float yawRadians, float headRadius)
         {
             quaternion rot = quaternion.RotateY(yawRadians);
@@ -230,6 +377,24 @@ namespace Babinski.Physics.Tests
             }
 
             return math.abs(actualLength - expectedLength) / expectedLength;
+        }
+
+        private static void AssertSpeedsWithinClampLimits(PonytailState state, in SolverConfig config)
+        {
+            const float linearEps = 1e-4f;
+            const float angularEps = 1e-3f;
+
+            for (int i = 0; i < state.TotalNodeCount; i++)
+            {
+                float speed = math.length(state.Velocities[i]);
+                Assert.LessOrEqual(speed, config.MaxLinearSpeed + linearEps, $"Node {i} speed {speed} exceeded MaxLinearSpeed {config.MaxLinearSpeed}");
+            }
+
+            for (int j = 0; j < state.TotalSegmentCount; j++)
+            {
+                float angularSpeed = math.length(state.AngularVelocities[j]);
+                Assert.LessOrEqual(angularSpeed, config.MaxAngularSpeed + angularEps, $"Segment {j} angular speed {angularSpeed} exceeded MaxAngularSpeed {config.MaxAngularSpeed}");
+            }
         }
 
         private static void AssertAllFinite(PonytailState state)
