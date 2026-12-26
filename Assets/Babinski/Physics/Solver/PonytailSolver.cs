@@ -1,5 +1,6 @@
 using System;
 using Babinski.Physics.Config;
+using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Unity.Collections;
 using Unity.Mathematics;
@@ -7,8 +8,8 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Solver
 {
     /// <summary>
-    /// Babinski 物理コアの固定サブステップ進行・境界条件補間オーケストレータ（UnityEngine 非依存）。
-    /// Cosserat Rod 力学・SDF 衝突本体は後続 Issue（#3 / #5）でサブステップ内へ統合する。
+    /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
+    /// ボディ SDF 衝突およびロッド間体積保存は後続 Issue（#5）で Step 4 制約ループへ統合する。
     /// </summary>
     public sealed class PonytailSolver : IDisposable
     {
@@ -169,28 +170,32 @@ namespace Babinski.Physics.Solver
 
             for (int k = 1; k <= substepCount; k++)
             {
-                float tau = (float)k / substepCount;
-                StepSingleSubstep(dt, tau, tieFramePair, bodySdfRigPair, windField, stage2Input);
+                float prevTau = (float)(k - 1) / substepCount;
+                float currTau = (float)k / substepCount;
+                float substepTimeOffset = (k - 1) * dt;
+                StepSingleSubstep(dt, prevTau, currTau, substepTimeOffset, tieFramePair, bodySdfRigPair, windField, stage2Input);
             }
         }
 
         private void StepSingleSubstep(
             float dt,
-            float tau,
+            float prevTau,
+            float currTau,
+            float substepTimeOffset,
             in TieFramePair tieFramePair,
             in BodySdfRigPair bodySdfRigPair,
             in WindField windField,
             in Stage2Input stage2Input)
         {
             // Step 0: サブステップ進行度 tau in (0, 1] で境界条件を補間
-            TieFrame interpolatedTie = tieFramePair.Evaluate(tau);
-            LastEvaluatedTieFrame = interpolatedTie;
+            TieFrame prevTie = tieFramePair.Evaluate(prevTau);
+            TieFrame currTie = tieFramePair.Evaluate(currTau);
+            LastEvaluatedTieFrame = currTie;
             TotalSimulatedTime += dt;
 
-            // ラグランジュ乗数をゼロクリア
+            // Step 1: 前状態退避およびラグランジュ乗数ゼロクリア
             State.ClearLagrangeMultipliers();
 
-            // Step 1 (骨格): 前フレーム状態退避
             int nodeCount = State.TotalNodeCount;
             for (int i = 0; i < nodeCount; i++)
             {
@@ -203,7 +208,16 @@ namespace Babinski.Physics.Solver
                 State.PrevOrientations[j] = State.Orientations[j];
             }
 
-            // Step 2 (骨格): 各ロッドの第0粒子を補間済み TieFrame へ固定端拘束
+            // Step 2: 外力（重力＋異方性二次空気抵抗＋局所風速）と角速度による予測更新
+            AnisotropicDrag.PredictParticlesAndOrientations(
+                State,
+                Profile,
+                Config,
+                windField,
+                dt,
+                substepTimeOffset);
+
+            // Step 3: 根元固定端（第0粒子を補間済み TieFrame 上へ完全固定）
             bool useCustomOffsets = tieFramePair.RodRootOffsets.IsCreated;
 
             for (int r = 0; r < State.RodCount; r++)
@@ -213,14 +227,50 @@ namespace Babinski.Physics.Solver
                     : State.DefaultRodRootOffsets[r];
 
                 int rootNodeIdx = State.GetNodeIndex(r, 0);
-                State.Positions[rootNodeIdx] = interpolatedTie.TransformPoint(localOffset);
-                State.Velocities[rootNodeIdx] = float3.zero;
+                State.Positions[rootNodeIdx] = currTie.TransformPoint(localOffset);
             }
 
-            // Note: 外力予測・XPBD Cosserat 制約射影（#3）および SDF 衝突・体積保存（#5）は
-            // この後のサブステップ実行フックへ接続される。
+            // Step 4: XPBD 制約射影ループ（Stretch-Shear Root-to-Tip → Bend-Twist → 根元固定端姿勢）
+            int iterations = Config.ConstraintIterations;
+            for (int iter = 0; iter < iterations; iter++)
+            {
+                for (int r = 0; r < State.RodCount; r++)
+                {
+                    CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
+                    CosseratRodConstraints.ProjectBendTwistRootToTip(State, r, dt, Config.ConstraintDampingBeta);
+                    CosseratRodConstraints.ProjectRootOrientation(
+                        State,
+                        r,
+                        currTie.Rotation,
+                        prevTie.Rotation,
+                        Config.RootOrientationCompliance,
+                        Config.ConstraintDampingBeta,
+                        dt);
+                }
+
+                // Note: ボディ Smooth-Min SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage2 掴みピン制約は
+                // 後続 Issue（#5）でこの制約射影ループへ接続される。
+            }
+
+            // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
+            float invDt = 1.0f / dt;
+            for (int i = 0; i < nodeCount; i++)
+            {
+                float3 vel = (State.Positions[i] - State.PrevPositions[i]) * invDt;
+                State.Velocities[i] = CosseratMath.ClampMagnitude(vel, Config.MaxLinearSpeed);
+            }
+
+            for (int j = 0; j < segCount; j++)
+            {
+                quaternion prevQ = State.PrevOrientations[j];
+                quaternion alignedQ = CosseratMath.AlignHemisphere(prevQ, State.Orientations[j]);
+                State.Orientations[j] = alignedQ;
+
+                float3 omega = CosseratMath.ExtractWorldAngularVelocity(prevQ, alignedQ, invDt);
+                State.AngularVelocities[j] = CosseratMath.ClampMagnitude(omega, Config.MaxAngularSpeed);
+            }
+
             _ = bodySdfRigPair;
-            _ = windField;
             _ = stage2Input;
         }
 

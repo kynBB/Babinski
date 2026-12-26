@@ -48,6 +48,7 @@ namespace Babinski.Physics.Data
         // 制約ラグランジュ乗数配列（サブステップごとにゼロクリア）
         public NativeArray<float3> LambdaStretchShear;
         public NativeArray<float3> LambdaBendTwist;
+        public NativeArray<float3> LambdaRootOrientation;
         public NativeArray<float> LambdaGrabPin;
 
         // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
@@ -79,6 +80,7 @@ namespace Babinski.Physics.Data
 
             LambdaStretchShear = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
             LambdaBendTwist = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+            LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
             LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
             DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
@@ -267,6 +269,11 @@ namespace Babinski.Physics.Data
                 LambdaBendTwist[i] = float3.zero;
             }
 
+            for (int i = 0; i < LambdaRootOrientation.Length; i++)
+            {
+                LambdaRootOrientation[i] = float3.zero;
+            }
+
             for (int i = 0; i < LambdaGrabPin.Length; i++)
             {
                 LambdaGrabPin[i] = 0.0f;
@@ -296,6 +303,7 @@ namespace Babinski.Physics.Data
 
             if (LambdaStretchShear.IsCreated) LambdaStretchShear.Dispose();
             if (LambdaBendTwist.IsCreated) LambdaBendTwist.Dispose();
+            if (LambdaRootOrientation.IsCreated) LambdaRootOrientation.Dispose();
             if (LambdaGrabPin.IsCreated) LambdaGrabPin.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
