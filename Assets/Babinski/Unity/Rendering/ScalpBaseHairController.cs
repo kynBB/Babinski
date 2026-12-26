@@ -14,7 +14,7 @@ namespace Babinski.Unity.Rendering
     /// ScalpMeshExtractor（または未配置時は解析的頭楕円球フォールバック）から得た頭皮サンプル点と
     /// 現在の結び目位置（TieFrame）から、頭部 SDF 表面沿いに集束するベース髪ガイドカーブ群を生成・キャッシュする。
     ///
-    /// - 結び目位置スライダー（ハイポニー〜ローポニー）や毛量変更時のみ頭部ローカル曲線を再計算。
+    /// - 結び目位置スライダー（ハイポニー〜ローポニー）や頭部形状変更時のみ頭部ローカル曲線を再計算（毛量変更では再計算しない）。
     /// - 通常フレームは頭ボーン変換のみで GuideNodeGpu バッファへ Zero-GC 転送し、
     ///   ポニーテール本体と完全同一の StrandExpand.compute / RibbonPointGpu / BabinskiHair.shader で描画する。
     /// </summary>
@@ -47,11 +47,11 @@ namespace Babinski.Unity.Rendering
         private int _cachedCurveCount;
         private int _cachedNodesPerCurve;
         private float _lastBuiltTieElevationDeg = float.NaN;
-        private float _lastBuiltBundleDiskRadius = float.NaN;
         private float3 _lastBuiltHeadCenter;
         private float3 _lastBuiltHeadRadii;
         private bool _curvesDirty = true;
         private int _curveRebuildCount;
+        private bool _loggedStagingOverflow;
 
         public bool EnableBaseHair
         {
@@ -61,9 +61,9 @@ namespace Babinski.Unity.Rendering
 
         public int BaseHairStrandCount => _enableBaseHair ? math.clamp(_baseHairStrandCount, 500, 4000) : 0;
         public int ConfiguredBaseHairStrandCount => math.clamp(_baseHairStrandCount, 500, 4000);
-        public int GuideCurveCount => _cachedCurveCount;
+        public int GuideCurveCount => _enableBaseHair ? _cachedCurveCount : 0;
         public int CurveRebuildCount => _curveRebuildCount;
-        public bool HasValidCurves => _cachedCurveCount > 0 && _cachedLocalGuideNodes != null && _cachedLocalGuideNodes.Length >= _cachedCurveCount * _cachedNodesPerCurve;
+        public bool HasValidCurves => _enableBaseHair && _cachedCurveCount > 0 && _cachedLocalGuideNodes != null && _cachedLocalGuideNodes.Length >= _cachedCurveCount * _cachedNodesPerCurve;
 
         public void Configure(
             PonytailSimulationRunner runner,
@@ -82,23 +82,26 @@ namespace Babinski.Unity.Rendering
         }
 
         /// <summary>
-        /// 結び目高さ・毛量・節点数に変化があった場合のみ頭部ローカルの集束カーブを再生成する。
+        /// 結び目高さ・頭部形状・節点数に変化があった場合のみ頭部ローカルの集束カーブを再生成する。
+        /// 設計書（docs/phase2_rendering_spec.md 第4章）に従い、毛量変更（activePonytailStrands）では再計算しない。
         /// </summary>
-        public int EnsureGuideCurvesUpToDate(int nodesPerCurve, int activePonytailStrands)
+        public int EnsureGuideCurvesUpToDate(int nodesPerCurve, int activePonytailStrands = 8000)
         {
+            if (!_enableBaseHair)
+            {
+                return 0;
+            }
+
             ResolveReferences();
             int safeNodes = math.clamp(nodesPerCurve, 4, 64);
 
             float tieElev = _runner != null ? _runner.TieElevationDegrees : 22.0f;
-            float bundleDiskRadius = HairTieGeometry.ComputeBundleDiskRadiusMeters(activePonytailStrands);
             GetHeadEllipsoidLocal(out float3 headCenter, out float3 headRadii);
 
             bool layoutChanged = _cachedNodesPerCurve != safeNodes ||
                                  _activeScalpSamples == null || _activeScalpSamples.Length == 0;
             bool tieChanged = !math.isfinite(_lastBuiltTieElevationDeg) ||
-                              math.abs(tieElev - _lastBuiltTieElevationDeg) > 0.05f ||
-                              !math.isfinite(_lastBuiltBundleDiskRadius) ||
-                              math.abs(bundleDiskRadius - _lastBuiltBundleDiskRadius) > 0.0005f;
+                              math.abs(tieElev - _lastBuiltTieElevationDeg) > 0.05f;
             bool headChanged = math.distancesq(headCenter, _lastBuiltHeadCenter) > 1e-8f ||
                                math.distancesq(headRadii, _lastBuiltHeadRadii) > 1e-8f;
 
@@ -124,13 +127,14 @@ namespace Babinski.Unity.Rendering
                 _cachedLocalGuideNodes = new BaseHairGuideNode[requiredNodes];
             }
 
+            // ヘアゴム内径の毛量連動は ProceduralHairTieRenderer / StrandExpand 側で行い、
+            // ベース髪ガイドカーブ終端は最小毛量時にもヘアゴム内径内へ収まる固定基準半径を使用する。
             TieFrame headLocalTie = ComputeHeadLocalTieFrame(headCenter, headRadii, tieElev);
             BaseHairGenerationConfig cfg = BaseHairGenerationConfig.Default;
             cfg.HeadCenterLocal = headCenter;
             cfg.HeadRadiiLocal = headRadii;
             cfg.SurfaceLoftMeters = _surfaceLoftMeters;
             cfg.CrownLoftBoostMeters = _crownLoftBoostMeters;
-            cfg.TieBundleDiskRadiusMeters = bundleDiskRadius;
             cfg.ScalpPatchRadiusMeters = _scalpPatchRadiusMeters;
             cfg.NodesPerCurve = safeNodes;
 
@@ -142,7 +146,6 @@ namespace Babinski.Unity.Rendering
 
             _cachedNodesPerCurve = safeNodes;
             _lastBuiltTieElevationDeg = tieElev;
-            _lastBuiltBundleDiskRadius = bundleDiskRadius;
             _lastBuiltHeadCenter = headCenter;
             _lastBuiltHeadRadii = headRadii;
             _curvesDirty = false;
@@ -161,17 +164,30 @@ namespace Babinski.Unity.Rendering
             ref float3 boundsMin,
             ref float3 boundsMax)
         {
-            if (!HasValidCurves || !targetStaging.IsCreated)
+            if (!_enableBaseHair || !HasValidCurves || !targetStaging.IsCreated)
             {
                 return;
             }
 
             GetHeadWorldTransform(out float3 headWorldPos, out quaternion headWorldRot);
             int totalNodes = _cachedCurveCount * _cachedNodesPerCurve;
-            if (guideNodeStartOffset + totalNodes > targetStaging.Length)
+            if (guideNodeStartOffset < 0 || guideNodeStartOffset + totalNodes > targetStaging.Length)
             {
+                if (!_loggedStagingOverflow)
+                {
+                    _loggedStagingOverflow = true;
+                    Debug.LogError(
+                        $"[Babinski ScalpBaseHair] GuideNodeGpu staging buffer capacity exceeded: offset={guideNodeStartOffset}, required={totalNodes}, length={targetStaging.Length}.",
+                        this);
+                }
+
+                Debug.Assert(
+                    false,
+                    "[Babinski ScalpBaseHair] GuideNodeGpu staging buffer is too small for scalp base hair guide nodes.");
                 return;
             }
+
+            _loggedStagingOverflow = false;
 
             for (int i = 0; i < totalNodes; i++)
             {

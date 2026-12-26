@@ -1,3 +1,4 @@
+using System;
 using Babinski.Physics.Character;
 using Babinski.Physics.Data;
 using NUnit.Framework;
@@ -57,6 +58,7 @@ namespace Babinski.Physics.Tests
                         Assert.IsTrue(math.all(math.isfinite(node.LocalPosition)), $"Non-finite position at elev={elevDeg}, curve={c}, node={k}");
                         Assert.IsTrue(math.all(math.isfinite(node.LocalRotation.value)), $"Non-finite rotation at elev={elevDeg}, curve={c}, node={k}");
                         Assert.AreEqual(1.0f, math.length(node.LocalRotation.value), 1e-4f);
+                        Assert.IsTrue(math.isfinite(node.Radius));
                         Assert.Greater(node.Radius, 0.0f);
 
                         float sdfDist = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(
@@ -132,6 +134,8 @@ namespace Babinski.Physics.Tests
                 int i1 = tris[t + 1];
                 int i2 = tris[t + 2];
                 Assert.GreaterOrEqual(i0, 0);
+                Assert.GreaterOrEqual(i1, 0);
+                Assert.GreaterOrEqual(i2, 0);
                 Assert.Less(i0, verts.Length);
                 Assert.Less(i1, verts.Length);
                 Assert.Less(i2, verts.Length);
@@ -139,6 +143,264 @@ namespace Babinski.Physics.Tests
                 float area = 0.5f * math.length(math.cross(verts[i1] - verts[i0], verts[i2] - verts[i0]));
                 Assert.Greater(area, 1e-10f, "Hair tie torus must not contain degenerate triangles.");
             }
+        }
+
+        [Test]
+        public void HairTieGeometry_RippledTorusNormalsMatchDisplacedSurfaceTangents()
+        {
+            HairTieParams p = HairTieParams.Default;
+            p.ActiveStrandCount = 8000;
+            p.ScrunchieRippleAmplitudeMeters = 0.0007f;
+            p.ScrunchieRippleCount = 12;
+            p.RadialSegments = 32;
+            p.TubeSegments = 16;
+
+            HairTieParams sanitized = p.Sanitized();
+            HairTieGeometry.GenerateTorusMeshData(
+                sanitized,
+                out float3[] verts,
+                out float3[] normals,
+                out float2[] _,
+                out int[] tris);
+
+            double innerRadius = HairTieGeometry.ComputeInnerRadiusMeters(
+                sanitized.ActiveStrandCount,
+                sanitized.BaseInnerRadiusMeters,
+                sanitized.ReferenceStrandCount);
+            double tubeRadius = sanitized.TubeMinorRadiusMeters;
+            double majorRadius = innerRadius + tubeRadius;
+            double rippleAmp = sanitized.ScrunchieRippleAmplitudeMeters;
+            int rippleCount = sanitized.ScrunchieRippleCount;
+            double axialOffset = sanitized.AxialOffsetMeters;
+
+            const double eps = 1.0e-6;
+            const double twoPi = 2.0 * Math.PI;
+            float maxTiltFromUnrippledDeg = 0.0f;
+            int vIdx = 0;
+
+            for (int i = 0; i <= sanitized.RadialSegments; i++)
+            {
+                double phi = ((double)i / sanitized.RadialSegments) * twoPi;
+                double cosPhi = math.cos(phi);
+                double sinPhi = math.sin(phi);
+
+                for (int j = 0; j <= sanitized.TubeSegments; j++)
+                {
+                    double theta = ((double)j / sanitized.TubeSegments) * twoPi;
+                    double3 pPhiPlus = EvaluateDisplacedTorusPoint(phi + eps, theta, majorRadius, tubeRadius, rippleAmp, rippleCount, axialOffset);
+                    double3 pPhiMinus = EvaluateDisplacedTorusPoint(phi - eps, theta, majorRadius, tubeRadius, rippleAmp, rippleCount, axialOffset);
+                    double3 pThetaPlus = EvaluateDisplacedTorusPoint(phi, theta + eps, majorRadius, tubeRadius, rippleAmp, rippleCount, axialOffset);
+                    double3 pThetaMinus = EvaluateDisplacedTorusPoint(phi, theta - eps, majorRadius, tubeRadius, rippleAmp, rippleCount, axialOffset);
+
+                    double3 tPhi = math.normalize(pPhiPlus - pPhiMinus);
+                    double3 tTheta = math.normalize(pThetaPlus - pThetaMinus);
+                    double3 refNormalD = math.normalize(math.cross(tPhi, tTheta));
+                    float3 refNormal = new float3((float)refNormalD.x, (float)refNormalD.y, (float)refNormalD.z);
+
+                    float3 actualNormal = normals[vIdx];
+                    Assert.IsTrue(math.all(math.isfinite(actualNormal)));
+                    Assert.AreEqual(1.0f, math.length(actualNormal), 1e-4f);
+                    Assert.Greater(
+                        math.dot(actualNormal, refNormal),
+                        0.9999f,
+                        $"Rippled torus normal diverged from displaced surface normal at (i={i}, j={j}).");
+
+                    double3 actualNormalD = new double3(actualNormal.x, actualNormal.y, actualNormal.z);
+                    Assert.Less(math.abs(math.dot(actualNormalD, tPhi)), 1e-3, $"Normal not orthogonal to P_phi at (i={i}, j={j}).");
+                    Assert.Less(math.abs(math.dot(actualNormalD, tTheta)), 1e-3, $"Normal not orthogonal to P_theta at (i={i}, j={j}).");
+
+                    float3 unrippledNormal = math.normalize(new float3(
+                        (float)(cosPhi * math.cos(theta)),
+                        (float)(sinPhi * math.cos(theta)),
+                        (float)math.sin(theta)));
+                    float tiltDeg = math.degrees(math.acos(math.clamp(math.dot(actualNormal, unrippledNormal), -1.0f, 1.0f)));
+                    maxTiltFromUnrippledDeg = math.max(maxTiltFromUnrippledDeg, tiltDeg);
+
+                    vIdx++;
+                }
+            }
+
+            // デフォルト振幅でもリップル斜面で法線が明確に傾いていることを確認（未変位法線のままの回帰を防止）
+            Assert.Greater(maxTiltFromUnrippledDeg, 15.0f, "Rippled torus normals must reflect ripple slope rather than unrippled torus normals.");
+
+            // 全三角形の幾何法線と頂点法線が同一の外向き符号であること
+            for (int t = 0; t < tris.Length; t += 3)
+            {
+                int i0 = tris[t];
+                int i1 = tris[t + 1];
+                int i2 = tris[t + 2];
+                float3 faceNormal = math.normalize(math.cross(verts[i1] - verts[i0], verts[i2] - verts[i0]));
+                float3 avgVertexNormal = math.normalize(normals[i0] + normals[i1] + normals[i2]);
+                Assert.Greater(math.dot(faceNormal, avgVertexNormal), 0.5f, "Torus triangle winding must agree with outward vertex normals.");
+            }
+
+            // リップル振幅ゼロ時は未変位トーラス法線と一致すること
+            HairTieParams flatParams = sanitized;
+            flatParams.ScrunchieRippleAmplitudeMeters = 0.0f;
+            HairTieGeometry.GenerateTorusMeshData(
+                flatParams,
+                out float3[] _,
+                out float3[] flatNormals,
+                out float2[] _,
+                out int[] _);
+
+            int flatIdx = 0;
+            for (int i = 0; i <= flatParams.RadialSegments; i++)
+            {
+                float phi = ((float)i / flatParams.RadialSegments) * (2.0f * math.PI);
+                float3 radialDir = new float3(math.cos(phi), math.sin(phi), 0.0f);
+                for (int j = 0; j <= flatParams.TubeSegments; j++)
+                {
+                    float theta = ((float)j / flatParams.TubeSegments) * (2.0f * math.PI);
+                    float3 expected = math.normalize(radialDir * math.cos(theta) + new float3(0.0f, 0.0f, math.sin(theta)));
+                    Assert.Greater(math.dot(flatNormals[flatIdx], expected), 0.99999f);
+                    flatIdx++;
+                }
+            }
+        }
+
+        [Test]
+        public void HairTieGeometry_EffectiveInnerRadiusExceedsBundleDiskRadiusEvenAtMaxRipple()
+        {
+            int[] strandCounts = { 500, 2000, 8000, 12000, 24000 };
+            (float baseInner, float tubeMinor, float requestedAmp)[] cases =
+            {
+                (0.0135f, 0.0055f, 0.002475f), // 従来 0.45 * tubeMinor で実効内径がバンドル半径を下回っていた境界ケース
+                (0.0060f, 0.0180f, 0.010000f), // 最小内径＋最大チューブ半径の極端なケース
+                (0.0400f, 0.0015f, 0.005000f), // 最大内径＋最小チューブ半径ケース
+            };
+
+            for (int c = 0; c < cases.Length; c++)
+            {
+                for (int s = 0; s < strandCounts.Length; s++)
+                {
+                    HairTieParams p = HairTieParams.Default;
+                    p.ActiveStrandCount = strandCounts[s];
+                    p.BaseInnerRadiusMeters = cases[c].baseInner;
+                    p.TubeMinorRadiusMeters = cases[c].tubeMinor;
+                    p.ScrunchieRippleAmplitudeMeters = cases[c].requestedAmp;
+                    p.ScrunchieRippleCount = 12;
+                    p.RadialSegments = 48;
+                    p.TubeSegments = 16;
+
+                    HairTieGeometry.GenerateTorusMeshData(
+                        p,
+                        out float3[] verts,
+                        out float3[] normals,
+                        out float2[] _,
+                        out int[] _);
+
+                    float bundleDiskRadius = HairTieGeometry.ComputeBundleDiskRadiusMeters(
+                        p.ActiveStrandCount,
+                        p.BaseInnerRadiusMeters,
+                        p.ReferenceStrandCount);
+
+                    float minVertexRadialDist = float.PositiveInfinity;
+                    for (int i = 0; i < verts.Length; i++)
+                    {
+                        float rXY = math.length(verts[i].xy);
+                        minVertexRadialDist = math.min(minVertexRadialDist, rXY);
+                        Assert.IsTrue(math.all(math.isfinite(normals[i])));
+                        Assert.AreEqual(1.0f, math.length(normals[i]), 1e-4f);
+                    }
+
+                    Assert.Greater(
+                        minVertexRadialDist,
+                        bundleDiskRadius,
+                        $"Effective inner radius ({minVertexRadialDist:F5} m) must strictly exceed bundle disk radius ({bundleDiskRadius:F5} m) for case={c}, strands={strandCounts[s]}.");
+                }
+            }
+        }
+
+        [Test]
+        public void HairTieGeometry_FillTorusMeshData_MatchesGenerateAndSupportsInPlaceVolumeUpdates()
+        {
+            HairTieParams p = HairTieParams.Default;
+            p.ActiveStrandCount = 8000;
+
+            HairTieGeometry.GenerateTorusMeshData(
+                p,
+                out float3[] genVerts,
+                out float3[] genNormals,
+                out float2[] genUvs,
+                out int[] genTris);
+
+            HairTieGeometry.GetTorusMeshCounts(p, out int vertCount, out int triIndexCount);
+            Assert.AreEqual(genVerts.Length, vertCount);
+            Assert.AreEqual(genTris.Length, triIndexCount);
+
+            float3[] reuseVerts = new float3[vertCount];
+            float3[] reuseNormals = new float3[vertCount];
+            float2[] reuseUvs = new float2[vertCount];
+            int[] reuseTris = new int[triIndexCount];
+
+            HairTieGeometry.FillTorusMeshData(p, reuseVerts, reuseNormals, reuseUvs, reuseTris);
+
+            for (int i = 0; i < vertCount; i++)
+            {
+                Assert.AreEqual(genVerts[i], reuseVerts[i]);
+                Assert.AreEqual(genNormals[i], reuseNormals[i]);
+                Assert.AreEqual(genUvs[i], reuseUvs[i]);
+            }
+
+            for (int t = 0; t < triIndexCount; t++)
+            {
+                Assert.AreEqual(genTris[t], reuseTris[t]);
+            }
+
+            // 同一配列を使い回して毛量変更（uvs/triangles 省略）を実行しても内径が単調増加すること
+            int[] volumeSweep = { 2000, 6000, 8000, 12000 };
+            float prevMinRadius = 0.0f;
+            for (int k = 0; k < volumeSweep.Length; k++)
+            {
+                p.ActiveStrandCount = volumeSweep[k];
+                HairTieGeometry.FillTorusMeshData(p, reuseVerts, reuseNormals);
+
+                float minRadius = float.PositiveInfinity;
+                for (int i = 0; i < vertCount; i++)
+                {
+                    Assert.IsTrue(math.all(math.isfinite(reuseVerts[i])));
+                    Assert.AreEqual(1.0f, math.length(reuseNormals[i]), 1e-4f);
+                    minRadius = math.min(minRadius, math.length(reuseVerts[i].xy));
+                }
+
+                Assert.Greater(minRadius, prevMinRadius, $"In-place torus min inner radius should increase at strands={volumeSweep[k]}.");
+                prevMinRadius = minRadius;
+            }
+
+            // 配列長不足時は ArgumentException で契約違反を検知すること
+            Assert.Throws<ArgumentException>(() =>
+                HairTieGeometry.FillTorusMeshData(p, new float3[vertCount - 1], reuseNormals));
+            Assert.Throws<ArgumentException>(() =>
+                HairTieGeometry.FillTorusMeshData(p, reuseVerts, new float3[vertCount - 1]));
+            Assert.Throws<ArgumentException>(() =>
+                HairTieGeometry.FillTorusMeshData(p, reuseVerts, reuseNormals, new float2[vertCount - 1]));
+            Assert.Throws<ArgumentException>(() =>
+                HairTieGeometry.FillTorusMeshData(p, reuseVerts, reuseNormals, reuseUvs, new int[triIndexCount - 1]));
+        }
+
+        private static double3 EvaluateDisplacedTorusPoint(
+            double phi,
+            double theta,
+            double majorRadius,
+            double tubeRadius,
+            double rippleAmp,
+            int rippleCount,
+            double axialOffset)
+        {
+            double cosPhi = math.cos(phi);
+            double sinPhi = math.sin(phi);
+            double cosTheta = math.cos(theta);
+            double sinTheta = math.sin(theta);
+
+            double ripple = rippleCount > 0 ? rippleAmp * math.sin(phi * rippleCount) : 0.0;
+            double localTubeR = tubeRadius + ripple;
+            double ringR = majorRadius + localTubeR * cosTheta;
+
+            return new double3(
+                ringR * cosPhi,
+                ringR * sinPhi,
+                axialOffset + localTubeR * sinTheta);
         }
     }
 }

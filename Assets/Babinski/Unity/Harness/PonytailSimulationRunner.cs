@@ -93,6 +93,7 @@ namespace Babinski.Unity.Harness
         private PonytailSolver _solver;
         private MotionFrameSample _prevMotionSample;
         private MotionFrameSample _currMotionSample;
+        private TieFrame _lastAppliedTieFrame;
         private HumanoidBonePoseSnapshot _prevBonePose;
         private HumanoidBonePoseSnapshot _currBonePose;
         private bool _hasBonePoseSnapshot;
@@ -467,6 +468,7 @@ namespace Babinski.Unity.Harness
 
             _currMotionSample = EvaluateCurrentPose(0.0f, captureFreshBonePose: true);
             _prevMotionSample = _currMotionSample;
+            _lastAppliedTieFrame = _currMotionSample.TieFrame;
             if (_hasBonePoseSnapshot)
             {
                 _prevBonePose = _currBonePose;
@@ -569,17 +571,20 @@ namespace Babinski.Unity.Harness
             {
                 // 一時停止中でも結び目高さスライダー変更時にベース髪・ヘアゴム・ガイドロッド根元が破綻なく連動するように更新
                 PrepareHumanoidPoseBeforePhysics(_motionTime, 0.0f);
-                MotionFrameSample prevPaused = _currMotionSample;
                 _currMotionSample = EvaluateCurrentPose(_motionTime, captureFreshBonePose: true);
                 if (_hasBonePoseSnapshot)
                 {
                     _prevBonePose = _currBonePose;
                 }
 
-                if (math.distancesq(prevPaused.TieFrame.Position, _currMotionSample.TieFrame.Position) > 1e-8f)
+                // _prevMotionSample は毎フレーム最新へ同期して再開時の stale 差分によるジャンプを防ぎ、
+                // 剛体シフトの実行可否は最後に適用した TieFrame との位置・回転差分で別途ゲートする。
+                _prevMotionSample = _currMotionSample;
+
+                if (HasTieFrameChanged(_lastAppliedTieFrame, _currMotionSample.TieFrame))
                 {
-                    RigidShiftRodsToMatchTieFrame(prevPaused.TieFrame, _currMotionSample.TieFrame);
-                    _prevMotionSample = _currMotionSample;
+                    RigidShiftRodsToMatchTieFrame(_lastAppliedTieFrame, _currMotionSample.TieFrame);
+                    _lastAppliedTieFrame = _currMotionSample.TieFrame;
                 }
 
                 _lastBodySdfRigPair = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
@@ -645,6 +650,11 @@ namespace Babinski.Unity.Harness
             RecordTipLateralHistory(simDt);
             UpdateKpiSnapshot(stepMs, executedSubsteps);
 
+            if (executedSubsteps > 0)
+            {
+                _lastAppliedTieFrame = _currMotionSample.TieFrame;
+            }
+
             _prevMotionSample = _currMotionSample;
             if (_hasBonePoseSnapshot)
             {
@@ -675,6 +685,7 @@ namespace Babinski.Unity.Harness
             _solver = new PonytailSolver(profile, config, initial.TieFrame, Allocator.Persistent);
             _currMotionSample = initial;
             _prevMotionSample = initial;
+            _lastAppliedTieFrame = initial.TieFrame;
             if (_hasBonePoseSnapshot)
             {
                 _prevBonePose = _currBonePose;
@@ -690,7 +701,13 @@ namespace Babinski.Unity.Harness
                 return;
             }
 
+            int prevRods = _solver.Profile.RodCount;
+            int prevSegs = _solver.Profile.SegmentsPerRod;
             _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
+            if (_solver.Profile.RodCount != prevRods || _solver.Profile.SegmentsPerRod != prevSegs)
+            {
+                _lastAppliedTieFrame = _currMotionSample.TieFrame;
+            }
         }
 
         private void ApplyRuntimeSolverConfig()
@@ -729,6 +746,20 @@ namespace Babinski.Unity.Harness
             {
                 _lookAtIkController.EvaluateAndApplyBeforePhysics(ikDeltaTime, forceApply: true);
             }
+        }
+
+        internal static bool HasTieFrameChanged(in TieFrame fromTie, in TieFrame toTie)
+        {
+            if (math.distancesq(fromTie.Position, toTie.Position) > 1e-8f)
+            {
+                return true;
+            }
+
+            quaternion qFrom = math.normalizesafe(fromTie.Rotation);
+            quaternion qTo = math.normalizesafe(toTie.Rotation);
+            float dot = math.dot(qFrom.value, qTo.value);
+            float4 qDiff = dot >= 0.0f ? (qFrom.value - qTo.value) : (qFrom.value + qTo.value);
+            return math.lengthsq(qDiff) > 2.5e-7f;
         }
 
         private void RigidShiftRodsToMatchTieFrame(in TieFrame fromTie, in TieFrame toTie)

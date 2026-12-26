@@ -51,10 +51,19 @@ namespace Babinski.Unity.Rendering
         private Mesh _torusMesh;
         private Material _runtimeMaterial;
         private Material _silhouetteMaterial;
+        private bool _runtimeShaderLookupAttempted;
+        private bool _silhouetteShaderLookupAttempted;
+        private float3[] _mathVertices;
+        private float3[] _mathNormals;
+        private float2[] _mathUvs;
+        private int[] _triangles;
         private Vector3[] _unityVertices;
         private Vector3[] _unityNormals;
         private Vector2[] _unityUvs;
+        private int _builtRadialSegments = -1;
+        private int _builtTubeSegments = -1;
         private int _builtStrandCount = -1;
+        private int _bufferReallocationCount;
         private bool _meshDirty = true;
         private float _currentInnerRadiusMeters;
 
@@ -75,6 +84,7 @@ namespace Babinski.Unity.Rendering
         }
 
         public float CurrentInnerRadiusMeters => _currentInnerRadiusMeters;
+        public int BufferReallocationCount => _bufferReallocationCount;
 
         public void Configure(
             PonytailSimulationRunner runner,
@@ -97,6 +107,9 @@ namespace Babinski.Unity.Rendering
         {
             _baseInnerRadiusMeters = math.clamp(_baseInnerRadiusMeters, 0.008f, 0.030f);
             _tubeMinorRadiusMeters = math.clamp(_tubeMinorRadiusMeters, 0.002f, 0.015f);
+            _axialOffsetMeters = math.clamp(_axialOffsetMeters, -0.015f, 0.015f);
+            _scrunchieRippleAmplitudeMeters = math.clamp(_scrunchieRippleAmplitudeMeters, 0.0f, 0.003f);
+            _scrunchieRippleCount = math.clamp(_scrunchieRippleCount, 0, 24);
             _radialSegments = math.clamp(_radialSegments, 12, 48);
             _tubeSegments = math.clamp(_tubeSegments, 8, 24);
             _meshDirty = true;
@@ -167,6 +180,12 @@ namespace Babinski.Unity.Rendering
                 Destroy(_silhouetteMaterial);
                 _silhouetteMaterial = null;
             }
+
+            _builtRadialSegments = -1;
+            _builtTubeSegments = -1;
+            _builtStrandCount = -1;
+            _runtimeShaderLookupAttempted = false;
+            _silhouetteShaderLookupAttempted = false;
         }
 
         private void ResolveReferences()
@@ -185,11 +204,14 @@ namespace Babinski.Unity.Rendering
                     name = "BabinskiProceduralHairTie"
                 };
                 _torusMesh.MarkDynamic();
+                _builtRadialSegments = -1;
+                _builtTubeSegments = -1;
                 _meshDirty = true;
             }
 
-            if (_hairTieMaterialOverride == null && _runtimeMaterial == null)
+            if (_hairTieMaterialOverride == null && _runtimeMaterial == null && !_runtimeShaderLookupAttempted)
             {
+                _runtimeShaderLookupAttempted = true;
                 Shader shader = Shader.Find("Universal Render Pipeline/Lit");
                 if (shader == null) shader = Shader.Find("Universal Render Pipeline/Simple Lit");
                 if (shader == null) shader = Shader.Find("Standard");
@@ -206,8 +228,9 @@ namespace Babinski.Unity.Rendering
                 }
             }
 
-            if (_silhouetteMaterial == null)
+            if (_silhouetteMaterial == null && !_silhouetteShaderLookupAttempted)
             {
+                _silhouetteShaderLookupAttempted = true;
                 Shader silShader = Shader.Find(BabinskiHairRenderer.SilhouetteBlackShaderName);
                 if (silShader == null) silShader = Shader.Find("Universal Render Pipeline/Unlit");
                 if (silShader != null)
@@ -258,7 +281,7 @@ namespace Babinski.Unity.Rendering
 
         private void RebuildTorusMesh(int activeStrandCount)
         {
-            HairTieParams p = new HairTieParams
+            HairTieParams sanitized = new HairTieParams
             {
                 ActiveStrandCount = activeStrandCount,
                 ReferenceStrandCount = 8000,
@@ -269,33 +292,57 @@ namespace Babinski.Unity.Rendering
                 ScrunchieRippleCount = _scrunchieRippleCount,
                 RadialSegments = _radialSegments,
                 TubeSegments = _tubeSegments
-            };
+            }.Sanitized();
 
-            HairTieGeometry.GenerateTorusMeshData(
-                p,
-                out float3[] verts,
-                out float3[] normals,
-                out float2[] uvs,
-                out int[] tris);
+            HairTieGeometry.GetTorusMeshCounts(sanitized, out int vertCount, out int triIndexCount);
 
             _currentInnerRadiusMeters = HairTieGeometry.ComputeInnerRadiusMeters(
-                activeStrandCount,
-                _baseInnerRadiusMeters,
-                8000);
+                sanitized.ActiveStrandCount,
+                sanitized.BaseInnerRadiusMeters,
+                sanitized.ReferenceStrandCount);
 
-            bool topologyChanged = _unityVertices == null || _unityVertices.Length != verts.Length;
+            bool topologyChanged =
+                _builtRadialSegments != sanitized.RadialSegments ||
+                _builtTubeSegments != sanitized.TubeSegments ||
+                _mathVertices == null || _mathVertices.Length != vertCount ||
+                _mathNormals == null || _mathNormals.Length != vertCount ||
+                _mathUvs == null || _mathUvs.Length != vertCount ||
+                _triangles == null || _triangles.Length != triIndexCount ||
+                _unityVertices == null || _unityVertices.Length != vertCount ||
+                _unityNormals == null || _unityNormals.Length != vertCount ||
+                _unityUvs == null || _unityUvs.Length != vertCount;
+
             if (topologyChanged)
             {
-                _unityVertices = new Vector3[verts.Length];
-                _unityNormals = new Vector3[normals.Length];
-                _unityUvs = new Vector2[uvs.Length];
+                _mathVertices = new float3[vertCount];
+                _mathNormals = new float3[vertCount];
+                _mathUvs = new float2[vertCount];
+                _triangles = new int[triIndexCount];
+                _unityVertices = new Vector3[vertCount];
+                _unityNormals = new Vector3[vertCount];
+                _unityUvs = new Vector2[vertCount];
+                _bufferReallocationCount++;
             }
 
-            for (int i = 0; i < verts.Length; i++)
+            // 毛量スライダー操作時は事前確保済み配列へインプレース上書きし、GC Alloc・再確保ゼロを維持する。
+            HairTieGeometry.FillTorusMeshData(
+                sanitized,
+                _mathVertices,
+                _mathNormals,
+                topologyChanged ? _mathUvs : null,
+                topologyChanged ? _triangles : null);
+
+            for (int i = 0; i < vertCount; i++)
             {
-                _unityVertices[i] = new Vector3(verts[i].x, verts[i].y, verts[i].z);
-                _unityNormals[i] = new Vector3(normals[i].x, normals[i].y, normals[i].z);
-                _unityUvs[i] = new Vector2(uvs[i].x, uvs[i].y);
+                float3 v = _mathVertices[i];
+                float3 n = _mathNormals[i];
+                _unityVertices[i] = new Vector3(v.x, v.y, v.z);
+                _unityNormals[i] = new Vector3(n.x, n.y, n.z);
+                if (topologyChanged)
+                {
+                    float2 uv = _mathUvs[i];
+                    _unityUvs[i] = new Vector2(uv.x, uv.y);
+                }
             }
 
             if (topologyChanged)
@@ -304,7 +351,9 @@ namespace Babinski.Unity.Rendering
                 _torusMesh.vertices = _unityVertices;
                 _torusMesh.normals = _unityNormals;
                 _torusMesh.uv = _unityUvs;
-                _torusMesh.triangles = tris;
+                _torusMesh.triangles = _triangles;
+                _builtRadialSegments = sanitized.RadialSegments;
+                _builtTubeSegments = sanitized.TubeSegments;
             }
             else
             {
