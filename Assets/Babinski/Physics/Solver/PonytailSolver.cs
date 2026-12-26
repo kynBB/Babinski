@@ -1,0 +1,237 @@
+using System;
+using Babinski.Physics.Config;
+using Babinski.Physics.Data;
+using Unity.Collections;
+using Unity.Mathematics;
+
+namespace Babinski.Physics.Solver
+{
+    /// <summary>
+    /// Babinski 物理コアの固定サブステップ進行・境界条件補間オーケストレータ（UnityEngine 非依存）。
+    /// Cosserat Rod 力学・SDF 衝突本体は後続 Issue（#3 / #5）でサブステップ内へ統合する。
+    /// </summary>
+    public sealed class PonytailSolver : IDisposable
+    {
+        private const float StepCountEpsilon = 1.0e-5f;
+
+        private readonly Allocator _allocator;
+
+        public PonytailState State { get; private set; }
+        public HairProfile Profile { get; private set; }
+        public SolverConfig Config { get; private set; }
+
+        /// <summary>固定サブステップ用の時間アキュムレータ [s]。</summary>
+        public float TimeAccumulator { get; private set; }
+
+        /// <summary>累積シミュレーション時間 [s]。</summary>
+        public double TotalSimulatedTime { get; private set; }
+
+        /// <summary>直近の StepFrame / StepSubsteps で実行したサブステップ回数。</summary>
+        public int LastSubstepCount { get; private set; }
+
+        /// <summary>直近のサブステップで補間評価された TieFrame。</summary>
+        public TieFrame LastEvaluatedTieFrame { get; private set; }
+
+        public bool IsDisposed { get; private set; }
+
+        public PonytailSolver(
+            in HairProfile profile,
+            in SolverConfig config,
+            in TieFrame initialTieFrame,
+            Allocator allocator = Allocator.Persistent)
+        {
+            _allocator = allocator;
+            Profile = profile.Sanitized();
+            Config = config.Sanitized();
+            State = new PonytailState(Profile, _allocator);
+            State.ResetPose(initialTieFrame);
+            LastEvaluatedTieFrame = initialTieFrame;
+        }
+
+        /// <summary>
+        /// HairProfile を更新する。本数・節数が同一なら Zero-GC で物理パラメータのみ再計算する。
+        /// </summary>
+        public void UpdateProfile(in HairProfile rawProfile, in TieFrame fallbackResetFrame = default)
+        {
+            EnsureNotDisposed();
+            HairProfile next = rawProfile.Sanitized();
+
+            bool topologyChanged = next.RodCount != Profile.RodCount || next.SegmentsPerRod != Profile.SegmentsPerRod;
+            Profile = next;
+
+            if (topologyChanged)
+            {
+                State.Dispose();
+                State = new PonytailState(Profile, _allocator);
+                TieFrame frame = math.lengthsq(fallbackResetFrame.Rotation.value) > 0.0f
+                    ? fallbackResetFrame
+                    : LastEvaluatedTieFrame;
+                State.ResetPose(frame);
+            }
+            else
+            {
+                State.ApplyProfileParameters(Profile);
+            }
+        }
+
+        public void UpdateConfig(in SolverConfig rawConfig)
+        {
+            EnsureNotDisposed();
+            Config = rawConfig.Sanitized();
+        }
+
+        public void Reset(in TieFrame tieFrame, NativeArray<float3> customRootOffsets = default)
+        {
+            EnsureNotDisposed();
+            TimeAccumulator = 0.0f;
+            TotalSimulatedTime = 0.0;
+            LastSubstepCount = 0;
+            LastEvaluatedTieFrame = tieFrame;
+            State.ResetPose(tieFrame, customRootOffsets);
+        }
+
+        /// <summary>
+        /// LateUpdate 等から呼ばれるフレーム同期エントリ。
+        /// 固定サブステップ刻み（既定 1/960 s）でアキュムレータを消化し、各ステップで境界条件を補間する。
+        /// </summary>
+        public int StepFrame(
+            float frameDeltaTime,
+            in TieFramePair tieFramePair,
+            in BodySdfRigPair bodySdfRigPair,
+            in WindField windField,
+            in Stage2Input stage2Input)
+        {
+            EnsureNotDisposed();
+
+            if (frameDeltaTime <= 0.0f || !math.isfinite(frameDeltaTime))
+            {
+                LastSubstepCount = 0;
+                return 0;
+            }
+
+            float dt = Config.FixedSubstepDt;
+            TimeAccumulator += frameDeltaTime;
+
+            int rawSteps = (int)math.floor((TimeAccumulator + dt * StepCountEpsilon) / dt);
+            if (rawSteps <= 0)
+            {
+                LastSubstepCount = 0;
+                return 0;
+            }
+
+            int clampedSteps = math.min(rawSteps, Config.MaxSubstepsPerFrame);
+            if (rawSteps > Config.MaxSubstepsPerFrame)
+            {
+                // スパイク後の遅延蓄積（spiral of death）を防ぐため残余を1サブステップ未満へ切り捨てる
+                TimeAccumulator = math.min(TimeAccumulator - clampedSteps * dt, dt * 0.999f);
+                TimeAccumulator = math.max(0.0f, TimeAccumulator);
+            }
+            else
+            {
+                TimeAccumulator = math.max(0.0f, TimeAccumulator - rawSteps * dt);
+            }
+
+            StepSubsteps(clampedSteps, dt, tieFramePair, bodySdfRigPair, windField, stage2Input);
+            return clampedSteps;
+        }
+
+        /// <summary>
+        /// 指定回数だけ固定サブステップを直接実行する（NUnit ベンチマーク・決定論テスト用）。
+        /// </summary>
+        public void StepSubsteps(
+            int substepCount,
+            float dt,
+            in TieFramePair tieFramePair,
+            in BodySdfRigPair bodySdfRigPair,
+            in WindField windField,
+            in Stage2Input stage2Input)
+        {
+            EnsureNotDisposed();
+
+            if (substepCount <= 0 || dt <= 0.0f || !math.isfinite(dt))
+            {
+                LastSubstepCount = 0;
+                return;
+            }
+
+            LastSubstepCount = substepCount;
+
+            for (int k = 1; k <= substepCount; k++)
+            {
+                float tau = (float)k / substepCount;
+                StepSingleSubstep(dt, tau, tieFramePair, bodySdfRigPair, windField, stage2Input);
+            }
+        }
+
+        private void StepSingleSubstep(
+            float dt,
+            float tau,
+            in TieFramePair tieFramePair,
+            in BodySdfRigPair bodySdfRigPair,
+            in WindField windField,
+            in Stage2Input stage2Input)
+        {
+            // Step 0: サブステップ進行度 tau in (0, 1] で境界条件を補間
+            TieFrame interpolatedTie = tieFramePair.Evaluate(tau);
+            LastEvaluatedTieFrame = interpolatedTie;
+            TotalSimulatedTime += dt;
+
+            // ラグランジュ乗数をゼロクリア
+            State.ClearLagrangeMultipliers();
+
+            // Step 1 (骨格): 前フレーム状態退避
+            int nodeCount = State.TotalNodeCount;
+            for (int i = 0; i < nodeCount; i++)
+            {
+                State.PrevPositions[i] = State.Positions[i];
+            }
+
+            int segCount = State.TotalSegmentCount;
+            for (int j = 0; j < segCount; j++)
+            {
+                State.PrevOrientations[j] = State.Orientations[j];
+            }
+
+            // Step 2 (骨格): 各ロッドの第0粒子を補間済み TieFrame へ固定端拘束
+            bool useCustomOffsets = tieFramePair.RodRootOffsets.IsCreated &&
+                                    tieFramePair.RodRootOffsets.Length >= State.RodCount;
+
+            for (int r = 0; r < State.RodCount; r++)
+            {
+                float3 localOffset = useCustomOffsets
+                    ? tieFramePair.RodRootOffsets[r]
+                    : State.DefaultRodRootOffsets[r];
+
+                int rootNodeIdx = State.GetNodeIndex(r, 0);
+                State.Positions[rootNodeIdx] = interpolatedTie.TransformPoint(localOffset);
+                State.Velocities[rootNodeIdx] = float3.zero;
+            }
+
+            // Note: 外力予測・XPBD Cosserat 制約射影（#3）および SDF 衝突・体積保存（#5）は
+            // この後のサブステップ実行フックへ接続される。
+            _ = bodySdfRigPair;
+            _ = windField;
+            _ = stage2Input;
+        }
+
+        public void Dispose()
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            State?.Dispose();
+            State = null;
+            IsDisposed = true;
+        }
+
+        private void EnsureNotDisposed()
+        {
+            if (IsDisposed)
+            {
+                throw new ObjectDisposedException(nameof(PonytailSolver));
+            }
+        }
+    }
+}
