@@ -272,7 +272,7 @@ namespace Babinski.Unity.UI
             _runner.WindAzimuthDegrees = DrawLabeledSlider("Wind Dir", _runner.WindAzimuthDegrees, -180.0f, 180.0f, "F0", " deg");
             _runner.WindTurbulenceAmplitude = DrawLabeledSlider("Turbulence", _runner.WindTurbulenceAmplitude, 0.0f, 3.0f, "F2", " m/s");
 
-            _runner.EnableBodySdf = GUILayout.Toggle(_runner.EnableBodySdf, "Enable Body Smooth-Min SDF");
+            _runner.EnableBodySdfCollision = GUILayout.Toggle(_runner.EnableBodySdfCollision, "Enable Body SDF Collision");
 
             GUILayout.Space(8.0f);
 
