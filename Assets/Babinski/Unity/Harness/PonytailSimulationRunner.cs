@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using Babinski.Physics.Character;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
 using Babinski.Physics.Solver;
+using Babinski.Unity.Character;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
@@ -40,6 +42,7 @@ namespace Babinski.Unity.Harness
 
         [Header("References")]
         [SerializeField] private StandardMotionDriver _motionDriver;
+        [SerializeField] private Hs2CharacterRigBinding _characterRigBinding;
         [SerializeField] private Transform _externalTieTransform;
 
         [Header("Topology (Rebuilt on Reset)")]
@@ -78,6 +81,10 @@ namespace Babinski.Unity.Harness
         private PonytailSolver _solver;
         private MotionFrameSample _prevMotionSample;
         private MotionFrameSample _currMotionSample;
+        private HumanoidBonePoseSnapshot _prevBonePose;
+        private HumanoidBonePoseSnapshot _currBonePose;
+        private bool _hasBonePoseSnapshot;
+        private bool _loggedScaleGuardBlock;
         private BodySdfRigPair _lastBodySdfRigPair;
         private WindField _lastWindField;
         private float _motionTime;
@@ -103,6 +110,8 @@ namespace Babinski.Unity.Harness
         public PonytailSolver Solver => _solver;
         public PonytailState State => _solver != null && !_solver.IsDisposed ? _solver.State : null;
         public StandardMotionDriver MotionDriver => _motionDriver;
+        public Hs2CharacterRigBinding CharacterRigBinding => _characterRigBinding;
+        public bool IsUsingCharacterRig => _characterRigBinding != null && _characterRigBinding.IsBound;
         public MotionFrameSample CurrentMotionSample => _currMotionSample;
         public BodySdfRigPair LastBodySdfRigPair => _lastBodySdfRigPair;
         public WindField LastWindField => _lastWindField;
@@ -186,12 +195,26 @@ namespace Babinski.Unity.Harness
 
         public float TieElevationDegrees
         {
-            get => _motionDriver != null ? _motionDriver.TieElevationDegrees : 22.0f;
+            get
+            {
+                if (_characterRigBinding != null && _characterRigBinding.IsBound)
+                {
+                    return _characterRigBinding.TieElevationDegrees;
+                }
+
+                return _motionDriver != null ? _motionDriver.TieElevationDegrees : 22.0f;
+            }
             set
             {
+                float clamped = math.clamp(value, -25.0f, 50.0f);
+                if (_characterRigBinding != null)
+                {
+                    _characterRigBinding.TieElevationDegrees = clamped;
+                }
+
                 if (_motionDriver != null)
                 {
-                    _motionDriver.TieElevationDegrees = math.clamp(value, -25.0f, 50.0f);
+                    _motionDriver.TieElevationDegrees = clamped;
                 }
             }
         }
@@ -230,6 +253,13 @@ namespace Babinski.Unity.Harness
         public void SetMotionDriver(StandardMotionDriver driver)
         {
             _motionDriver = driver;
+        }
+
+        public void SetCharacterRigBinding(Hs2CharacterRigBinding binding)
+        {
+            _characterRigBinding = binding;
+            _hasBonePoseSnapshot = false;
+            _loggedScaleGuardBlock = false;
         }
 
         public void SelectMotionPreset(MotionPreset preset, bool resetSimulation = true)
@@ -275,8 +305,13 @@ namespace Babinski.Unity.Harness
             _historyCount = 0;
             _historySampleAccumulator = 0.0f;
 
-            _currMotionSample = EvaluateCurrentPose(0.0f);
+            _currMotionSample = EvaluateCurrentPose(0.0f, captureFreshBonePose: true);
             _prevMotionSample = _currMotionSample;
+            if (_hasBonePoseSnapshot)
+            {
+                _prevBonePose = _currBonePose;
+            }
+
             _lastBodySdfRigPair = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
 
             _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
@@ -295,6 +330,11 @@ namespace Babinski.Unity.Harness
             if (_motionDriver == null)
             {
                 _motionDriver = GetComponent<StandardMotionDriver>();
+            }
+
+            if (_characterRigBinding == null)
+            {
+                _characterRigBinding = GetComponent<Hs2CharacterRigBinding>();
             }
 
             EnsureSolverCreated();
@@ -330,13 +370,34 @@ namespace Babinski.Unity.Harness
                 _smoothedFrameDt = math.lerp(_smoothedFrameDt, rawUnscaledDt, 0.1f);
             }
 
+            if (_characterRigBinding != null && _characterRigBinding.IsBound && !_characterRigBinding.IsReadyForSimulation)
+            {
+                if (!_loggedScaleGuardBlock)
+                {
+                    _loggedScaleGuardBlock = true;
+                    Debug.LogError(
+                        $"[Babinski Runner] Simulation halted by SI unit scale guard: {_characterRigBinding.LastScaleReport.SummaryMessage}",
+                        this);
+                }
+
+                UpdateKpiSnapshot(0.0f, 0);
+                return;
+            }
+
+            _loggedScaleGuardBlock = false;
+
             bool runSingleSubstep = _pendingSingleSubsteps > 0;
             bool runSingleFrame = !runSingleSubstep && _pendingFrameSteps > 0;
 
             if (_isPaused && !runSingleSubstep && !runSingleFrame)
             {
                 // 一時停止中でも結び目高さスライダー変更が静止画上で反映されるように最新 SDF のみ更新
-                _currMotionSample = EvaluateCurrentPose(_motionTime);
+                _currMotionSample = EvaluateCurrentPose(_motionTime, captureFreshBonePose: true);
+                if (_hasBonePoseSnapshot)
+                {
+                    _prevBonePose = _currBonePose;
+                }
+
                 _lastBodySdfRigPair = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
                 UpdateKpiSnapshot(0.0f, 0);
                 return;
@@ -371,7 +432,7 @@ namespace Babinski.Unity.Harness
                 _gustRemainingSeconds = math.max(0.0f, _gustRemainingSeconds - simDt);
             }
 
-            _currMotionSample = EvaluateCurrentPose(_motionTime);
+            _currMotionSample = EvaluateCurrentPose(_motionTime, captureFreshBonePose: true);
 
             TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, _currMotionSample.TieFrame);
             BodySdfRigPair bodySdf = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
@@ -398,6 +459,10 @@ namespace Babinski.Unity.Harness
             UpdateKpiSnapshot(stepMs, executedSubsteps);
 
             _prevMotionSample = _currMotionSample;
+            if (_hasBonePoseSnapshot)
+            {
+                _prevBonePose = _currBonePose;
+            }
         }
 
         private void OnDestroy()
@@ -418,11 +483,16 @@ namespace Babinski.Unity.Harness
 
             HairProfile profile = BuildHairProfile();
             SolverConfig config = SolverConfig.Default;
-            MotionFrameSample initial = EvaluateCurrentPose(0.0f);
+            MotionFrameSample initial = EvaluateCurrentPose(0.0f, captureFreshBonePose: true);
 
             _solver = new PonytailSolver(profile, config, initial.TieFrame, Allocator.Persistent);
             _currMotionSample = initial;
             _prevMotionSample = initial;
+            if (_hasBonePoseSnapshot)
+            {
+                _prevBonePose = _currBonePose;
+            }
+
             _lastBodySdfRigPair = BuildBodySdfRigPair(initial, initial);
         }
 
@@ -476,8 +546,29 @@ namespace Babinski.Unity.Harness
             };
         }
 
-        private MotionFrameSample EvaluateCurrentPose(float simTime)
+        private MotionFrameSample EvaluateCurrentPose(float simTime, bool captureFreshBonePose = false)
         {
+            if (_characterRigBinding != null && _characterRigBinding.IsBound)
+            {
+                if (captureFreshBonePose || !_hasBonePoseSnapshot)
+                {
+                    _currBonePose = _characterRigBinding.CapturePoseSnapshot();
+                    if (!_hasBonePoseSnapshot)
+                    {
+                        _prevBonePose = _currBonePose;
+                        _hasBonePoseSnapshot = true;
+                    }
+                }
+
+                TieFrame tie = _characterRigBinding.EvaluateTieFrame(_currBonePose);
+                return new MotionFrameSample
+                {
+                    BodyRootPosition = _currBonePose.ChestPosition,
+                    BodyRootRotation = _currBonePose.ChestRotation,
+                    TieFrame = tie
+                };
+            }
+
             if (_externalTieTransform != null)
             {
                 Vector3 p = _externalTieTransform.position;
@@ -504,6 +595,11 @@ namespace Babinski.Unity.Harness
             if (!_enableBodySdf)
             {
                 return BodySdfRigPair.Empty;
+            }
+
+            if (_characterRigBinding != null && _characterRigBinding.IsBound && _hasBonePoseSnapshot)
+            {
+                return _characterRigBinding.BuildBodySdfRigPair(_prevBonePose, _currBonePose);
             }
 
             if (_motionDriver != null)
