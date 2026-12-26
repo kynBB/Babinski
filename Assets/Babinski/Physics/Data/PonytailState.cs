@@ -220,7 +220,13 @@ namespace Babinski.Physics.Data
 
             quaternion rot = math.normalizesafe(tieFrame.Rotation);
             float3 dir = math.mul(rot, new float3(0.0f, 0.0f, 1.0f));
-            bool useCustomOffsets = customRootOffsets.IsCreated && customRootOffsets.Length >= RodCount;
+            bool useCustomOffsets = customRootOffsets.IsCreated;
+            if (useCustomOffsets && customRootOffsets.Length < RodCount)
+            {
+                throw new ArgumentException(
+                    $"customRootOffsets length ({customRootOffsets.Length}) must be at least RodCount ({RodCount}).",
+                    nameof(customRootOffsets));
+            }
 
             for (int r = 0; r < RodCount; r++)
             {

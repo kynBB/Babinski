@@ -65,6 +65,9 @@ namespace Babinski.Physics.Config
             MaxAngularSpeed = 250.0f
         };
 
+        /// <summary>根元姿勢拘束コンプライアンスの正の下限（極小値）。</summary>
+        public const float MinRootOrientationCompliance = 1.0e-7f;
+
         /// <summary>
         /// 安全な数値範囲へサニタイズしたコピーを返す。
         /// </summary>
@@ -74,7 +77,14 @@ namespace Babinski.Physics.Config
             result.FixedSubstepDt = math.clamp(result.FixedSubstepDt, 1.0f / 4800.0f, 1.0f / 60.0f);
             result.MaxSubstepsPerFrame = math.max(1, result.MaxSubstepsPerFrame);
             result.ConstraintIterations = math.max(1, result.ConstraintIterations);
-            result.RootOrientationCompliance = math.max(0.0f, result.RootOrientationCompliance);
+            if (!math.all(math.isfinite(result.Gravity)))
+            {
+                result.Gravity = Default.Gravity;
+            }
+
+            result.RootOrientationCompliance = math.isfinite(result.RootOrientationCompliance)
+                ? math.max(MinRootOrientationCompliance, result.RootOrientationCompliance)
+                : Default.RootOrientationCompliance;
             result.ConstraintDampingBeta = math.max(0.0f, result.ConstraintDampingBeta);
             result.DragLinearNormal = math.max(0.0f, result.DragLinearNormal);
             result.DragLinearTangent = math.max(0.0f, result.DragLinearTangent);
