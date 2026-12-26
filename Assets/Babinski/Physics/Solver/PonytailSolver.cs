@@ -1,4 +1,5 @@
 using System;
+using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
 using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
@@ -9,7 +10,7 @@ namespace Babinski.Physics.Solver
 {
     /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
-    /// ボディ SDF 衝突およびロッド間体積保存は後続 Issue（#5）で Step 4 制約ループへ統合する。
+    /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
     /// </summary>
     public sealed class PonytailSolver : IDisposable
     {
@@ -193,8 +194,9 @@ namespace Babinski.Physics.Solver
             LastEvaluatedTieFrame = currTie;
             TotalSimulatedTime += dt;
 
-            // Step 1: 前状態退避およびラグランジュ乗数ゼロクリア
+            // Step 1: 前状態退避・ラグランジュ乗数ゼロクリア・非アクティブ掴みピンのリセット
             State.ClearLagrangeMultipliers();
+            Stage2Constraints.PrepareGrabPinsForSubstep(State, stage2Input);
 
             int nodeCount = State.TotalNodeCount;
             for (int i = 0; i < nodeCount; i++)
@@ -230,10 +232,17 @@ namespace Babinski.Physics.Solver
                 State.Positions[rootNodeIdx] = currTie.TransformPoint(localOffset);
             }
 
-            // Step 4: XPBD 制約射影ループ（Stretch-Shear Root-to-Tip → Bend-Twist → 根元固定端姿勢）
+            // Step 4: XPBD 制約射影ループ
+            // 掴みピン・ロッド間反発を先に解決し、Stretch-Shear (Root-to-Tip) で厳格非伸縮性を保った上で
+            // 最終段のボディ SDF / 動的インタラクション球衝突で貫通ゼロとクーロン摩擦を確定させる。
             int iterations = Config.ConstraintIterations;
+            float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
+
             for (int iter = 0; iter < iterations; iter++)
             {
+                Stage2Constraints.ProjectGrabPins(State, stage2Input, dt);
+                RodRepulsionConstraints.Project(State, Profile, Config, dt, repulsionRelaxation);
+
                 for (int r = 0; r < State.RodCount; r++)
                 {
                     CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
@@ -248,8 +257,8 @@ namespace Babinski.Physics.Solver
                         dt);
                 }
 
-                // Note: ボディ Smooth-Min SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage2 掴みピン制約は
-                // 後続 Issue（#5）でこの制約射影ループへ接続される。
+                BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
+                Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
             }
 
             // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
@@ -269,9 +278,6 @@ namespace Babinski.Physics.Solver
                 float3 omega = CosseratMath.ExtractWorldAngularVelocity(prevQ, alignedQ, invDt);
                 State.AngularVelocities[j] = CosseratMath.ClampMagnitude(omega, Config.MaxAngularSpeed);
             }
-
-            _ = bodySdfRigPair;
-            _ = stage2Input;
         }
 
         public void Dispose()

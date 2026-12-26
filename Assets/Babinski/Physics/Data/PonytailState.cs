@@ -11,6 +11,8 @@ namespace Babinski.Physics.Data
     /// </summary>
     public sealed class PonytailState : IDisposable
     {
+        public const int SpatialHashBucketCount = 1024;
+
         private const float StiffnessZeroThreshold = 1.0e-12f;
         private const float MinInertia = 1.0e-10f;
         private const float GoldenAngleRadians = 2.39996323f; // pi * (3 - sqrt(5))
@@ -23,6 +25,9 @@ namespace Babinski.Physics.Data
 
         /// <summary>現在の1セグメント自然長 l [m]。</summary>
         public float SegmentLength { get; private set; }
+
+        /// <summary>現在の全粒子中で最大の反発半径 [m]（空間ハッシュセル幅算出用）。</summary>
+        public float MaxCollisionRadius { get; private set; }
 
         /// <summary>1ロッドあたりの根元固定粒子（第0粒子）へ配分された質量 [kg]（総質量監査用）。</summary>
         public float PinnedRootMassPerRod { get; private set; }
@@ -50,6 +55,15 @@ namespace Babinski.Physics.Data
         public NativeArray<float3> LambdaBendTwist;
         public NativeArray<float3> LambdaRootOrientation;
         public NativeArray<float> LambdaGrabPin;
+
+        // Stage 2 掴みピン監視テレメトリ（長さ: Stage2Input.MaxGrabPins）
+        public NativeArray<float> GrabPinTensionsNewtons;
+        public NativeArray<byte> GrabPinSlipped;
+
+        // ロッド間衝突用 Zero-GC 空間ハッシュスクラッチバッファ
+        public NativeArray<int> SpatialHashHeads;
+        public NativeArray<int> SpatialHashNext;
+        public NativeArray<int3> SpatialHashCellCoords;
 
         // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
         public NativeArray<float3> DefaultRodRootOffsets;
@@ -83,6 +97,13 @@ namespace Babinski.Physics.Data
             LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
             LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
+            GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+            GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+
+            SpatialHashHeads = new NativeArray<int>(SpatialHashBucketCount, allocator, NativeArrayOptions.ClearMemory);
+            SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
             DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
 
             IsCreated = true;
@@ -115,6 +136,7 @@ namespace Babinski.Physics.Data
             }
 
             SegmentLength = profile.SegmentLength;
+            MaxCollisionRadius = 0.0f;
             float rodMass = profile.EffectiveTotalMassKg / RodCount;
 
             // 1ロッド内の線密度テーパ重み総和を計算（SI 質量保存）
@@ -154,7 +176,9 @@ namespace Babinski.Physics.Data
                 {
                     int nodeIdx = GetNodeIndex(r, i);
                     float uNode = (float)i / SegmentsPerRod;
-                    CollisionRadii[nodeIdx] = profile.EvaluateCollisionRadius(uNode);
+                    float radius = profile.EvaluateCollisionRadius(uNode);
+                    CollisionRadii[nodeIdx] = radius;
+                    MaxCollisionRadius = math.max(MaxCollisionRadius, radius);
 
                     if (i == 0)
                     {
@@ -254,6 +278,7 @@ namespace Babinski.Physics.Data
             }
 
             ClearLagrangeMultipliers();
+            ClearGrabPinSlipFlags();
         }
 
         /// <summary>
@@ -277,6 +302,20 @@ namespace Babinski.Physics.Data
             for (int i = 0; i < LambdaGrabPin.Length; i++)
             {
                 LambdaGrabPin[i] = 0.0f;
+            }
+        }
+
+        /// <summary>
+        /// Stage 2 掴みピンのすり抜け状態および張力テレメトリをリセットする。
+        /// </summary>
+        public void ClearGrabPinSlipFlags()
+        {
+            EnsureCreated();
+
+            for (int i = 0; i < Stage2Input.MaxGrabPins; i++)
+            {
+                GrabPinSlipped[i] = 0;
+                GrabPinTensionsNewtons[i] = 0.0f;
             }
         }
 
@@ -305,6 +344,13 @@ namespace Babinski.Physics.Data
             if (LambdaBendTwist.IsCreated) LambdaBendTwist.Dispose();
             if (LambdaRootOrientation.IsCreated) LambdaRootOrientation.Dispose();
             if (LambdaGrabPin.IsCreated) LambdaGrabPin.Dispose();
+
+            if (GrabPinTensionsNewtons.IsCreated) GrabPinTensionsNewtons.Dispose();
+            if (GrabPinSlipped.IsCreated) GrabPinSlipped.Dispose();
+
+            if (SpatialHashHeads.IsCreated) SpatialHashHeads.Dispose();
+            if (SpatialHashNext.IsCreated) SpatialHashNext.Dispose();
+            if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
 
