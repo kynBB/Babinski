@@ -38,6 +38,12 @@ namespace Babinski.Unity.Harness
         private const float SingleFrameStepDt = 1.0f / 60.0f;
         private const float ReferenceLengthMeters = 0.40f;
 
+        /// <summary>設計上の結び目〜毛先長レンジ下限 [m]（UI 入力・ランナークランプ共通）。</summary>
+        public const float MinLengthMeters = 0.25f;
+
+        /// <summary>設計上の結び目〜毛先長レンジ上限 [m]（UI 入力・ランナークランプ共通）。</summary>
+        public const float MaxLengthMeters = 0.55f;
+
         [Header("References")]
         [SerializeField] private StandardMotionDriver _motionDriver;
         [SerializeField] private Transform _externalTieTransform;
@@ -49,7 +55,7 @@ namespace Babinski.Unity.Harness
         [SerializeField] private int _segmentsPerRod = 20;
 
         [Header("Hair Profile (SI Units)")]
-        [Range(0.20f, 0.65f)]
+        [Range(MinLengthMeters, MaxLengthMeters)]
         [SerializeField] private float _lengthMeters = 0.40f;
         [Range(0.03f, 0.25f)]
         [SerializeField] private float _totalMassKg = 0.090f;
@@ -117,7 +123,7 @@ namespace Babinski.Unity.Harness
             get => _lengthMeters;
             set
             {
-                float clamped = math.clamp(value, 0.20f, 0.65f);
+                float clamped = math.clamp(value, MinLengthMeters, MaxLengthMeters);
                 if (math.abs(clamped - _lengthMeters) > 1e-5f)
                 {
                     _lengthMeters = clamped;
@@ -268,7 +274,6 @@ namespace Babinski.Unity.Harness
 
             _motionTime = 0.0f;
             _gustRemainingSeconds = 0.0f;
-            _lastWindField = WindField.Calm;
             _pendingFrameSteps = 0;
             _pendingSingleSubsteps = 0;
             _historyHead = 0;
@@ -281,6 +286,8 @@ namespace Babinski.Unity.Harness
 
             _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
             _solver.Reset(_currMotionSample.TieFrame);
+            // 定常風パラメータはリセット後も保持し、実状態と一致する WindField を反映する（無風化は ClearWind を使用）
+            _lastWindField = BuildWindField();
             _hasInitializedPose = true;
 
             // 8の字パラメトリック共振プリセット開始時は重力静定後の 1mm 微小横摂動を予約する
@@ -335,9 +342,10 @@ namespace Babinski.Unity.Harness
 
             if (_isPaused && !runSingleSubstep && !runSingleFrame)
             {
-                // 一時停止中でも結び目高さスライダー変更が静止画上で反映されるように最新 SDF のみ更新
+                // 一時停止中でも結び目高さ・風スライダー変更が静止画／KPI HUD に反映されるように最新状態を更新
                 _currMotionSample = EvaluateCurrentPose(_motionTime);
                 _lastBodySdfRigPair = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
+                _lastWindField = BuildWindField();
                 UpdateKpiSnapshot(0.0f, 0);
                 return;
             }
@@ -441,7 +449,8 @@ namespace Babinski.Unity.Harness
             HairProfile profile = HairProfile.Default;
             profile.RodCount = math.clamp(_rodCount, 1, 24);
             profile.SegmentsPerRod = math.clamp(_segmentsPerRod, 4, 32);
-            profile.LengthMeters = math.clamp(_lengthMeters, 0.20f, 0.65f);
+            // 設計の結び目〜毛先長レンジ（0.25 - 0.55 m）へ揃える（HairProfile.Sanitized 側は合成テスト用に広めの安全下限を保持）
+            profile.LengthMeters = math.clamp(_lengthMeters, MinLengthMeters, MaxLengthMeters);
 
             // design_spec_v2 §3.3: 長さ変更時はセグメント長 l と総質量 M_total を比例更新する
             float lengthRatio = _scaleMassWithLength ? (profile.LengthMeters / ReferenceLengthMeters) : 1.0f;
@@ -465,7 +474,10 @@ namespace Babinski.Unity.Harness
             }
 
             float effectiveSpeed = _windSpeedMetersPerSec + _gustPeakBoostMetersPerSec * gustEnvelope;
-            float effectiveTurbulence = _windTurbulenceAmplitude + (_gustPeakBoostMetersPerSec * 0.35f) * gustEnvelope;
+            // 風速がほぼ 0（無風かつガスト非発火）のときは乱流振幅を 0 に抑える
+            float effectiveTurbulence = effectiveSpeed > 0.01f
+                ? _windTurbulenceAmplitude + (_gustPeakBoostMetersPerSec * 0.35f) * gustEnvelope
+                : 0.0f;
 
             return new WindField
             {

@@ -346,8 +346,14 @@ namespace Babinski.Unity.UI
         {
             GUILayout.Label("<b>2. Hair Physics Sliders (5 Core)</b>", _cachedRichLabelStyle);
 
-            // 1. 長さ（0.20 - 0.65 m: l と M_total を比例更新）
-            _runner.LengthMeters = DrawLabeledSlider("Length", _runner.LengthMeters, 0.20f, 0.65f, "F2", " m");
+            // 1. 長さ（0.25 - 0.55 m: 設計の結び目〜毛先長レンジに揃え、l と M_total を比例更新）
+            _runner.LengthMeters = DrawLabeledSlider(
+                "Length",
+                _runner.LengthMeters,
+                PonytailSimulationRunner.MinLengthMeters,
+                PonytailSimulationRunner.MaxLengthMeters,
+                "F2",
+                " m");
 
             // 2. 毛量（2,000 - 12,000 本: GPU バッファ再確保ゼロで activeStrandCount 切替）
             if (_strandExpand != null)
