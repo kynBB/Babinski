@@ -1,0 +1,308 @@
+#pragma kernel ExpandStrands
+
+// -----------------------------------------------------------------------------
+// Babinski Phase 2: GPU Procedural Hair Strand Expansion Compute Shader
+// ガイドロッド（16〜24本 × 20〜24節）から 2,000〜12,000 本 × 32〜40 セグメントの
+// 高密度リボン頂点群（RibbonPointGpu）を並列展開する。
+//   - Catmull-Rom スプライン補間（端点ゴースト反射付き）
+//   - マテリアルフレーム q(u) 追従（最短経路 SLERP + 断面オフセット回転）
+//   - 主束クランピング（湿り気連動の指数引き寄せ）
+//   - 微うねり（Wave / Curl、根元フェード）
+//   - ほつれ毛（Flyaway 3〜6%）
+// -----------------------------------------------------------------------------
+
+struct GuideNodeGpu
+{
+    float3 position; // 0..11
+    float radius;    // 12..15
+    float4 rotation; // 16..31 (x, y, z, w)
+};
+
+struct StrandSeedGpu
+{
+    uint primaryGuideId;    // 0..3
+    uint secondaryGuideId;  // 4..7
+    float guideBlend;       // 8..11
+    float lengthScale;      // 12..15
+    float2 rootLocalOffset; // 16..23
+    float clumpWeight;      // 24..27
+    float frizzPhase;       // 28..31
+    float frizzAmp;         // 32..35
+    uint regionFlag;        // 36..39 (0: ponytail, 1: scalp base)
+    uint strandFlags;       // 40..43 (bit 0: flyaway)
+    float widthScale;       // 44..47
+};
+
+struct RibbonPointGpu
+{
+    float3 position; // 0..11
+    float width;     // 12..15
+    float3 tangent;  // 16..27
+    float vCoord;    // 28..31
+};
+
+StructuredBuffer<GuideNodeGpu> _GuideNodes;
+StructuredBuffer<StrandSeedGpu> _StrandSeeds;
+RWStructuredBuffer<RibbonPointGpu> _RibbonPoints;
+
+uint _ActiveStrandCount;
+uint _GuideRodCount;
+uint _GuideNodesPerRod;
+uint _SegmentsPerStrand;
+uint _PointsPerStrand;
+
+float _Wetness;
+float _BundleRadiusScale;
+float _ClumpStrength;
+float _WaveAmplitude;
+float _WaveFrequency;
+float _FlyawayOffsetScale;
+float _FlyawayWaveMultiplier;
+float _BaseRibbonWidth;
+float _TipWidthRatio;
+float _WidthDensityScale;
+
+static const float TWO_PI = 6.28318530718;
+static const uint FLAG_FLYAWAY = 1u;
+
+float4 QuatNormalizeSafe(float4 q)
+{
+    float lenSq = dot(q, q);
+    if (lenSq < 1e-10)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    return q * rsqrt(lenSq);
+}
+
+float4 QuatSlerpShortest(float4 qa, float4 qb, float t)
+{
+    float4 q0 = QuatNormalizeSafe(qa);
+    float4 q1 = QuatNormalizeSafe(qb);
+
+    float cosTheta = dot(q0, q1);
+    if (cosTheta < 0.0)
+    {
+        q1 = -q1;
+        cosTheta = -cosTheta;
+    }
+
+    if (cosTheta > 0.9995)
+    {
+        return QuatNormalizeSafe(lerp(q0, q1, t));
+    }
+
+    cosTheta = clamp(cosTheta, -1.0, 1.0);
+    float theta = acos(cosTheta);
+    float invSinTheta = rcp(max(sin(theta), 1e-6));
+    float w0 = sin((1.0 - t) * theta) * invSinTheta;
+    float w1 = sin(t * theta) * invSinTheta;
+    return QuatNormalizeSafe(q0 * w0 + q1 * w1);
+}
+
+// Unity.Mathematics.math.rotate(q, v) と同一規約: q = (x, y, z, w)
+float3 QuatRotate(float4 q, float3 v)
+{
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+float3 EvaluateCatmullRom(float3 p0, float3 p1, float3 p2, float3 p3, float t)
+{
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5 * (
+        (2.0 * p1) +
+        (-p0 + p2) * t +
+        (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+        (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float lenSq = dot(v, v);
+    if (lenSq < 1e-12)
+    {
+        return fallback;
+    }
+
+    return v * rsqrt(lenSq);
+}
+
+void SampleGuideRod(uint rodId, float uRaw, out float3 outPos, out float outRadius, out float4 outRot)
+{
+    uint safeRod = min(rodId, max(_GuideRodCount, 1u) - 1u);
+    uint baseIdx = safeRod * _GuideNodesPerRod;
+    uint lastLocal = max(_GuideNodesPerRod, 2u) - 1u;
+
+    float uClamped = saturate(uRaw);
+    float f = uClamped * (float)lastLocal;
+    uint i1 = min((uint)floor(f), lastLocal - 1u);
+    uint i2 = i1 + 1u;
+    float localT = saturate(f - (float)i1);
+
+    GuideNodeGpu n1 = _GuideNodes[baseIdx + i1];
+    GuideNodeGpu n2 = _GuideNodes[baseIdx + i2];
+
+    // 端点ではゴースト点反射を用いて根元・毛先の曲率潰れを防ぐ
+    float3 p0 = (i1 > 0u) ? _GuideNodes[baseIdx + (i1 - 1u)].position : (2.0 * n1.position - n2.position);
+    float3 p3 = (i2 < lastLocal) ? _GuideNodes[baseIdx + (i2 + 1u)].position : (2.0 * n2.position - n1.position);
+
+    outPos = EvaluateCatmullRom(p0, n1.position, n2.position, p3, localT);
+    outRadius = lerp(n1.radius, n2.radius, localT);
+    outRot = QuatSlerpShortest(n1.rotation, n2.rotation, localT);
+
+    // lengthScale > 1.0 で先端をわずかに超えるストランドは毛先接線方向へ滑らかに延長
+    if (uRaw > 1.0)
+    {
+        GuideNodeGpu nPrev = _GuideNodes[baseIdx + (lastLocal - 1u)];
+        GuideNodeGpu nTip = _GuideNodes[baseIdx + lastLocal];
+        float3 tipStep = nTip.position - nPrev.position;
+        float overhangSegs = (uRaw - 1.0) * (float)lastLocal;
+        outPos = nTip.position + tipStep * overhangSegs;
+        outRadius = nTip.radius;
+        outRot = QuatNormalizeSafe(nTip.rotation);
+    }
+}
+
+void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out float outWidth)
+{
+    float wetness = saturate(_Wetness);
+    bool isFlyaway = (seed.strandFlags & FLAG_FLYAWAY) != 0u;
+
+    // 1. ガイドロッド上のスプライン補間＋マテリアルフレーム q(u) 補間
+    float uGuide = u * seed.lengthScale;
+    float3 posA;
+    float radA;
+    float4 rotA;
+    SampleGuideRod(seed.primaryGuideId, uGuide, posA, radA, rotA);
+
+    float3 basePos = posA;
+    float baseRadius = radA;
+    float4 baseRot = rotA;
+
+    // 乾燥時は隣接ガイドと滑らかにブレンド、湿り気が上がると主ガイド束へ強く集束
+    float effGuideBlend = seed.guideBlend * (1.0 - wetness * 0.85);
+    if (seed.secondaryGuideId != seed.primaryGuideId && effGuideBlend > 1e-4)
+    {
+        float3 posB;
+        float radB;
+        float4 rotB;
+        SampleGuideRod(seed.secondaryGuideId, uGuide, posB, radB, rotB);
+
+        basePos = lerp(posA, posB, effGuideBlend);
+        baseRadius = lerp(radA, radB, effGuideBlend);
+        baseRot = QuatSlerpShortest(rotA, rotB, effGuideBlend);
+    }
+
+    // 2. 主束クランピング（湿り気スライダー連動の指数引き寄せ）＋ほつれ毛（Flyaway）浮き
+    float rootToMid = smoothstep(0.0, 0.18, u);
+    float midToTip = lerp(1.0, 0.62, smoothstep(0.60, 1.0, u));
+    float lengthEnvelope = lerp(0.50, 1.0, rootToMid) * midToTip;
+
+    float wetCohesion = 1.0 + 2.5 * wetness;
+    float clumpCoeff = _ClumpStrength * wetCohesion * seed.clumpWeight;
+    float clumpProfile = smoothstep(0.04, 1.0, u);
+
+    float clumpPull;
+    if (isFlyaway)
+    {
+        // ほつれ毛はクランピングを弱め、外周へわずかに浮かせる
+        float flyawayLift = 1.0 + _FlyawayOffsetScale * smoothstep(0.08, 0.78, u) * (1.0 - 0.5 * wetness);
+        clumpPull = exp(-clumpCoeff * 0.25 * clumpProfile) * flyawayLift;
+    }
+    else
+    {
+        clumpPull = exp(-clumpCoeff * clumpProfile);
+    }
+
+    float radialScale = baseRadius * _BundleRadiusScale * lengthEnvelope * clumpPull;
+    float2 localOffset2D = seed.rootLocalOffset * radialScale;
+
+    // 3. 微うねり（Wave / Curl：根元付近は 0 へフェード、湿るとうねりやや抑制）
+    float waveFade = smoothstep(0.0, 0.18, u);
+    float phase = u * _WaveFrequency * TWO_PI + seed.frizzPhase;
+    float waveAmp = _WaveAmplitude * seed.frizzAmp * waveFade * (1.0 - 0.50 * wetness);
+    if (isFlyaway)
+    {
+        waveAmp *= _FlyawayWaveMultiplier;
+    }
+
+    float2 waveLocal = float2(sin(phase), cos(phase * 0.87 + 1.13)) * waveAmp;
+    float2 totalLocal2D = localOffset2D + waveLocal;
+
+    // 4. マテリアルフレーム q(u) で断面オフセットを回転し、毛束のねじれを忠実追従
+    float3 worldOffset = QuatRotate(baseRot, float3(totalLocal2D.x, totalLocal2D.y, 0.0));
+    outPos = basePos + worldOffset;
+
+    // 5. 根元→毛先テーパ済みリボン幅（毛量スライダー連動）
+    float widthTaper = lerp(1.0, _TipWidthRatio, smoothstep(0.32, 1.0, u));
+    outWidth = _BaseRibbonWidth * seed.widthScale * widthTaper * _WidthDensityScale;
+}
+
+[numthreads(64, 1, 1)]
+void ExpandStrands(uint3 id : SV_DispatchThreadID)
+{
+    uint strandIdx = id.x;
+    if (strandIdx >= _ActiveStrandCount || _PointsPerStrand < 2u || _GuideNodesPerRod < 2u)
+    {
+        return;
+    }
+
+    StrandSeedGpu seed = _StrandSeeds[strandIdx];
+    uint outBase = strandIdx * _PointsPerStrand;
+    float invSegments = rcp((float)max(_SegmentsPerStrand, 1u));
+
+    // 3点ローリング評価で配列確保・同期バリア無しに高精度な中心差分接線を算出する
+    float3 posPrev;
+    float widthPrev;
+    EvaluateStrandPoint(seed, 0.0, posPrev, widthPrev);
+
+    float3 posCurr;
+    float widthCurr;
+    float vCurr = invSegments;
+    EvaluateStrandPoint(seed, vCurr, posCurr, widthCurr);
+
+    float3 fallbackTangent = float3(0.0, -1.0, 0.0);
+    float3 firstTangent = SafeNormalize(posCurr - posPrev, fallbackTangent);
+    fallbackTangent = firstTangent;
+
+    RibbonPointGpu p0;
+    p0.position = posPrev;
+    p0.width = widthPrev;
+    p0.tangent = firstTangent;
+    p0.vCoord = 0.0;
+    _RibbonPoints[outBase] = p0;
+
+    for (uint k = 1u; k < _PointsPerStrand - 1u; k++)
+    {
+        float vNext = saturate((float)(k + 1u) * invSegments);
+        float3 posNext;
+        float widthNext;
+        EvaluateStrandPoint(seed, vNext, posNext, widthNext);
+
+        float3 tangent = SafeNormalize(posNext - posPrev, SafeNormalize(posNext - posCurr, fallbackTangent));
+        fallbackTangent = tangent;
+
+        RibbonPointGpu pk;
+        pk.position = posCurr;
+        pk.width = widthCurr;
+        pk.tangent = tangent;
+        pk.vCoord = vCurr;
+        _RibbonPoints[outBase + k] = pk;
+
+        posPrev = posCurr;
+        posCurr = posNext;
+        widthCurr = widthNext;
+        vCurr = vNext;
+    }
+
+    float3 tipTangent = SafeNormalize(posCurr - posPrev, fallbackTangent);
+    RibbonPointGpu pTip;
+    pTip.position = posCurr;
+    pTip.width = widthCurr;
+    pTip.tangent = tipTangent;
+    pTip.vCoord = 1.0;
+    _RibbonPoints[outBase + (_PointsPerStrand - 1u)] = pTip;
+}
