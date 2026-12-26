@@ -1,3 +1,4 @@
+using Babinski.Unity.Rendering;
 using Babinski.Unity.UI;
 using Babinski.Unity.Visualization;
 using UnityEngine;
@@ -5,8 +6,9 @@ using UnityEngine;
 namespace Babinski.Unity.Harness
 {
     /// <summary>
-    /// 空シーンの GameObject に 1 つアタッチするだけで Phase 1 デバッグハーネス一式
-    /// （StandardMotionDriver / PonytailSimulationRunner / RodDebugVisualizer / KpiHudOverlay / DebugOrbitCamera）
+    /// 空シーンの GameObject に 1 つアタッチするだけで Stage 1 検証スタジオ一式
+    /// （StandardMotionDriver / PonytailSimulationRunner / StrandExpandController /
+    /// BabinskiHairRenderer / RodDebugVisualizer / KpiHudOverlay / DebugOrbitCamera）
     /// を自動構成して即座に実行可能にするブートストラップコンポーネント。
     /// </summary>
     [DefaultExecutionOrder(100)]
@@ -15,6 +17,9 @@ namespace Babinski.Unity.Harness
         [SerializeField] private Camera _targetCamera;
         [SerializeField] private bool _attachOrbitCameraToMainCamera = true;
         [SerializeField] private bool _createFallbackCameraIfMissing = true;
+        [SerializeField] private bool _enableGpuStrandPipeline = true;
+        [SerializeField] private ComputeShader _strandExpandCompute;
+        [SerializeField] private Shader _hairRibbonShader;
 
         private void Awake()
         {
@@ -26,8 +31,29 @@ namespace Babinski.Unity.Harness
             runner.SetMotionDriver(motionDriver);
             visualizer.SetRunner(runner);
 
-            DebugOrbitCamera orbitCamera = null;
+            StrandExpandController strandExpand = null;
+            BabinskiHairRenderer hairRenderer = null;
+
             Camera targetCam = ResolveOrCreateCamera();
+
+            bool canEnableGpuPipeline = _enableGpuStrandPipeline
+                                        && _strandExpandCompute != null
+                                        && _hairRibbonShader != null;
+
+            if (canEnableGpuPipeline)
+            {
+                strandExpand = GetOrAddComponent<StrandExpandController>(gameObject);
+                strandExpand.Configure(runner, _strandExpandCompute);
+
+                hairRenderer = GetOrAddComponent<BabinskiHairRenderer>(gameObject);
+                hairRenderer.Configure(strandExpand, _hairRibbonShader, targetCam);
+
+                // GPU ヘア描画が有効な構成では背景色管理を BabinskiHairRenderer 側へ一本化し、ガイドロッドを非表示にする
+                visualizer.ManageCameraBackground = false;
+                visualizer.ShowGuideRods = false;
+            }
+
+            DebugOrbitCamera orbitCamera = null;
             if (targetCam != null)
             {
                 visualizer.SetTargetCamera(targetCam);
@@ -38,7 +64,7 @@ namespace Babinski.Unity.Harness
                 }
             }
 
-            hud.Configure(runner, visualizer, orbitCamera);
+            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer);
         }
 
         private Camera ResolveOrCreateCamera()
