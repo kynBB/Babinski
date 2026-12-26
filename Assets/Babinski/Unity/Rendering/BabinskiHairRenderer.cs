@@ -1,0 +1,545 @@
+using Unity.Collections;
+using Unity.Mathematics;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Babinski.Unity.Rendering
+{
+    /// <summary>
+    /// StrandExpandController が生成した RibbonPointGpu バッファを受け取り、
+    /// URP 異方性ヘアシェーダ（BabinskiHair.shader）を用いて
+    /// Graphics.RenderPrimitives / RenderPrimitivesIndirect でカメラ向きリボンを描画するレンダラ。
+    ///
+    /// グローバルフラグ _BabinskiSilhouetteMode とカメラ背景色（白）を連動させた
+    /// 検証用・白黒シルエットモード切替も統括する（毎フレーム Zero-GC）。
+    /// </summary>
+    [DefaultExecutionOrder(230)]
+    public sealed class BabinskiHairRenderer : MonoBehaviour
+    {
+        public const string DefaultShaderName = "Babinski/URP/HairRibbon";
+        public const string SilhouetteBlackShaderName = "Babinski/URP/SilhouetteBlack";
+        public const string GlobalSilhouettePropertyName = "_BabinskiSilhouetteMode";
+
+        private static readonly int SilhouetteModeGlobalId = Shader.PropertyToID(GlobalSilhouettePropertyName);
+        private static readonly int RibbonPointsId = Shader.PropertyToID("_BabinskiRibbonPoints");
+        private static readonly int PointsPerStrandId = Shader.PropertyToID("_BabinskiPointsPerStrand");
+        private static readonly int SegmentsPerStrandId = Shader.PropertyToID("_BabinskiSegmentsPerStrand");
+        private static readonly int ActiveStrandCountId = Shader.PropertyToID("_BabinskiActiveStrandCount");
+
+        private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+        private static readonly int TipColorId = Shader.PropertyToID("_TipColor");
+        private static readonly int PrimarySpecColorId = Shader.PropertyToID("_PrimarySpecColor");
+        private static readonly int SecondarySpecColorId = Shader.PropertyToID("_SecondarySpecColor");
+        private static readonly int TransmissionColorId = Shader.PropertyToID("_TransmissionColor");
+        private static readonly int MinPixelWidthId = Shader.PropertyToID("_MinPixelWidth");
+        private static readonly int OpacityId = Shader.PropertyToID("_Opacity");
+        private static readonly int WetnessId = Shader.PropertyToID("_Wetness");
+
+        private static readonly Color DefaultStudioBackground = new Color(0.07f, 0.08f, 0.10f, 1.0f);
+
+        [Header("References")]
+        [SerializeField] private StrandExpandController _expandController;
+        [SerializeField] private Shader _hairShader;
+        [SerializeField] private Material _hairMaterialOverride;
+        [SerializeField] private Camera _targetCamera;
+
+        [Header("Rendering Mode")]
+        [SerializeField] private bool _renderEnabled = true;
+        [SerializeField] private bool _useIndirectDraw = false;
+        [SerializeField] private bool _castShadows = true;
+        [SerializeField] private bool _receiveShadows = true;
+
+        [Header("Hair Appearance")]
+        [SerializeField] private Color _baseColor = new Color(0.09f, 0.065f, 0.055f, 1.0f);
+        [SerializeField] private Color _tipColor = new Color(0.14f, 0.095f, 0.075f, 1.0f);
+        [SerializeField] private Color _primarySpecColor = new Color(0.95f, 0.96f, 1.0f, 1.0f);
+        [SerializeField] private Color _secondarySpecColor = new Color(0.85f, 0.62f, 0.48f, 1.0f);
+        [SerializeField] private Color _transmissionColor = new Color(0.95f, 0.58f, 0.36f, 1.0f);
+        [Range(0.25f, 3.0f)]
+        [SerializeField] private float _minPixelWidth = 1.25f;
+        [Range(0.1f, 1.0f)]
+        [SerializeField] private float _opacity = 1.0f;
+
+        [Header("Wetness & Verification Mode")]
+        [SerializeField] private bool _syncWetnessFromExpandController = true;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _wetnessOverride = 0.0f;
+        [SerializeField] private bool _silhouetteMode = false;
+        [SerializeField] private bool _syncCameraBackgroundOnSilhouette = true;
+        [SerializeField] private Shader _silhouetteBlackShader;
+        [SerializeField] private Renderer[] _characterRenderersForSilhouette;
+
+        private Material _runtimeMaterial;
+        private Material _silhouetteBlackMaterial;
+        private Material[][] _savedCharacterMaterials;
+        private bool _characterMaterialsOverridden;
+        private MaterialPropertyBlock _propertyBlock;
+        private GraphicsBuffer _indirectArgsBuffer;
+        private NativeArray<GraphicsBuffer.IndirectDrawArgs> _indirectArgsStaging;
+        private bool _hasSavedCameraState;
+        private CameraClearFlags _savedClearFlags;
+        private Color _savedBackgroundColor = DefaultStudioBackground;
+
+        public StrandExpandController ExpandController => _expandController;
+
+        public bool RenderEnabled
+        {
+            get => _renderEnabled;
+            set => _renderEnabled = value;
+        }
+
+        public bool UseIndirectDraw
+        {
+            get => _useIndirectDraw;
+            set => _useIndirectDraw = value;
+        }
+
+        public bool CastShadows
+        {
+            get => _castShadows;
+            set => _castShadows = value;
+        }
+
+        public bool ReceiveShadows
+        {
+            get => _receiveShadows;
+            set => _receiveShadows = value;
+        }
+
+        /// <summary>
+        /// 検証用・白黒シルエットモード（グローバルフラグ _BabinskiSilhouetteMode = 1.0 ＋白背景）。
+        /// </summary>
+        public bool SilhouetteMode
+        {
+            get => _silhouetteMode;
+            set
+            {
+                if (_silhouetteMode != value)
+                {
+                    _silhouetteMode = value;
+                    ApplySilhouetteModeGlobal();
+                }
+            }
+        }
+
+        public float Wetness
+        {
+            get => _syncWetnessFromExpandController && _expandController != null
+                ? _expandController.Wetness
+                : _wetnessOverride;
+            set => _wetnessOverride = math.clamp(value, 0.0f, 1.0f);
+        }
+
+        public float MinPixelWidth
+        {
+            get => _minPixelWidth;
+            set => _minPixelWidth = math.clamp(value, 0.25f, 3.0f);
+        }
+
+        public float Opacity
+        {
+            get => _opacity;
+            set => _opacity = math.clamp(value, 0.1f, 1.0f);
+        }
+
+        public Color BaseColor
+        {
+            get => _baseColor;
+            set => _baseColor = value;
+        }
+
+        public Color TipColor
+        {
+            get => _tipColor;
+            set => _tipColor = value;
+        }
+
+        public void Configure(
+            StrandExpandController expandController,
+            Shader hairShader = null,
+            Camera targetCamera = null)
+        {
+            _expandController = expandController;
+            if (hairShader != null)
+            {
+                _hairShader = hairShader;
+                RebuildRuntimeMaterialIfNeeded(forceRecreate: true);
+            }
+
+            if (targetCamera != null)
+            {
+                _targetCamera = targetCamera;
+                CaptureCameraBaseline();
+                ApplySilhouetteModeGlobal();
+            }
+        }
+
+        public void SetTargetCamera(Camera targetCamera)
+        {
+            _targetCamera = targetCamera;
+            CaptureCameraBaseline();
+            ApplySilhouetteModeGlobal();
+        }
+
+        /// <summary>
+        /// 外部コンポーネントやテストからも白黒シルエットのグローバルフラグを直接制御できるユーティリティ。
+        /// </summary>
+        public static void SetGlobalSilhouetteFlag(bool enabled)
+        {
+            Shader.SetGlobalFloat(SilhouetteModeGlobalId, enabled ? 1.0f : 0.0f);
+        }
+
+        private void Awake()
+        {
+            if (_expandController == null)
+            {
+                _expandController = GetComponent<StrandExpandController>();
+            }
+
+            if (_targetCamera == null)
+            {
+                _targetCamera = Camera.main;
+            }
+
+            _propertyBlock = new MaterialPropertyBlock();
+            EnsureIndirectBufferAllocated();
+            RebuildRuntimeMaterialIfNeeded(forceRecreate: false);
+            CaptureCameraBaseline();
+            ApplySilhouetteModeGlobal();
+        }
+
+        private void OnValidate()
+        {
+            _minPixelWidth = math.clamp(_minPixelWidth, 0.25f, 3.0f);
+            _opacity = math.clamp(_opacity, 0.1f, 1.0f);
+            _wetnessOverride = math.clamp(_wetnessOverride, 0.0f, 1.0f);
+
+            if (Application.isPlaying)
+            {
+                ApplySilhouetteModeGlobal();
+            }
+        }
+
+        private void LateUpdate()
+        {
+            if (!_renderEnabled || _expandController == null || !_expandController.HasValidOutput)
+            {
+                return;
+            }
+
+            Material activeMat = ResolveActiveMaterial();
+            if (activeMat == null)
+            {
+                return;
+            }
+
+            int activeStrands = _expandController.ActiveStrandCount;
+            int segs = _expandController.SegmentsPerStrand;
+            int ptsPerStrand = _expandController.PointsPerStrand;
+            if (activeStrands <= 0 || segs <= 0)
+            {
+                return;
+            }
+
+            GraphicsBuffer ribbonBuffer = _expandController.RibbonPointBuffer;
+            if (ribbonBuffer == null || !ribbonBuffer.IsValid())
+            {
+                return;
+            }
+
+            if (_propertyBlock == null)
+            {
+                _propertyBlock = new MaterialPropertyBlock();
+            }
+
+            _propertyBlock.SetBuffer(RibbonPointsId, ribbonBuffer);
+            _propertyBlock.SetInt(PointsPerStrandId, ptsPerStrand);
+            _propertyBlock.SetInt(SegmentsPerStrandId, segs);
+            _propertyBlock.SetInt(ActiveStrandCountId, activeStrands);
+            _propertyBlock.SetFloat(WetnessId, Wetness);
+
+            if (_hairMaterialOverride == null)
+            {
+                _propertyBlock.SetColor(BaseColorId, _baseColor);
+                _propertyBlock.SetColor(TipColorId, _tipColor);
+                _propertyBlock.SetColor(PrimarySpecColorId, _primarySpecColor);
+                _propertyBlock.SetColor(SecondarySpecColorId, _secondarySpecColor);
+                _propertyBlock.SetColor(TransmissionColorId, _transmissionColor);
+                _propertyBlock.SetFloat(MinPixelWidthId, _minPixelWidth);
+                _propertyBlock.SetFloat(OpacityId, _opacity);
+            }
+
+            RenderParams renderParams = new RenderParams(activeMat)
+            {
+                worldBounds = _expandController.WorldBounds,
+                matProps = _propertyBlock,
+                shadowCastingMode = _castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off,
+                receiveShadows = _receiveShadows,
+                layer = gameObject.layer
+            };
+
+            uint vertsPerStrand = (uint)(segs * 6);
+
+            if (_useIndirectDraw)
+            {
+                EnsureIndirectBufferAllocated();
+                _indirectArgsStaging[0] = new GraphicsBuffer.IndirectDrawArgs
+                {
+                    vertexCountPerInstance = vertsPerStrand,
+                    instanceCount = (uint)activeStrands,
+                    startVertex = 0u,
+                    startInstance = 0u
+                };
+                _indirectArgsBuffer.SetData(_indirectArgsStaging);
+                Graphics.RenderPrimitivesIndirect(renderParams, MeshTopology.Triangles, _indirectArgsBuffer);
+            }
+            else
+            {
+                Graphics.RenderPrimitives(renderParams, MeshTopology.Triangles, (int)vertsPerStrand, activeStrands);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (_silhouetteMode)
+            {
+                SetGlobalSilhouetteFlag(false);
+                RestoreCharacterSilhouetteMaterials();
+                RestoreCameraBackground();
+            }
+
+            if (_runtimeMaterial != null)
+            {
+                Destroy(_runtimeMaterial);
+                _runtimeMaterial = null;
+            }
+
+            if (_silhouetteBlackMaterial != null)
+            {
+                Destroy(_silhouetteBlackMaterial);
+                _silhouetteBlackMaterial = null;
+            }
+
+            if (_indirectArgsBuffer != null)
+            {
+                _indirectArgsBuffer.Release();
+                _indirectArgsBuffer = null;
+            }
+
+            if (_indirectArgsStaging.IsCreated)
+            {
+                _indirectArgsStaging.Dispose();
+            }
+        }
+
+        private Material ResolveActiveMaterial()
+        {
+            if (_hairMaterialOverride != null)
+            {
+                return _hairMaterialOverride;
+            }
+
+            if (_runtimeMaterial == null)
+            {
+                RebuildRuntimeMaterialIfNeeded(forceRecreate: false);
+            }
+
+            return _runtimeMaterial;
+        }
+
+        private void RebuildRuntimeMaterialIfNeeded(bool forceRecreate)
+        {
+            if (_hairMaterialOverride != null)
+            {
+                return;
+            }
+
+            if (!forceRecreate && _runtimeMaterial != null)
+            {
+                return;
+            }
+
+            if (_runtimeMaterial != null)
+            {
+                Destroy(_runtimeMaterial);
+                _runtimeMaterial = null;
+            }
+
+            Shader shader = _hairShader != null ? _hairShader : Shader.Find(DefaultShaderName);
+            if (shader != null)
+            {
+                _runtimeMaterial = new Material(shader)
+                {
+                    name = "BabinskiHairRuntimeMaterial",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+            }
+        }
+
+        private void EnsureIndirectBufferAllocated()
+        {
+            if (_indirectArgsBuffer == null || !_indirectArgsBuffer.IsValid())
+            {
+                _indirectArgsBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.IndirectArguments,
+                    1,
+                    GraphicsBuffer.IndirectDrawArgs.size);
+            }
+
+            if (!_indirectArgsStaging.IsCreated)
+            {
+                _indirectArgsStaging = new NativeArray<GraphicsBuffer.IndirectDrawArgs>(
+                    1,
+                    Allocator.Persistent,
+                    NativeArrayOptions.ClearMemory);
+            }
+        }
+
+        private void CaptureCameraBaseline()
+        {
+            Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
+            if (cam == null)
+            {
+                return;
+            }
+
+            _savedClearFlags = cam.clearFlags;
+            _savedBackgroundColor = cam.backgroundColor;
+            _hasSavedCameraState = true;
+        }
+
+        private void ApplySilhouetteModeGlobal()
+        {
+            SetGlobalSilhouetteFlag(_silhouetteMode);
+            ApplyCharacterSilhouetteMaterials(_silhouetteMode);
+
+            if (!_syncCameraBackgroundOnSilhouette)
+            {
+                return;
+            }
+
+            Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
+            if (cam == null)
+            {
+                return;
+            }
+
+            if (_silhouetteMode)
+            {
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = Color.white;
+            }
+            else if (_hasSavedCameraState)
+            {
+                cam.clearFlags = _savedClearFlags;
+                cam.backgroundColor = _savedBackgroundColor;
+            }
+            else
+            {
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = DefaultStudioBackground;
+            }
+        }
+
+        private void RestoreCameraBackground()
+        {
+            if (!_syncCameraBackgroundOnSilhouette || !_hasSavedCameraState)
+            {
+                return;
+            }
+
+            Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
+            if (cam != null)
+            {
+                cam.clearFlags = _savedClearFlags;
+                cam.backgroundColor = _savedBackgroundColor;
+            }
+        }
+
+        private void ApplyCharacterSilhouetteMaterials(bool enableSilhouette)
+        {
+            if (_characterRenderersForSilhouette == null || _characterRenderersForSilhouette.Length == 0)
+            {
+                return;
+            }
+
+            if (enableSilhouette)
+            {
+                EnsureSilhouetteBlackMaterial();
+                if (_silhouetteBlackMaterial == null)
+                {
+                    return;
+                }
+
+                if (!_characterMaterialsOverridden)
+                {
+                    _savedCharacterMaterials = new Material[_characterRenderersForSilhouette.Length][];
+                    for (int i = 0; i < _characterRenderersForSilhouette.Length; i++)
+                    {
+                        Renderer rend = _characterRenderersForSilhouette[i];
+                        if (rend == null)
+                        {
+                            continue;
+                        }
+
+                        Material[] original = rend.sharedMaterials;
+                        _savedCharacterMaterials[i] = original;
+                        Material[] blackMats = new Material[original.Length];
+                        for (int m = 0; m < blackMats.Length; m++)
+                        {
+                            blackMats[m] = _silhouetteBlackMaterial;
+                        }
+
+                        rend.sharedMaterials = blackMats;
+                    }
+
+                    _characterMaterialsOverridden = true;
+                }
+            }
+            else
+            {
+                RestoreCharacterSilhouetteMaterials();
+            }
+        }
+
+        private void RestoreCharacterSilhouetteMaterials()
+        {
+            if (!_characterMaterialsOverridden || _characterRenderersForSilhouette == null || _savedCharacterMaterials == null)
+            {
+                return;
+            }
+
+            int count = math.min(_characterRenderersForSilhouette.Length, _savedCharacterMaterials.Length);
+            for (int i = 0; i < count; i++)
+            {
+                Renderer rend = _characterRenderersForSilhouette[i];
+                if (rend != null && _savedCharacterMaterials[i] != null)
+                {
+                    rend.sharedMaterials = _savedCharacterMaterials[i];
+                }
+            }
+
+            _characterMaterialsOverridden = false;
+        }
+
+        private void EnsureSilhouetteBlackMaterial()
+        {
+            if (_silhouetteBlackMaterial != null)
+            {
+                return;
+            }
+
+            Shader shader = _silhouetteBlackShader != null
+                ? _silhouetteBlackShader
+                : Shader.Find(SilhouetteBlackShaderName);
+            if (shader != null)
+            {
+                _silhouetteBlackMaterial = new Material(shader)
+                {
+                    name = "BabinskiSilhouetteBlackMaterial",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+            }
+        }
+    }
+}
