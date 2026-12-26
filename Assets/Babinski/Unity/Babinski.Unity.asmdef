@@ -1,0 +1,19 @@
+{
+    "name": "Babinski.Unity",
+    "rootNamespace": "Babinski.Unity",
+    "references": [
+        "Babinski.Physics",
+        "Unity.Mathematics",
+        "Unity.Collections",
+        "Unity.Burst"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
