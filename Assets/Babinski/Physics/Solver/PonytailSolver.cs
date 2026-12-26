@@ -230,7 +230,7 @@ namespace Babinski.Physics.Solver
 
             for (int iter = 0; iter < iterations; iter++)
             {
-                Stage2Constraints.ProjectGrabPins(State, stage2Input, dt);
+                Stage2Constraints.ProjectGrabPins(State, stage2Input, dt, currTau);
                 RodRepulsionConstraints.Project(State, Profile, Config, dt, repulsionRelaxation);
 
                 for (int r = 0; r < State.RodCount; r++)
@@ -247,8 +247,10 @@ namespace Babinski.Physics.Solver
                         dt);
                 }
 
-                BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
+                // 動的インタラクション球で毛束を押した直後にボディ SDF を最終確定させることで、
+                // 肩・鎖骨越しに毛束を運ぶ操作でも素体への食い込みを構造的にゼロに保つ。
                 Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
+                BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
             }
 
             // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
