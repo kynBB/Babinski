@@ -35,6 +35,12 @@ namespace Babinski.Physics.Config
         public float BodyStaticFriction;
         public float BodyDynamicFriction;
 
+        /// <summary>ボディ SDF 表面に対する微小クリアランス [m]（既定 0.0、HS2 素体接続時は 0.002 m 推奨）。</summary>
+        public float BodySurfaceClearanceMeters;
+
+        /// <summary>セグメント中点のボディ SDF 押し出し（鎖骨・肩の弦食い込み防止、既定 false）。</summary>
+        public bool EnableSegmentMidpointSdfProjection;
+
         /// <summary>ガイドロッド間の毛束摩擦係数。</summary>
         public float HairFriction;
 
@@ -59,6 +65,8 @@ namespace Babinski.Physics.Config
             DragQuadTangent = 0.10f,
             BodyStaticFriction = 0.45f,
             BodyDynamicFriction = 0.30f,
+            BodySurfaceClearanceMeters = 0.0f,
+            EnableSegmentMidpointSdfProjection = false,
             HairFriction = 0.15f,
             RodRepulsionCompliance = 5.0e-4f,
             MaxLinearSpeed = 40.0f,
@@ -82,6 +90,7 @@ namespace Babinski.Physics.Config
             result.DragQuadTangent = math.max(0.0f, result.DragQuadTangent);
             result.BodyStaticFriction = math.max(0.0f, result.BodyStaticFriction);
             result.BodyDynamicFriction = math.clamp(result.BodyDynamicFriction, 0.0f, result.BodyStaticFriction);
+            result.BodySurfaceClearanceMeters = math.clamp(result.BodySurfaceClearanceMeters, 0.0f, 0.015f);
             result.HairFriction = math.max(0.0f, result.HairFriction);
             result.RodRepulsionCompliance = math.max(0.0f, result.RodRepulsionCompliance);
             result.MaxLinearSpeed = math.max(1.0f, result.MaxLinearSpeed);

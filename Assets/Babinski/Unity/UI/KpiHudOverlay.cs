@@ -54,7 +54,7 @@ namespace Babinski.Unity.UI
         [SerializeField] private bool _showControls = true;
         [SerializeField] private bool _showKpiHud = true;
 
-        private Rect _kpiRect = new Rect(12.0f, 12.0f, 305.0f, 224.0f);
+        private Rect _kpiRect = new Rect(12.0f, 12.0f, 305.0f, 244.0f);
         private Rect _controlRect = new Rect(0.0f, 12.0f, 340.0f, 720.0f);
         private Vector2 _scrollPos;
         private GUIStyle _cachedRichLabelStyle;
@@ -246,6 +246,11 @@ namespace Babinski.Unity.UI
             GUILayout.Label(kpi.IsAllFinite ? "State: FINITE OK" : "State: NON-FINITE DETECTED!");
             GUI.color = prevColor;
 
+            string rigLabel = _runner.IsUsingCharacterRig
+                ? (_runner.CharacterRigBinding.IsScaleValid ? "HS2 Humanoid (SI OK)" : "HS2 Humanoid (SI BLOCKED)")
+                : "Dummy Upper Body SDF";
+            GUILayout.Label($"Rig: {rigLabel}");
+
             string playState = _runner.IsPaused ? "PAUSED" : $"PLAY {_runner.TimeScale:0.##}x";
             GUILayout.Label($"Playback: {playState}  [Space/N/R/B/K/H]");
 
@@ -386,7 +391,7 @@ namespace Babinski.Unity.UI
             }
 
             // 5. 結び目位置（ハイポニー〜ローポニー）
-            if (_runner.MotionDriver != null)
+            if (_runner.MotionDriver != null || _runner.IsUsingCharacterRig)
             {
                 _runner.TieElevationDegrees = DrawLabeledSlider(
                     "Tie Height",
@@ -423,13 +428,21 @@ namespace Babinski.Unity.UI
 
         private void DrawMotionPresetSection()
         {
-            if (_runner.MotionDriver == null)
+            if (_runner.MotionDriver == null && !_runner.IsUsingCharacterRig)
             {
                 return;
             }
 
-            GUILayout.Label("<b>4. Standard Motion Presets</b>", _cachedRichLabelStyle);
-            MotionPreset active = _runner.MotionDriver.Preset;
+            GUILayout.Label("<b>4. Standard Motion & LookAt IK</b>", _cachedRichLabelStyle);
+
+            if (_runner.LookAtIkController != null)
+            {
+                _runner.LookAtIkController.LookAtEnabled = GUILayout.Toggle(
+                    _runner.LookAtIkController.LookAtEnabled,
+                    "Mouse LookAt IK (Eye -> Head -> Neck)");
+            }
+
+            MotionPreset active = _runner.ActiveMotionPreset;
             for (int i = 0; i < MotionPresets.Length; i++)
             {
                 MotionPreset preset = MotionPresets[i];
@@ -450,6 +463,15 @@ namespace Babinski.Unity.UI
 
                 GUI.color = prev;
             }
+
+            GUILayout.Space(4.0f);
+            GUILayout.Label("<i>Shoulder / Body Collision Tuning</i>", _cachedRichLabelStyle);
+            _runner.BodyStaticFriction = DrawLabeledSlider("Static mu_s", _runner.BodyStaticFriction, 0.0f, 1.0f, "F2", "");
+            _runner.BodyDynamicFriction = DrawLabeledSlider("Dynamic mu_d", _runner.BodyDynamicFriction, 0.0f, _runner.BodyStaticFriction, "F2", "");
+            _runner.BodySmoothMinK = DrawLabeledSlider("Smooth-Min k", _runner.BodySmoothMinK, 0.0f, 0.06f, "F3", " m");
+            _runner.EnableSegmentMidpointSdfProjection = GUILayout.Toggle(
+                _runner.EnableSegmentMidpointSdfProjection,
+                "Segment Midpoint Anti-Clip");
         }
 
         private void DrawVisualizationSection()
