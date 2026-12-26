@@ -751,30 +751,40 @@ namespace Babinski.Unity.Harness
             return config.Sanitized();
         }
 
+        /// <summary>
+        /// 物理サブステップ直前に Humanoid / ダミー頭部の姿勢をモード優先順位に従って確定する。
+        /// 優先順位（上位モードが下位モードを排他抑止する）:
+        ///   1. Stage 2 頭ドラッグ（HeadDrag モード）: 標準プリセット動作および LookAt IK の双方を排他抑止し、
+        ///      頭ドラッグドライバの絶対デルタ姿勢のみを適用する（CharacterRig 経路・非 CharacterRig 経路の双方で有効）。
+        ///   2. 標準テスト動作プリセット（Idle 以外）: LookAt IK より優先される（LookAt 側が自動譲歩）。
+        ///   3. LookAt IK（観察・掴む・撫でるモードかつ Idle 時）: 静止基準姿勢上へ目線→頭→首の連動を適用する。
+        /// </summary>
         private void PrepareHumanoidPoseBeforePhysics(float simTime, float ikDeltaTime)
         {
             bool headDragActive = _stage2Controller != null && _stage2Controller.IsHeadDragControllingPose;
 
+            if (headDragActive)
+            {
+                // 優先順位 1: 頭ドラッグ有効時は標準プリセット動作および LookAt IK の適用をスキップする。
+                // CharacterRig 経路では静止基準姿勢に対する絶対合成でボーン姿勢を確定し、
+                // 非 CharacterRig 経路では後続の EvaluateCurrentPose が StandardMotionDriver.EvaluatePoseWithHeadDrag へ排他分岐する。
+                _stage2Controller.EvaluateAndApplyHeadDragBeforePhysics(ikDeltaTime);
+                return;
+            }
+
             if (IsUsingCharacterRig)
             {
+                // 優先順位 2: 標準テスト動作プリセット（Idle 時は静止基準姿勢へ戻す）
                 if (_humanoidMotionDriver != null)
                 {
                     _humanoidMotionDriver.EvaluateAndApplyBeforePhysics(simTime, forceApply: true);
                 }
 
-                if (headDragActive)
-                {
-                    _stage2Controller.EvaluateAndApplyHeadDragBeforePhysics(ikDeltaTime);
-                }
-
+                // 優先順位 3: LookAt IK（頭ドラッグ無効時のみ適用）
                 if (_lookAtIkController != null)
                 {
                     _lookAtIkController.EvaluateAndApplyBeforePhysics(ikDeltaTime, forceApply: true);
                 }
-            }
-            else if (headDragActive)
-            {
-                _stage2Controller.EvaluateAndApplyHeadDragBeforePhysics(ikDeltaTime);
             }
         }
 

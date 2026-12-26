@@ -100,6 +100,8 @@ namespace Babinski.Physics.Interaction
 
         /// <summary>
         /// 掴みクラスタから Stage2Input の GrabPin スロット群を構築する（サブステップ補間対応）。
+        /// 再利用される Stage2Input に旧フレームの有効ピンが残留しないよう、[Count, MaxGrabPins) の
+        /// 未使用スロットも必ず Active = false で上書きし、GrabPinCount も更新する。
         /// </summary>
         public void WriteToStage2Input(
             ref Stage2Input stage2Input,
@@ -126,6 +128,13 @@ namespace Babinski.Physics.Interaction
                     Active = active
                 });
             }
+
+            for (int p = count; p < Stage2Input.MaxGrabPins; p++)
+            {
+                stage2Input.SetGrabPin(p, default);
+            }
+
+            stage2Input.GrabPinCount = active ? count : 0;
         }
     }
 
@@ -378,7 +387,10 @@ namespace Babinski.Physics.Interaction
         public float Responsiveness;
 
         /// <summary>
-        /// ボディ SDF に対する球体中心の最小クリアランス比（既定 0.35: 球体表面は肩へ軽く接するが胴体内部へ深く潜らない）。
+        /// ボディ SDF 表面に対する球体「中心」の最小クリアランス比（球体半径に対する倍率）。
+        /// 既定 0.35 では球体中心を体表から 0.35 * Radius 以上外側へ保ちつつ、球体表面は最大 0.65 * Radius まで
+        /// 肩・首元のくぼみへ重なることを許容することで、体表に密着した毛束をすくい上げやすくし、
+        /// かつ球体中心が胴体内部へ深く潜り込むのを防ぐ（毛束の非貫通は後段の BodySdfCollision.Project が担保する）。
         /// </summary>
         public float BodySurfaceCenterMarginRatio;
 
@@ -497,6 +509,9 @@ namespace Babinski.Physics.Interaction
                 float maxStep = cfg.MaxSpeedMetersPerSec * dt;
                 next = prev + CosseratMath.ClampMagnitude(rawDelta, maxStep);
                 next = ProjectCenterOutsideDeepBody(next, cfg, bodySdfRigPair);
+
+                // ボディ SDF 押し出し補正後も実効移動量が MaxSpeedMetersPerSec * dt を超過しないよう再クランプする
+                next = prev + CosseratMath.ClampMagnitude(next - prev, maxStep);
             }
 
             state.PrevCenter = prev;
@@ -517,6 +532,9 @@ namespace Babinski.Physics.Interaction
             state.IsActive = false;
         }
 
+        /// <summary>
+        /// 球体中心がボディ SDF 内部へ深く潜らないよう、中心の最小クリアランス（RadiusMeters * BodySurfaceCenterMarginRatio）へ押し戻す。
+        /// </summary>
         private static float3 ProjectCenterOutsideDeepBody(
             float3 center,
             in DynamicSphereMotionConfig cfg,

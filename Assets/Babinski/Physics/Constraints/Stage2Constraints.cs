@@ -124,7 +124,7 @@ namespace Babinski.Physics.Constraints
 
         /// <summary>
         /// 動的インタラクション球（指・手のひら）との衝突押し出しおよび相対クーロン摩擦を射影する。
-        /// 細い指球でもセグメント間をすり抜けないよう中点射影＋粒子射影の両方を実行する。
+        /// 細い指球でもセグメント間をすり抜けないよう線分上の最近点による capsule-segment 射影＋自由粒子射影を実行する。
         /// </summary>
         public static void ProjectDynamicSpheres(
             PonytailState state,
@@ -137,6 +137,9 @@ namespace Babinski.Physics.Constraints
             {
                 return;
             }
+
+            const float degenerateSegLenSq = 1.0e-12f;
+            const float maxSinglePinnedLeverRatio = 4.0f;
 
             for (int s = 0; s < count; s++)
             {
@@ -160,60 +163,95 @@ namespace Babinski.Physics.Constraints
 
                 for (int r = 0; r < state.RodCount; r++)
                 {
-                    // 1. セグメント中点の事前押し出し（細い指球での弦すり抜け防止）
+                    // 1. 線分最近点を用いた capsule-segment 射影（細い指球の弦すり抜け防止）
+                    //    最近点 q = b0 * xA + b1 * xB (b0 = 1 - t, b1 = t, t in [0, 1]) に対し、
+                    //    XPBD の有効逆質量 wEff = wA * b0^2 + wB * b1^2 を用いて
+                    //      pushA = pen * (wA * b0 / wEff), pushB = pen * (wB * b1 / wEff)
+                    //    を配分する（中点 t=0.5 では pushA = 2 * pen * wA / (wA + wB) となり、q が厳密に pen だけ動く）。
                     for (int i = 0; i < state.SegmentsPerRod; i++)
                     {
                         int idxA = state.GetNodeIndex(r, i);
                         int idxB = idxA + 1;
                         float wA = state.InvMasses[idxA];
                         float wB = state.InvMasses[idxB];
-                        float wSum = wA + wB;
-                        if (wSum <= 0.0f)
+                        if (wA + wB <= 0.0f)
                         {
                             continue;
                         }
 
                         float3 xA = state.Positions[idxA];
                         float3 xB = state.Positions[idxB];
-                        float3 mid = 0.5f * (xA + xB);
-                        float midMinDist = sphere.Radius + 0.5f * (state.CollisionRadii[idxA] + state.CollisionRadii[idxB]);
-                        float3 midDiff = mid - currCenter;
-                        float midDistSq = math.lengthsq(midDiff);
-                        if (midDistSq >= midMinDist * midMinDist)
+                        float3 seg = xB - xA;
+                        float segLenSq = math.lengthsq(seg);
+
+                        float t;
+                        if (segLenSq <= degenerateSegLenSq)
+                        {
+                            // 退化ケース（セグメント長ゼロ）: 可動端点側へ安全に重みを寄せる
+                            t = wA <= 0.0f ? 1.0f : (wB <= 0.0f ? 0.0f : 0.5f);
+                        }
+                        else
+                        {
+                            t = math.saturate(math.dot(currCenter - xA, seg) / segLenSq);
+                        }
+
+                        float b0 = 1.0f - t;
+                        float b1 = t;
+                        float3 closest = b0 * xA + b1 * xB;
+                        float segRadius = b0 * state.CollisionRadii[idxA] + b1 * state.CollisionRadii[idxB];
+                        float minDist = sphere.Radius + segRadius;
+
+                        float3 diff = closest - currCenter;
+                        float distSq = math.lengthsq(diff);
+                        if (distSq >= minDist * minDist)
                         {
                             continue;
                         }
 
-                        float midDist = math.sqrt(midDistSq);
-                        float3 midNormal = midDist > DistanceEpsilon
-                            ? midDiff / midDist
-                            : math.normalizesafe(deltaSphere, new float3(0.0f, 1.0f, 0.0f));
-                        float midPen = midMinDist - midDist;
-
-                        float shareA = wA / wSum;
-                        float shareB = wB / wSum;
-
-                        if (wA > 0.0f)
+                        float wEff = wA * (b0 * b0) + wB * (b1 * b1);
+                        if (wEff <= 1.0e-12f)
                         {
-                            float pushA = midPen * shareA;
+                            continue;
+                        }
+
+                        float dist = math.sqrt(distSq);
+                        float3 normal = dist > DistanceEpsilon
+                            ? diff / dist
+                            : math.normalizesafe(deltaSphere, new float3(0.0f, 1.0f, 0.0f));
+                        float pen = minDist - dist;
+                        float invWEff = 1.0f / wEff;
+
+                        if (wA > 0.0f && b0 > 0.0f)
+                        {
+                            float pushA = pen * (wA * b0 * invWEff);
+                            if (wB <= 0.0f)
+                            {
+                                pushA = math.min(pushA, pen * maxSinglePinnedLeverRatio);
+                            }
+
                             state.Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
-                                xA + midNormal * pushA,
+                                xA + normal * pushA,
                                 state.PrevPositions[idxA],
                                 deltaSphere,
-                                midNormal,
+                                normal,
                                 pushA,
                                 muStatic,
                                 muDynamic);
                         }
 
-                        if (wB > 0.0f)
+                        if (wB > 0.0f && b1 > 0.0f)
                         {
-                            float pushB = midPen * shareB;
+                            float pushB = pen * (wB * b1 * invWEff);
+                            if (wA <= 0.0f)
+                            {
+                                pushB = math.min(pushB, pen * maxSinglePinnedLeverRatio);
+                            }
+
                             state.Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
-                                xB + midNormal * pushB,
+                                xB + normal * pushB,
                                 state.PrevPositions[idxB],
                                 deltaSphere,
-                                midNormal,
+                                normal,
                                 pushB,
                                 muStatic,
                                 muDynamic);

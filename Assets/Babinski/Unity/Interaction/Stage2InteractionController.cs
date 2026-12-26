@@ -122,6 +122,7 @@ namespace Babinski.Unity.Interaction
         // 1. 掴み状態
         private GrabPinCluster _grabCluster = GrabPinCluster.Empty;
         private bool _isGrabActive;
+        private bool _grabReleasedBySlip;
         private Vector3 _grabPlaneNormal = Vector3.back;
         private Vector3 _grabPlanePoint = new Vector3(0.0f, 1.35f, 0.0f);
 
@@ -136,13 +137,15 @@ namespace Babinski.Unity.Interaction
         private float3 _headTargetAnglesDeg;
         private float3 _headTargetLinearOffsetMeters;
 
-        // HumanoidStandardMotionDriver 不在時のフォールバック静止姿勢
-        private bool _hasFallbackRestPose;
-        private Transform _fallbackRootTransform;
-        private Vector3 _fallbackRestRootLocalPos;
-        private Quaternion _fallbackRestChestLocalRot = Quaternion.identity;
-        private Quaternion _fallbackRestNeckLocalRot = Quaternion.identity;
-        private Quaternion _fallbackRestHeadLocalRot = Quaternion.identity;
+        // 頭ドラッグ絶対合成用の静止基準姿勢（主経路・フォールバック経路で共通利用し、複数回適用時の累積を防止）
+        private bool _hasRestPose;
+        private Transform _restRootTransform;
+        private Vector3 _restRootLocalPos;
+        private Quaternion _restRootLocalRot = Quaternion.identity;
+        private Quaternion _restSpineLocalRot = Quaternion.identity;
+        private Quaternion _restChestLocalRot = Quaternion.identity;
+        private Quaternion _restNeckLocalRot = Quaternion.identity;
+        private Quaternion _restHeadLocalRot = Quaternion.identity;
 
         private Stage2Input _lastStage2Input = Stage2Input.Empty;
         private Stage2TelemetrySnapshot _telemetry;
@@ -238,13 +241,24 @@ namespace Babinski.Unity.Interaction
             KpiHudOverlay hudOverlay = null)
         {
             _runner = runner;
-            if (rigBinding != null) _rigBinding = rigBinding;
+            if (rigBinding != null)
+            {
+                if (_rigBinding != rigBinding)
+                {
+                    _hasRestPose = false;
+                }
+
+                _rigBinding = rigBinding;
+            }
+
             if (humanoidMotionDriver != null) _humanoidMotionDriver = humanoidMotionDriver;
             if (lookAtIkController != null) _lookAtIkController = lookAtIkController;
             if (orbitCamera != null) _orbitCamera = orbitCamera;
             if (targetCamera != null) _targetCamera = targetCamera;
             if (hudOverlay != null) _hudOverlay = hudOverlay;
 
+            SyncStrokePresetParameters();
+            CaptureRestPoseIfNeeded();
             SyncExclusivityFlags();
         }
 
@@ -271,8 +285,19 @@ namespace Babinski.Unity.Interaction
 
             if (_mode == Stage2InteractionMode.HeadDrag)
             {
-                CaptureFallbackRestPoseIfNeeded();
-                ResetHeadDragPose(restoreHumanoidRestPose: false);
+                // プリセットや LookAt IK の途中姿勢を基準姿勢として誤記録しないよう、先にニュートラルへ戻してから基準姿勢を確保する
+                if (_humanoidMotionDriver != null)
+                {
+                    _humanoidMotionDriver.ResetToRestPose();
+                }
+
+                if (_lookAtIkController != null)
+                {
+                    _lookAtIkController.ResetLookAt();
+                }
+
+                CaptureRestPoseIfNeeded();
+                ResetHeadDragPose(restoreHumanoidRestPose: true);
             }
 
             SyncExclusivityFlags();
@@ -285,15 +310,11 @@ namespace Babinski.Unity.Interaction
         public void SetStrokeSizePreset(StrokeSphereSizePreset preset)
         {
             _strokeSizePreset = preset;
-            if (preset == StrokeSphereSizePreset.Finger || preset == StrokeSphereSizePreset.Palm)
-            {
-                _strokeRadiusMeters = DynamicSphereDriver.GetPresetRadiusMeters(preset);
-                _strokeFriction = DynamicSphereDriver.GetPresetFriction(preset);
-            }
+            SyncStrokePresetParameters();
         }
 
         /// <summary>
-        /// 頭ドラッグ姿勢をニュートラル中央へ滑らかに戻す（immediate=true で即時リセット）。
+        /// 頭ドラッグ姿勢をニュートラル中央へ滑らかに戻す（immediate=true でボーン姿勢も含めて即時リセット）。
         /// </summary>
         public void CenterHeadDrag(bool immediate = false)
         {
@@ -301,7 +322,7 @@ namespace Babinski.Unity.Interaction
             _headTargetLinearOffsetMeters = float3.zero;
             if (immediate)
             {
-                ResetHeadDragPose(restoreHumanoidRestPose: _mode != Stage2InteractionMode.HeadDrag);
+                ResetHeadDragPose(restoreHumanoidRestPose: true);
             }
         }
 
@@ -400,16 +421,21 @@ namespace Babinski.Unity.Interaction
 
         /// <summary>
         /// 物理サブステップ直後に呼び出し、XPBD 累積ラグランジュ乗数から算出された実張力とすり抜け状態を反映する。
+        /// 責務分担:
+        /// - 物理層（Stage2Constraints）: 複数ピンのうち一部のみすり抜けた間は Active=true を維持しつつ、
+        ///   すり抜け済みスロット（GrabPinSlipped[p]!=0）を個別スキップし、Active=false を受けるとフラグをクリアする。
+        /// - コントローラ層（本クラス）: 全ピンがすり抜けた時点（holding == 0）で直ちに _isGrabActive = false として
+        ///   以降の Active=true 再送を停止し、再把持・再すり抜けチャタリングを防ぐ（再掴みは次回の新規クリックで開始）。
         /// </summary>
         public void SyncPostStepTelemetry(PonytailState state)
         {
             if (state == null || !state.IsCreated || !_isGrabActive || !_grabCluster.HasSelection)
             {
                 _telemetry.IsGrabHolding = false;
-                _telemetry.AllGrabPinsSlipped = false;
-                _telemetry.GrabSlotCount = 0;
+                _telemetry.AllGrabPinsSlipped = _grabReleasedBySlip && _isLeftDragging;
+                _telemetry.GrabSlotCount = _grabReleasedBySlip && _isLeftDragging ? _telemetry.GrabSlotCount : 0;
                 _telemetry.GrabHoldingCount = 0;
-                _telemetry.GrabSlippedCount = 0;
+                _telemetry.GrabSlippedCount = _grabReleasedBySlip && _isLeftDragging ? _telemetry.GrabSlippedCount : 0;
                 _telemetry.PeakGrabTensionNewtons = 0.0f;
                 _telemetry.MaxGrabTensionNewtons = _grabMaxTensionNewtons;
                 return;
@@ -438,13 +464,22 @@ namespace Babinski.Unity.Interaction
                 }
             }
 
+            bool allSlipped = count > 0 && holding == 0;
             _telemetry.GrabSlotCount = count;
             _telemetry.GrabHoldingCount = holding;
             _telemetry.GrabSlippedCount = slipped;
             _telemetry.PeakGrabTensionNewtons = peakTension;
             _telemetry.MaxGrabTensionNewtons = _grabMaxTensionNewtons;
             _telemetry.IsGrabHolding = holding > 0;
-            _telemetry.AllGrabPinsSlipped = count > 0 && holding == 0;
+            _telemetry.AllGrabPinsSlipped = allSlipped;
+
+            if (allSlipped)
+            {
+                // 全ピンすり抜け確定: 次フレーム以降の Active=true 再送を止め、物理側のすり抜け状態をクリーンに解放させる
+                _isGrabActive = false;
+                _grabReleasedBySlip = true;
+                _grabCluster = GrabPinCluster.Empty;
+            }
         }
 
         public static string GetModeDisplayName(Stage2InteractionMode mode)
@@ -469,7 +504,14 @@ namespace Babinski.Unity.Interaction
             if (_targetCamera == null) _targetCamera = Camera.main;
             if (_orbitCamera == null && _targetCamera != null) _orbitCamera = _targetCamera.GetComponent<DebugOrbitCamera>();
 
+            SyncStrokePresetParameters();
+            CaptureRestPoseIfNeeded();
             SyncExclusivityFlags();
+        }
+
+        private void OnValidate()
+        {
+            SyncStrokePresetParameters();
         }
 
         private void OnDisable()
@@ -575,6 +617,7 @@ namespace Babinski.Unity.Interaction
                 if (hit.Valid)
                 {
                     state.ClearGrabPinSlipFlags();
+                    _grabReleasedBySlip = false;
                     _grabCluster = Stage2RayPicker.BuildPinchCluster(
                         state,
                         hit,
@@ -586,6 +629,7 @@ namespace Babinski.Unity.Interaction
                 }
                 else
                 {
+                    _grabReleasedBySlip = false;
                     _grabCluster = GrabPinCluster.Empty;
                     _isGrabActive = false;
                 }
@@ -593,6 +637,12 @@ namespace Babinski.Unity.Interaction
 
             if (!_isGrabActive || !_grabCluster.HasSelection)
             {
+                // 未把持または全ピンすり抜け後は全スロット Active=false の空入力を送る
+                _grabCluster.WriteToStage2Input(
+                    ref input,
+                    _grabCompliance,
+                    _grabMaxTensionNewtons,
+                    active: false);
                 return;
             }
 
@@ -753,49 +803,51 @@ namespace Babinski.Unity.Interaction
                 return;
             }
 
+            // 主経路（HumanoidStandardMotionDriver 有無を問わず）すべてを「静止基準姿勢 × 絶対デルタ」の絶対合成に統一する。
+            // EvaluateAndApplyHeadDragBeforePhysics が同一フレーム内やサブステップ毎に繰り返し呼ばれても
+            // デルタが累積（rest * delta^N）せず、常に冪等な姿勢適用を保証する。
+            CaptureRestPoseIfNeeded();
+
             HumanoidMotionPoseDelta delta = output.HumanoidDelta;
             Vector3 rootOffset = ToVec3(delta.RootPositionOffset);
             Quaternion chestDelta = ToUnityQuat(delta.ChestRotationDelta);
             Quaternion neckDelta = ToUnityQuat(delta.NeckRotationDelta);
             Quaternion headDelta = ToUnityQuat(delta.HeadRotationDelta);
 
-            // HumanoidStandardMotionDriver が ExternalSuppression 下で静止基準姿勢を適用済みならその上へ加算適用
-            bool baseResetByMotionDriver = _humanoidMotionDriver != null && _humanoidMotionDriver.enabled;
-            if (baseResetByMotionDriver)
+            if (_restRootTransform != null)
             {
-                Transform rootTx = _rigBinding.TargetAnimator != null
-                    ? _rigBinding.TargetAnimator.transform
-                    : _rigBinding.transform;
-                if (rootTx != null) rootTx.localPosition += rootOffset;
-                if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _rigBinding.ChestBone.localRotation * chestDelta;
-                if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _rigBinding.NeckBone.localRotation * neckDelta;
-                if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _rigBinding.HeadBone.localRotation * headDelta;
-                return;
+                _restRootTransform.localPosition = _restRootLocalPos + rootOffset;
+                _restRootTransform.localRotation = _restRootLocalRot;
             }
 
-            CaptureFallbackRestPoseIfNeeded();
-            if (_fallbackRootTransform != null) _fallbackRootTransform.localPosition = _fallbackRestRootLocalPos + rootOffset;
-            if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _fallbackRestChestLocalRot * chestDelta;
-            if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _fallbackRestNeckLocalRot * neckDelta;
-            if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _fallbackRestHeadLocalRot * headDelta;
+            if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot;
+            if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot * chestDelta;
+            if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot * neckDelta;
+            if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _restHeadLocalRot * headDelta;
         }
 
-        private void CaptureFallbackRestPoseIfNeeded()
+        private void CaptureRestPoseIfNeeded()
         {
-            if (_hasFallbackRestPose || _rigBinding == null || !_rigBinding.IsBound)
+            if (_hasRestPose || _rigBinding == null || !_rigBinding.IsBound)
             {
                 return;
             }
 
-            _fallbackRootTransform = _rigBinding.TargetAnimator != null
+            _restRootTransform = _rigBinding.TargetAnimator != null
                 ? _rigBinding.TargetAnimator.transform
                 : _rigBinding.transform;
 
-            if (_fallbackRootTransform != null) _fallbackRestRootLocalPos = _fallbackRootTransform.localPosition;
-            if (_rigBinding.ChestBone != null) _fallbackRestChestLocalRot = _rigBinding.ChestBone.localRotation;
-            if (_rigBinding.NeckBone != null) _fallbackRestNeckLocalRot = _rigBinding.NeckBone.localRotation;
-            if (_rigBinding.HeadBone != null) _fallbackRestHeadLocalRot = _rigBinding.HeadBone.localRotation;
-            _hasFallbackRestPose = true;
+            if (_restRootTransform != null)
+            {
+                _restRootLocalPos = _restRootTransform.localPosition;
+                _restRootLocalRot = _restRootTransform.localRotation;
+            }
+
+            if (_rigBinding.SpineBone != null) _restSpineLocalRot = _rigBinding.SpineBone.localRotation;
+            if (_rigBinding.ChestBone != null) _restChestLocalRot = _rigBinding.ChestBone.localRotation;
+            if (_rigBinding.NeckBone != null) _restNeckLocalRot = _rigBinding.NeckBone.localRotation;
+            if (_rigBinding.HeadBone != null) _restHeadLocalRot = _rigBinding.HeadBone.localRotation;
+            _hasRestPose = true;
         }
 
         private void ResetHeadDragPose(bool restoreHumanoidRestPose)
@@ -807,16 +859,22 @@ namespace Babinski.Unity.Interaction
 
             if (restoreHumanoidRestPose)
             {
-                if (_humanoidMotionDriver != null)
+                if (_hasRestPose && _rigBinding != null && _rigBinding.IsBound)
+                {
+                    if (_restRootTransform != null)
+                    {
+                        _restRootTransform.localPosition = _restRootLocalPos;
+                        _restRootTransform.localRotation = _restRootLocalRot;
+                    }
+
+                    if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot;
+                    if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot;
+                    if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot;
+                    if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _restHeadLocalRot;
+                }
+                else if (_humanoidMotionDriver != null)
                 {
                     _humanoidMotionDriver.ResetToRestPose();
-                }
-                else if (_hasFallbackRestPose && _rigBinding != null && _rigBinding.IsBound)
-                {
-                    if (_fallbackRootTransform != null) _fallbackRootTransform.localPosition = _fallbackRestRootLocalPos;
-                    if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _fallbackRestChestLocalRot;
-                    if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _fallbackRestNeckLocalRot;
-                    if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _fallbackRestHeadLocalRot;
                 }
             }
 
@@ -829,8 +887,23 @@ namespace Babinski.Unity.Interaction
             _pendingGrabPick = false;
             _pendingStrokeBegin = false;
             _isGrabActive = false;
+            _grabReleasedBySlip = false;
             _grabCluster = GrabPinCluster.Empty;
             DynamicSphereDriver.End(ref _sphereMotionState);
+        }
+
+        private void SyncStrokePresetParameters()
+        {
+            if (_strokeSizePreset == StrokeSphereSizePreset.Finger || _strokeSizePreset == StrokeSphereSizePreset.Palm)
+            {
+                _strokeRadiusMeters = DynamicSphereDriver.GetPresetRadiusMeters(_strokeSizePreset);
+                _strokeFriction = DynamicSphereDriver.GetPresetFriction(_strokeSizePreset);
+            }
+            else
+            {
+                _strokeRadiusMeters = math.clamp(_strokeRadiusMeters, 0.015f, 0.090f);
+                _strokeFriction = math.clamp(_strokeFriction, 0.0f, 0.85f);
+            }
         }
 
         private void SyncExclusivityFlags()

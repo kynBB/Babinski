@@ -1,6 +1,7 @@
 using Babinski.Physics.Character;
 using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
+using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
 using Babinski.Physics.Interaction;
@@ -63,7 +64,9 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(0.0f, math.length(off0), 1e-6f);
             Assert.AreNotEqual(r0, r1);
             Assert.AreNotEqual(r0, r2);
+            Assert.AreNotEqual(r0, r3);
             Assert.AreNotEqual(r1, r2);
+            Assert.AreNotEqual(r1, r3);
             Assert.AreNotEqual(r2, r3);
             Assert.GreaterOrEqual(n1, 1);
             Assert.GreaterOrEqual(n2, 1);
@@ -199,21 +202,26 @@ namespace Babinski.Physics.Tests
             int lowerMidNode = (hairProfile.SegmentsPerRod * 2) / 3;
             float3 centroidBefore = ComputeNodeCentroid(solver.State, lowerMidNode);
 
-            // 2. 指プリセット球体（r=2.2cm）で毛束中央を横切るように割り・かき分け操作
+            // 2. 指プリセット球体（r=2.2cm）で毛束中腹を -X から +X へ横切り、実際に進行方向（+X）へ押し分けられることを検証
             DynamicSphereMotionConfig fingerCfg = DynamicSphereMotionConfig.Finger;
             DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
-            float3 fingerStart = centroidBefore + new float3(0.0f, 0.02f, -0.06f);
-            float3 fingerEnd = centroidBefore + new float3(0.0f, 0.02f, 0.02f);
+            float3 fingerStart = centroidBefore + new float3(-0.055f, 0.0f, 0.0f);
+            float3 fingerEnd = centroidBefore + new float3(0.035f, 0.0f, 0.0f);
             DynamicSphereDriver.Begin(ref sphereState, fingerStart, fingerCfg, bodyRig);
 
             float maxBodyPenetration = 0.0f;
             float maxLengthError = 0.0f;
+            float fingerMaxStepAllowed = fingerCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
 
             for (int f = 1; f <= 16; f++)
             {
                 float u = f / 16.0f;
                 float3 desired = math.lerp(fingerStart, fingerEnd, u);
                 DynamicSphereInput sphereInput = DynamicSphereDriver.Step(ref sphereState, desired, frameDt, fingerCfg, bodyRig);
+                Assert.LessOrEqual(
+                    math.distance(sphereInput.CurrCenter, sphereInput.PrevCenter),
+                    fingerMaxStepAllowed,
+                    "Finger dynamic sphere displacement must respect MaxSpeedMetersPerSec clamp.");
 
                 Stage2Input stage2 = Stage2Input.Empty;
                 stage2.SetDynamicSphere(0, sphereInput);
@@ -224,11 +232,18 @@ namespace Babinski.Physics.Tests
                 maxBodyPenetration = math.max(maxBodyPenetration, MeasureMaxBodyPenetration(solver.State, bodyRig, 1.0f));
             }
 
+            float3 centroidAfterFinger = ComputeNodeCentroid(solver.State, lowerMidNode);
+            Assert.Greater(
+                centroidAfterFinger.x,
+                centroidBefore.x + 0.015f,
+                $"Finger sweep should displace hair nodes along +X travel direction (beforeX={centroidBefore.x:F4}, afterFingerX={centroidAfterFinger.x:F4}).");
+
             // 3. 手のひらプリセット球体（r=5.5cm）へ切り替え、背中側から右肩越しに前方（+X, +Z）へ毛束を運ぶ
             DynamicSphereMotionConfig palmCfg = DynamicSphereMotionConfig.Palm;
             float3 palmStart = centroidBefore + new float3(-0.04f, 0.04f, -0.06f);
             float3 palmMid = new float3(0.14f, centroidBefore.y + 0.04f, -0.06f);
             float3 palmFront = new float3(0.16f, centroidBefore.y - 0.02f, 0.08f);
+            float palmMaxStepAllowed = palmCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
 
             DynamicSphereDriver.Begin(ref sphereState, palmStart, palmCfg, bodyRig);
 
@@ -240,6 +255,10 @@ namespace Babinski.Physics.Tests
                     : math.lerp(palmMid, palmFront, (u - 0.5f) * 2.0f);
 
                 DynamicSphereInput sphereInput = DynamicSphereDriver.Step(ref sphereState, desired, frameDt, palmCfg, bodyRig);
+                Assert.LessOrEqual(
+                    math.distance(sphereInput.CurrCenter, sphereInput.PrevCenter),
+                    palmMaxStepAllowed,
+                    "Palm dynamic sphere displacement must respect MaxSpeedMetersPerSec clamp.");
                 Stage2Input stage2 = Stage2Input.Empty;
                 stage2.SetDynamicSphere(0, sphereInput);
 
@@ -276,10 +295,10 @@ namespace Babinski.Physics.Tests
             bool observedSpeedClamp = false;
             bool observedAccelClamp = false;
 
-            // 1. 毎フレーム +1000 deg / -1000 deg へ極端なステップ反転入力を与え続ける
+            // 1. +1000 deg / -1000 deg への極端なフルスイング反転（15フレーム保持）を与え、角加速度・角速度クランプ双方を発火させる
             for (int f = 0; f < 60; f++)
             {
-                float sign = (f % 4 < 2) ? 1.0f : -1.0f;
+                float sign = (f % 30 < 15) ? 1.0f : -1.0f;
                 HeadDragInput violent = new HeadDragInput
                 {
                     TargetAnglesDeg = new float3(sign * 500.0f, sign * 1000.0f, sign * 300.0f),
@@ -311,7 +330,7 @@ namespace Babinski.Physics.Tests
             }
 
             Assert.IsTrue(observedAccelClamp, "Violent reversals must engage angular acceleration clamp.");
-            Assert.IsTrue(observedSpeedClamp || math.length(state.AngularVelocityDegPerSec) <= cfg.MaxAngularSpeedDegPerSec);
+            Assert.IsTrue(observedSpeedClamp, "Sustained full-range violent swings must engage angular speed clamp.");
 
             // 2. NaN 入力でも有限状態を維持すること
             HeadDragInput nanInput = new HeadDragInput
@@ -406,6 +425,217 @@ namespace Babinski.Physics.Tests
 
             Assert.Less(maxLengthError, 0.005f, $"Violent head drag length error exceeded 0.5%: {maxLengthError:P3}");
             Assert.LessOrEqual(maxBodyPenetration, 1.5e-3f, $"Violent head drag body penetration exceeded tolerance: {maxBodyPenetration:F5} m");
+        }
+
+        [Test]
+        public void Stage2DynamicSphere_CapsuleSegmentClosestPoint_PushesMidpointExactAndBlocksThinFingerTunneling()
+        {
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 2;
+            profile.RootRadiusMeters = 0.005f;
+            profile.MidRadiusMeters = 0.005f;
+            profile.TipRadiusMeters = 0.005f;
+
+            // 1. 中点（t=0.5）での押し出し量が各端点 2 * pen * wA / (wA + wB) になり、1回射影で中点が厳密に pen だけ動くこと
+            using (var state = new PonytailState(profile, Allocator.Temp))
+            {
+                int idx0 = state.GetNodeIndex(0, 0);
+                int idxA = state.GetNodeIndex(0, 1);
+                int idxB = state.GetNodeIndex(0, 2);
+                state.Positions[idx0] = new float3(-1.0f, 1.0f, 0.0f);
+                state.PrevPositions[idx0] = state.Positions[idx0];
+
+                float3 xA = new float3(0.0f, 1.0f, 0.0f);
+                float3 xB = new float3(0.12f, 1.0f, 0.0f);
+                state.Positions[idxA] = xA;
+                state.PrevPositions[idxA] = xA;
+                state.Positions[idxB] = xB;
+                state.PrevPositions[idxB] = xB;
+
+                float wA = state.InvMasses[idxA];
+                float wB = state.InvMasses[idxB];
+                Assert.Greater(wA, 0.0f);
+                Assert.Greater(wB, 0.0f);
+
+                const float sphereRadius = 0.015f;
+                const float pen = 0.010f; // minDist = 0.020, dist = 0.010 -> pen = 0.010
+                float3 sphereCenter = new float3(0.06f, 0.990f, 0.0f);
+
+                Stage2Input stage2 = Stage2Input.Empty;
+                stage2.SetDynamicSphere(0, new DynamicSphereInput
+                {
+                    PrevCenter = sphereCenter,
+                    CurrCenter = sphereCenter,
+                    Radius = sphereRadius,
+                    Friction = 0.0f,
+                    Active = true
+                });
+
+                Stage2Constraints.ProjectDynamicSpheres(state, stage2, 0.0f, 1.0f);
+
+                float expectedPushA = 2.0f * pen * wA / (wA + wB);
+                float expectedPushB = 2.0f * pen * wB / (wA + wB);
+                float3 midAfter = 0.5f * (state.Positions[idxA] + state.Positions[idxB]);
+
+                Assert.AreEqual(xA.y + expectedPushA, state.Positions[idxA].y, 1e-5f, "Endpoint A midpoint push must match 2 * pen * wA / (wA + wB).");
+                Assert.AreEqual(xB.y + expectedPushB, state.Positions[idxB].y, 1e-5f, "Endpoint B midpoint push must match 2 * pen * wB / (wA + wB).");
+                Assert.AreEqual(1.0f + pen, midAfter.y, 1e-5f, "Segment midpoint must resolve full penetration in a single projection.");
+            }
+
+            // 2. 端点・中点のいずれも球外にある 1/4 点（t=0.25）で細い指球が線分へ食い込んでもすり抜けず正確に押し出されること
+            using (var state = new PonytailState(profile, Allocator.Temp))
+            {
+                int idx0 = state.GetNodeIndex(0, 0);
+                int idxA = state.GetNodeIndex(0, 1);
+                int idxB = state.GetNodeIndex(0, 2);
+                state.Positions[idx0] = new float3(-1.0f, 1.0f, 0.0f);
+                state.PrevPositions[idx0] = state.Positions[idx0];
+
+                float3 xA = new float3(0.0f, 1.0f, 0.0f);
+                float3 xB = new float3(0.12f, 1.0f, 0.0f);
+                state.Positions[idxA] = xA;
+                state.PrevPositions[idxA] = xA;
+                state.Positions[idxB] = xB;
+                state.PrevPositions[idxB] = xB;
+
+                const float sphereRadius = 0.015f;
+                const float minDist = sphereRadius + 0.005f;
+                float3 sphereCenter = new float3(0.03f, 0.990f, 0.0f); // t=0.25 の直下 10 mm
+
+                // 端点・中点はすべて球外（旧中点サンプル方式では完全すり抜けになる配置）
+                Assert.Greater(math.distance(xA, sphereCenter), minDist);
+                Assert.Greater(math.distance(0.5f * (xA + xB), sphereCenter), minDist);
+                Assert.Greater(math.distance(xB, sphereCenter), minDist);
+
+                Stage2Input stage2 = Stage2Input.Empty;
+                stage2.SetDynamicSphere(0, new DynamicSphereInput
+                {
+                    PrevCenter = sphereCenter,
+                    CurrCenter = sphereCenter,
+                    Radius = sphereRadius,
+                    Friction = 0.0f,
+                    Active = true
+                });
+
+                Stage2Constraints.ProjectDynamicSpheres(state, stage2, 0.0f, 1.0f);
+
+                float3 qAfter = math.lerp(state.Positions[idxA], state.Positions[idxB], 0.25f);
+                Assert.AreEqual(1.010f, qAfter.y, 1e-5f, "Quarter-point closest contact must resolve full penetration without tunneling.");
+                Assert.GreaterOrEqual(math.distance(qAfter, sphereCenter), minDist - 1e-5f);
+            }
+
+            // 3. 退化ケース（セグメント長ゼロ: xA == xB）でも NaN にならず安全に押し出されること
+            using (var state = new PonytailState(profile, Allocator.Temp))
+            {
+                int idx0 = state.GetNodeIndex(0, 0);
+                int idxA = state.GetNodeIndex(0, 1);
+                int idxB = state.GetNodeIndex(0, 2);
+                state.Positions[idx0] = new float3(-1.0f, 1.0f, 0.0f);
+                state.PrevPositions[idx0] = state.Positions[idx0];
+
+                float3 collapsedPos = new float3(0.0f, 1.010f, 0.0f);
+                state.Positions[idxA] = collapsedPos;
+                state.PrevPositions[idxA] = collapsedPos;
+                state.Positions[idxB] = collapsedPos;
+                state.PrevPositions[idxB] = collapsedPos;
+
+                const float sphereRadius = 0.015f;
+                const float minDist = sphereRadius + 0.005f;
+                float3 sphereCenter = new float3(0.0f, 1.0f, 0.0f);
+
+                Stage2Input stage2 = Stage2Input.Empty;
+                stage2.SetDynamicSphere(0, new DynamicSphereInput
+                {
+                    PrevCenter = sphereCenter,
+                    CurrCenter = sphereCenter,
+                    Radius = sphereRadius,
+                    Friction = 0.0f,
+                    Active = true
+                });
+
+                Stage2Constraints.ProjectDynamicSpheres(state, stage2, 0.0f, 1.0f);
+
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(state));
+                Assert.GreaterOrEqual(math.distance(state.Positions[idxA], sphereCenter), minDist - 1e-5f);
+                Assert.GreaterOrEqual(math.distance(state.Positions[idxB], sphereCenter), minDist - 1e-5f);
+            }
+        }
+
+        [Test]
+        public void Stage2GrabPinCluster_WriteToStage2Input_ClearsTrailingSlotsOnShrinkAndRelease()
+        {
+            Stage2Input reusedInput = Stage2Input.Empty;
+
+            // 1. まず 4 スロットすべてを Active=true で埋める
+            GrabPinCluster fullCluster = GrabPinCluster.Empty;
+            fullCluster.AnchorWorldPos = new float3(0.0f, 1.2f, 0.0f);
+            fullCluster.PrevAnchorWorldPos = fullCluster.AnchorWorldPos;
+            for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+            {
+                fullCluster.SetSlot(p, p, 5, float3.zero);
+            }
+
+            fullCluster.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
+            Assert.AreEqual(4, reusedInput.GrabPinCount);
+            for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+            {
+                Assert.IsTrue(reusedInput.GetGrabPin(p).Active);
+            }
+
+            // 2. クラスタを 2 本へ縮小して同一 Stage2Input へ上書き -> [2, 4) が必ず Active=false になること
+            GrabPinCluster twoCluster = GrabPinCluster.Empty;
+            twoCluster.AnchorWorldPos = new float3(0.1f, 1.2f, 0.0f);
+            twoCluster.PrevAnchorWorldPos = twoCluster.AnchorWorldPos;
+            twoCluster.SetSlot(0, 0, 5, float3.zero);
+            twoCluster.SetSlot(1, 1, 5, float3.zero);
+
+            twoCluster.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
+            Assert.AreEqual(2, reusedInput.GrabPinCount);
+            Assert.IsTrue(reusedInput.GetGrabPin(0).Active);
+            Assert.IsTrue(reusedInput.GetGrabPin(1).Active);
+            Assert.IsFalse(reusedInput.GetGrabPin(2).Active, "Shrunk cluster must deactivate unused slot 2.");
+            Assert.IsFalse(reusedInput.GetGrabPin(3).Active, "Shrunk cluster must deactivate unused slot 3.");
+
+            // 3. 空クラスタ（Count == 0）での解放上書き -> 全 4 スロットが Active=false、GrabPinCount == 0 になること
+            GrabPinCluster.Empty.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
+            Assert.AreEqual(0, reusedInput.GrabPinCount);
+            for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+            {
+                Assert.IsFalse(reusedInput.GetGrabPin(p).Active, $"Release with Count==0 must deactivate slot {p}.");
+            }
+        }
+
+        [Test]
+        public void Stage2DynamicSphereDriver_SpeedClampHoldsEvenAfterBodySdfProjection()
+        {
+            HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
+            BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
+            BodySdfRigPair bodyRig = BodySdfBoneRigBuilder.BuildRigPair(restPose, restPose, fit);
+
+            DynamicSphereMotionConfig cfg = DynamicSphereMotionConfig.Palm;
+            cfg.MaxSpeedMetersPerSec = 1.5f;
+            const float frameDt = 1.0f / 60.0f;
+            float maxStep = cfg.MaxSpeedMetersPerSec * frameDt;
+
+            DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
+            DynamicSphereDriver.Begin(ref sphereState, new float3(-0.30f, 1.35f, -0.05f), cfg, bodyRig);
+
+            // ボディ胴体を横切る極端なワープ目標を与え続けても、SDF 押し出し後を含め実効移動量が上限を超えないこと
+            for (int f = 0; f < 30; f++)
+            {
+                float3 extremeTarget = (f % 2 == 0)
+                    ? new float3(0.40f, 1.35f, 0.10f)
+                    : new float3(-0.40f, 1.35f, -0.10f);
+
+                DynamicSphereInput step = DynamicSphereDriver.Step(ref sphereState, extremeTarget, frameDt, cfg, bodyRig);
+                float actualMove = math.distance(step.CurrCenter, step.PrevCenter);
+                Assert.IsTrue(math.all(math.isfinite(step.CurrCenter)));
+                Assert.LessOrEqual(
+                    actualMove,
+                    maxStep + 1e-5f,
+                    $"Effective sphere displacement ({actualMove:F5}m) exceeded clamped max step ({maxStep:F5}m) after SDF projection.");
+            }
         }
 
         private static float3 ComputeNodeCentroid(PonytailState state, int localNodeIndex)
