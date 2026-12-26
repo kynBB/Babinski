@@ -1,0 +1,599 @@
+using System.Diagnostics;
+using Babinski.Physics.Config;
+using Babinski.Physics.Data;
+using Babinski.Physics.Diagnostics;
+using Babinski.Physics.Solver;
+using Unity.Collections;
+using Unity.Mathematics;
+using UnityEngine;
+
+namespace Babinski.Unity.Harness
+{
+    /// <summary>
+    /// リアルタイム KPI HUD 向けの不変スナップショット。
+    /// </summary>
+    public struct RuntimeKpiSnapshot
+    {
+        public float SmoothedFps;
+        public float PhysicsStepMilliseconds;
+        public int LastSubstepCount;
+        public float MaxLengthErrorRatio;
+        public float EstimatedNaturalPeriodSeconds;
+        public double TotalSimulatedTime;
+        public bool IsAllFinite;
+        public int RodCount;
+        public int SegmentsPerRod;
+    }
+
+    /// <summary>
+    /// LateUpdate ベースの 1 フレーム遅延ゼロ物理同期ブリッジ。
+    /// FixedUpdate には置かず、Animator / IK / StandardMotionDriver 姿勢確定直後に
+    /// 前フレーム -> 現フレームの TieFrame・BodySDF をサブステップ補間しながら実行する。
+    /// </summary>
+    [DefaultExecutionOrder(200)]
+    public sealed class PonytailSimulationRunner : MonoBehaviour
+    {
+        private const int PeriodHistoryCapacity = 360;
+        private const float PeriodSampleInterval = 1.0f / 60.0f;
+        private const float SingleFrameStepDt = 1.0f / 60.0f;
+
+        [Header("References")]
+        [SerializeField] private StandardMotionDriver _motionDriver;
+        [SerializeField] private Transform _externalTieTransform;
+
+        [Header("Topology (Rebuilt on Reset)")]
+        [Range(1, 24)]
+        [SerializeField] private int _rodCount = 16;
+        [Range(8, 32)]
+        [SerializeField] private int _segmentsPerRod = 20;
+
+        [Header("Hair Profile (SI Units)")]
+        [Range(0.20f, 0.65f)]
+        [SerializeField] private float _lengthMeters = 0.40f;
+        [Range(0.03f, 0.25f)]
+        [SerializeField] private float _totalMassKg = 0.090f;
+        [Range(0.2f, 3.0f)]
+        [SerializeField] private float _stiffnessScale = 1.0f;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _wetness = 0.0f;
+
+        [Header("Collision & Wind")]
+        [SerializeField] private bool _enableBodySdf = true;
+        [Range(0.0f, 12.0f)]
+        [SerializeField] private float _windSpeedMetersPerSec = 0.0f;
+        [Range(-180.0f, 180.0f)]
+        [SerializeField] private float _windAzimuthDegrees = 90.0f;
+        [Range(0.0f, 4.0f)]
+        [SerializeField] private float _windTurbulenceAmplitude = 0.5f;
+
+        [Header("Playback Control")]
+        [Range(0.05f, 1.0f)]
+        [SerializeField] private float _timeScale = 1.0f;
+        [SerializeField] private bool _isPaused = false;
+
+        private PonytailSolver _solver;
+        private MotionFrameSample _prevMotionSample;
+        private MotionFrameSample _currMotionSample;
+        private BodySdfRigPair _lastBodySdfRigPair;
+        private float _motionTime;
+        private bool _hasInitializedPose;
+
+        private int _pendingFrameSteps;
+        private int _pendingSingleSubsteps;
+        private bool _pendingFigureEightPerturbation;
+
+        // リアルタイム KPI 計測用（Zero-GC）
+        private readonly Stopwatch _stepStopwatch = new Stopwatch();
+        private readonly float[] _tipLateralHistory = new float[PeriodHistoryCapacity];
+        private int _historyHead;
+        private int _historyCount;
+        private float _historySampleAccumulator;
+        private float _smoothedFrameDt = 1.0f / 60.0f;
+        private RuntimeKpiSnapshot _latestKpi;
+
+        public PonytailSolver Solver => _solver;
+        public PonytailState State => _solver != null && !_solver.IsDisposed ? _solver.State : null;
+        public StandardMotionDriver MotionDriver => _motionDriver;
+        public MotionFrameSample CurrentMotionSample => _currMotionSample;
+        public BodySdfRigPair LastBodySdfRigPair => _lastBodySdfRigPair;
+        public RuntimeKpiSnapshot LatestKpi => _latestKpi;
+
+        public int RodCount => _rodCount;
+        public int SegmentsPerRod => _segmentsPerRod;
+
+        public float LengthMeters
+        {
+            get => _lengthMeters;
+            set
+            {
+                float clamped = math.clamp(value, 0.20f, 0.65f);
+                if (math.abs(clamped - _lengthMeters) > 1e-5f)
+                {
+                    _lengthMeters = clamped;
+                    ApplyRuntimeProfile();
+                }
+            }
+        }
+
+        public float StiffnessScale
+        {
+            get => _stiffnessScale;
+            set
+            {
+                float clamped = math.clamp(value, 0.2f, 3.0f);
+                if (math.abs(clamped - _stiffnessScale) > 1e-5f)
+                {
+                    _stiffnessScale = clamped;
+                    ApplyRuntimeProfile();
+                }
+            }
+        }
+
+        public float Wetness
+        {
+            get => _wetness;
+            set
+            {
+                float clamped = math.clamp(value, 0.0f, 1.0f);
+                if (math.abs(clamped - _wetness) > 1e-5f)
+                {
+                    _wetness = clamped;
+                    ApplyRuntimeProfile();
+                }
+            }
+        }
+
+        public bool EnableBodySdf
+        {
+            get => _enableBodySdf;
+            set => _enableBodySdf = value;
+        }
+
+        public float WindSpeedMetersPerSec
+        {
+            get => _windSpeedMetersPerSec;
+            set => _windSpeedMetersPerSec = math.clamp(value, 0.0f, 12.0f);
+        }
+
+        public float WindAzimuthDegrees
+        {
+            get => _windAzimuthDegrees;
+            set => _windAzimuthDegrees = math.clamp(value, -180.0f, 180.0f);
+        }
+
+        public float WindTurbulenceAmplitude
+        {
+            get => _windTurbulenceAmplitude;
+            set => _windTurbulenceAmplitude = math.clamp(value, 0.0f, 4.0f);
+        }
+
+        public float TimeScale
+        {
+            get => _timeScale;
+            set => _timeScale = math.clamp(value, 0.05f, 1.0f);
+        }
+
+        public bool IsPaused
+        {
+            get => _isPaused;
+            set => _isPaused = value;
+        }
+
+        public void SetMotionDriver(StandardMotionDriver driver)
+        {
+            _motionDriver = driver;
+        }
+
+        public void SelectMotionPreset(MotionPreset preset, bool resetSimulation = true)
+        {
+            if (_motionDriver == null)
+            {
+                return;
+            }
+
+            _motionDriver.Preset = preset;
+            if (resetSimulation)
+            {
+                ResetSimulation(applyFigureEightPerturbation: preset == MotionPreset.FigureEightJogging);
+            }
+            else if (preset == MotionPreset.FigureEightJogging)
+            {
+                _pendingFigureEightPerturbation = true;
+            }
+        }
+
+        public void RequestSingleFrameStep()
+        {
+            _isPaused = true;
+            _pendingFrameSteps++;
+        }
+
+        public void RequestSingleSubstep()
+        {
+            _isPaused = true;
+            _pendingSingleSubsteps++;
+        }
+
+        public void ResetSimulation(bool applyFigureEightPerturbation = false)
+        {
+            EnsureSolverCreated();
+
+            _motionTime = 0.0f;
+            _pendingFrameSteps = 0;
+            _pendingSingleSubsteps = 0;
+            _historyHead = 0;
+            _historyCount = 0;
+            _historySampleAccumulator = 0.0f;
+
+            _currMotionSample = EvaluateCurrentPose(0.0f);
+            _prevMotionSample = _currMotionSample;
+            _lastBodySdfRigPair = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
+
+            _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
+            _solver.Reset(_currMotionSample.TieFrame);
+            _hasInitializedPose = true;
+
+            // 8の字パラメトリック共振プリセット開始時は重力静定後の 1mm 微小横摂動を予約する
+            _pendingFigureEightPerturbation = applyFigureEightPerturbation ||
+                                              (_motionDriver != null && _motionDriver.Preset == MotionPreset.FigureEightJogging);
+
+            UpdateKpiSnapshot(0.0f, 0);
+        }
+
+        private void Awake()
+        {
+            if (_motionDriver == null)
+            {
+                _motionDriver = GetComponent<StandardMotionDriver>();
+            }
+
+            EnsureSolverCreated();
+        }
+
+        private void Start()
+        {
+            if (!_hasInitializedPose)
+            {
+                ResetSimulation();
+            }
+        }
+
+        private void OnValidate()
+        {
+            if (Application.isPlaying && _solver != null && !_solver.IsDisposed)
+            {
+                ApplyRuntimeProfile();
+            }
+        }
+
+        private void LateUpdate()
+        {
+            EnsureSolverCreated();
+            if (!_hasInitializedPose)
+            {
+                ResetSimulation();
+            }
+
+            float rawUnscaledDt = Time.unscaledDeltaTime;
+            if (rawUnscaledDt > 1e-5f && rawUnscaledDt < 0.5f)
+            {
+                _smoothedFrameDt = math.lerp(_smoothedFrameDt, rawUnscaledDt, 0.1f);
+            }
+
+            bool runSingleSubstep = _pendingSingleSubsteps > 0;
+            bool runSingleFrame = !runSingleSubstep && _pendingFrameSteps > 0;
+
+            if (_isPaused && !runSingleSubstep && !runSingleFrame)
+            {
+                // 一時停止中でも結び目高さスライダー変更が静止画上で反映されるように最新 SDF のみ更新
+                _currMotionSample = EvaluateCurrentPose(_motionTime);
+                _lastBodySdfRigPair = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
+                UpdateKpiSnapshot(0.0f, 0);
+                return;
+            }
+
+            // 8の字ジョギングモード初回は重力下で静定させたうえで 1mm 微小横摂動を付与する
+            if (_pendingFigureEightPerturbation && _motionTime <= 1e-6f)
+            {
+                _pendingFigureEightPerturbation = false;
+                PreSettleAndPerturbForFigureEight();
+            }
+
+            float simDt;
+            if (runSingleSubstep)
+            {
+                _pendingSingleSubsteps--;
+                simDt = _solver.Config.FixedSubstepDt;
+            }
+            else if (runSingleFrame)
+            {
+                _pendingFrameSteps--;
+                simDt = SingleFrameStepDt * _timeScale;
+            }
+            else
+            {
+                simDt = math.min(Time.deltaTime, 0.05f) * _timeScale;
+            }
+
+            _motionTime += simDt;
+            _currMotionSample = EvaluateCurrentPose(_motionTime);
+
+            TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, _currMotionSample.TieFrame);
+            BodySdfRigPair bodySdf = BuildBodySdfRigPair(_prevMotionSample, _currMotionSample);
+            _lastBodySdfRigPair = bodySdf;
+            WindField wind = BuildWindField();
+
+            _stepStopwatch.Restart();
+            int executedSubsteps;
+            if (runSingleSubstep)
+            {
+                _solver.StepSubsteps(1, _solver.Config.FixedSubstepDt, tiePair, bodySdf, wind, Stage2Input.Empty);
+                executedSubsteps = 1;
+            }
+            else
+            {
+                executedSubsteps = _solver.StepFrame(simDt, tiePair, bodySdf, wind, Stage2Input.Empty);
+            }
+
+            _stepStopwatch.Stop();
+            float stepMs = (float)_stepStopwatch.Elapsed.TotalMilliseconds;
+
+            RecordTipLateralHistory(simDt);
+            UpdateKpiSnapshot(stepMs, executedSubsteps);
+
+            _prevMotionSample = _currMotionSample;
+        }
+
+        private void OnDestroy()
+        {
+            if (_solver != null)
+            {
+                _solver.Dispose();
+                _solver = null;
+            }
+        }
+
+        private void EnsureSolverCreated()
+        {
+            if (_solver != null && !_solver.IsDisposed)
+            {
+                return;
+            }
+
+            HairProfile profile = BuildHairProfile();
+            SolverConfig config = SolverConfig.Default;
+            MotionFrameSample initial = EvaluateCurrentPose(0.0f);
+
+            _solver = new PonytailSolver(profile, config, initial.TieFrame, Allocator.Persistent);
+            _currMotionSample = initial;
+            _prevMotionSample = initial;
+            _lastBodySdfRigPair = BuildBodySdfRigPair(initial, initial);
+        }
+
+        private void ApplyRuntimeProfile()
+        {
+            if (_solver == null || _solver.IsDisposed)
+            {
+                return;
+            }
+
+            _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
+        }
+
+        private HairProfile BuildHairProfile()
+        {
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = math.clamp(_rodCount, 1, 24);
+            profile.SegmentsPerRod = math.clamp(_segmentsPerRod, 4, 32);
+            profile.LengthMeters = math.clamp(_lengthMeters, 0.20f, 0.65f);
+            profile.TotalMassKg = math.clamp(_totalMassKg, 0.02f, 0.30f);
+            profile.StiffnessScale = math.clamp(_stiffnessScale, 0.2f, 3.0f);
+            profile.Wetness = math.clamp(_wetness, 0.0f, 1.0f);
+            return profile;
+        }
+
+        private WindField BuildWindField()
+        {
+            float azRad = math.radians(_windAzimuthDegrees);
+            float3 dir = new float3(math.sin(azRad), 0.0f, math.cos(azRad));
+            return new WindField
+            {
+                BaseVelocity = dir * _windSpeedMetersPerSec,
+                TurbulenceAmplitude = _windSpeedMetersPerSec > 0.01f ? _windTurbulenceAmplitude : 0.0f,
+                TurbulenceFrequency = 1.2f,
+                Time = (float)_solver.TotalSimulatedTime
+            };
+        }
+
+        private MotionFrameSample EvaluateCurrentPose(float simTime)
+        {
+            if (_externalTieTransform != null)
+            {
+                Vector3 p = _externalTieTransform.position;
+                Quaternion q = _externalTieTransform.rotation;
+                TieFrame tie = new TieFrame(new float3(p.x, p.y, p.z), new quaternion(q.x, q.y, q.z, q.w));
+                return new MotionFrameSample
+                {
+                    BodyRootPosition = tie.Position + new float3(0.0f, -0.25f, 0.10f),
+                    BodyRootRotation = quaternion.identity,
+                    TieFrame = tie
+                };
+            }
+
+            if (_motionDriver != null)
+            {
+                return _motionDriver.EvaluatePose(simTime);
+            }
+
+            return StandardMotionDriver.EvaluatePose(MotionPreset.Idle, simTime);
+        }
+
+        private BodySdfRigPair BuildBodySdfRigPair(in MotionFrameSample prev, in MotionFrameSample curr)
+        {
+            if (!_enableBodySdf)
+            {
+                return BodySdfRigPair.Empty;
+            }
+
+            if (_motionDriver != null)
+            {
+                return _motionDriver.BuildBodySdfRigPair(prev, curr);
+            }
+
+            return BodySdfEvaluator.CreateDummyUpperBodyRigPair(
+                prev.BodyRootPosition,
+                prev.BodyRootRotation,
+                curr.BodyRootPosition,
+                curr.BodyRootRotation,
+                0.03f);
+        }
+
+        private void PreSettleAndPerturbForFigureEight()
+        {
+            if (_solver == null || _solver.IsDisposed)
+            {
+                return;
+            }
+
+            float dt = _solver.Config.FixedSubstepDt;
+            TieFrame tie = _currMotionSample.TieFrame;
+            TieFramePair stationary = TieFramePair.Stationary(tie);
+            BodySdfRigPair stationarySdf = BuildBodySdfRigPair(_currMotionSample, _currMotionSample);
+
+            // 0.8 秒分だけ重力下で自然静定させたあと、1 mm 相当の微小横回転摂動を与える
+            int settleSteps = (int)math.round(0.8f / dt);
+            _solver.StepSubsteps(settleSteps, dt, stationary, stationarySdf, WindField.Calm, Stage2Input.Empty);
+
+            int tipIdx = _solver.State.GetNodeIndex(0, _solver.State.SegmentsPerRod);
+            float dropY = math.max(0.08f, tie.Position.y - _solver.State.Positions[tipIdx].y);
+            float tiltRad = math.atan2(0.001f, dropY);
+            quaternion tilt = quaternion.RotateZ(tiltRad);
+
+            for (int i = 0; i < _solver.State.TotalNodeCount; i++)
+            {
+                float3 rotated = tie.Position + math.mul(tilt, _solver.State.Positions[i] - tie.Position);
+                _solver.State.Positions[i] = rotated;
+                _solver.State.PrevPositions[i] = rotated;
+                _solver.State.Velocities[i] = float3.zero;
+            }
+
+            for (int j = 0; j < _solver.State.TotalSegmentCount; j++)
+            {
+                quaternion rotatedQ = math.normalizesafe(math.mul(tilt, _solver.State.Orientations[j]));
+                _solver.State.Orientations[j] = rotatedQ;
+                _solver.State.PrevOrientations[j] = rotatedQ;
+                _solver.State.AngularVelocities[j] = float3.zero;
+            }
+        }
+
+        private void RecordTipLateralHistory(float simDt)
+        {
+            if (_solver == null || _solver.IsDisposed || simDt <= 0.0f)
+            {
+                return;
+            }
+
+            _historySampleAccumulator += simDt;
+            if (_historySampleAccumulator < PeriodSampleInterval)
+            {
+                return;
+            }
+
+            _historySampleAccumulator %= PeriodSampleInterval;
+
+            // 全ロッド毛先重心の結び目ローカル X 変位を記録
+            float3 tipSum = float3.zero;
+            for (int r = 0; r < _solver.State.RodCount; r++)
+            {
+                tipSum += _solver.State.Positions[_solver.State.GetNodeIndex(r, _solver.State.SegmentsPerRod)];
+            }
+
+            float3 tipMean = tipSum / math.max(1, _solver.State.RodCount);
+            float3 relWorld = tipMean - _currMotionSample.TieFrame.Position;
+            float3 relLocal = math.mul(math.conjugate(_currMotionSample.TieFrame.Rotation), relWorld);
+
+            _tipLateralHistory[_historyHead] = relLocal.x;
+            _historyHead = (_historyHead + 1) % PeriodHistoryCapacity;
+            if (_historyCount < PeriodHistoryCapacity)
+            {
+                _historyCount++;
+            }
+        }
+
+        private float EstimateLivePeriodSeconds()
+        {
+            if (_historyCount < 20)
+            {
+                return float.NaN;
+            }
+
+            int start = (_historyHead - _historyCount + PeriodHistoryCapacity) % PeriodHistoryCapacity;
+            float minVal = float.PositiveInfinity;
+            float maxVal = float.NegativeInfinity;
+
+            for (int k = 0; k < _historyCount; k++)
+            {
+                float v = _tipLateralHistory[(start + k) % PeriodHistoryCapacity];
+                minVal = math.min(minVal, v);
+                maxVal = math.max(maxVal, v);
+            }
+
+            // 実質静止している場合は周期未検出扱い
+            if (maxVal - minVal < 0.004f)
+            {
+                return float.NaN;
+            }
+
+            float center = 0.5f * (minVal + maxVal);
+            double firstCross = -1.0;
+            double lastCross = -1.0;
+            int crossings = 0;
+
+            for (int k = 0; k < _historyCount - 1; k++)
+            {
+                float y0 = _tipLateralHistory[(start + k) % PeriodHistoryCapacity] - center;
+                float y1 = _tipLateralHistory[(start + k + 1) % PeriodHistoryCapacity] - center;
+                if (y0 <= 0.0f && y1 > 0.0f)
+                {
+                    float denom = y1 - y0;
+                    double frac = denom > 1e-9f ? (double)(-y0) / denom : 0.0;
+                    double tCross = (k + frac) * PeriodSampleInterval;
+                    if (crossings == 0 || (tCross - lastCross) >= 0.20)
+                    {
+                        if (crossings == 0)
+                        {
+                            firstCross = tCross;
+                        }
+
+                        lastCross = tCross;
+                        crossings++;
+                    }
+                }
+            }
+
+            return crossings >= 2 ? (float)((lastCross - firstCross) / (crossings - 1)) : float.NaN;
+        }
+
+        private void UpdateKpiSnapshot(float stepMs, int executedSubsteps)
+        {
+            if (_solver == null || _solver.IsDisposed)
+            {
+                return;
+            }
+
+            PonytailState state = _solver.State;
+            _latestKpi = new RuntimeKpiSnapshot
+            {
+                SmoothedFps = _smoothedFrameDt > 1e-5f ? 1.0f / _smoothedFrameDt : 0.0f,
+                PhysicsStepMilliseconds = stepMs,
+                LastSubstepCount = executedSubsteps,
+                MaxLengthErrorRatio = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(state, _solver.Profile.LengthMeters),
+                EstimatedNaturalPeriodSeconds = EstimateLivePeriodSeconds(),
+                TotalSimulatedTime = _solver.TotalSimulatedTime,
+                IsAllFinite = PhysicsKpiMetrics.AreAllValuesFinite(state),
+                RodCount = state.RodCount,
+                SegmentsPerRod = state.SegmentsPerRod
+            };
+        }
+    }
+}
