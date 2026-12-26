@@ -1,0 +1,486 @@
+using System.Runtime.InteropServices;
+using Babinski.Physics.Data;
+using Babinski.Unity.Harness;
+using Unity.Collections;
+using Unity.Mathematics;
+using UnityEngine;
+
+namespace Babinski.Unity.Rendering
+{
+    /// <summary>
+    /// CPU 物理層（PonytailSimulationRunner / PonytailState）から GPU へガイドロッドを転送し、
+    /// StrandExpand.compute をディスパッチして高密度リボン頂点バッファ（RibbonPointGpu）を生成するコントローラ。
+    ///
+    /// 毛量スライダー（2,000〜12,000本）および湿り気スライダー変更時は
+    /// 最大確保済みバッファの activeStrandCount / Uniform を更新するだけで
+    /// GPU バッファ再確保ゼロ・毎フレーム GC Alloc ゼロを維持する。
+    /// </summary>
+    [DefaultExecutionOrder(220)]
+    public sealed class StrandExpandController : MonoBehaviour
+    {
+        public const int MinActiveStrands = 2000;
+        public const int MaxSupportedStrands = 12000;
+        public const int MinSegmentsPerStrand = 32;
+        public const int MaxSegmentsPerStrand = 40;
+
+        private const int ThreadGroupSizeX = 64;
+        private const string ExpandKernelName = "ExpandStrands";
+
+        // キャッシュ済み Shader Property ID（毎フレームの文字列ハッシュ・GC を回避）
+        private static readonly int GuideNodesId = Shader.PropertyToID("_GuideNodes");
+        private static readonly int StrandSeedsId = Shader.PropertyToID("_StrandSeeds");
+        private static readonly int RibbonPointsId = Shader.PropertyToID("_RibbonPoints");
+
+        private static readonly int ActiveStrandCountId = Shader.PropertyToID("_ActiveStrandCount");
+        private static readonly int GuideRodCountId = Shader.PropertyToID("_GuideRodCount");
+        private static readonly int GuideNodesPerRodId = Shader.PropertyToID("_GuideNodesPerRod");
+        private static readonly int SegmentsPerStrandId = Shader.PropertyToID("_SegmentsPerStrand");
+        private static readonly int PointsPerStrandId = Shader.PropertyToID("_PointsPerStrand");
+
+        private static readonly int WetnessId = Shader.PropertyToID("_Wetness");
+        private static readonly int BundleRadiusScaleId = Shader.PropertyToID("_BundleRadiusScale");
+        private static readonly int ClumpStrengthId = Shader.PropertyToID("_ClumpStrength");
+        private static readonly int WaveAmplitudeId = Shader.PropertyToID("_WaveAmplitude");
+        private static readonly int WaveFrequencyId = Shader.PropertyToID("_WaveFrequency");
+        private static readonly int FlyawayOffsetScaleId = Shader.PropertyToID("_FlyawayOffsetScale");
+        private static readonly int FlyawayWaveMultiplierId = Shader.PropertyToID("_FlyawayWaveMultiplier");
+        private static readonly int BaseRibbonWidthId = Shader.PropertyToID("_BaseRibbonWidth");
+        private static readonly int TipWidthRatioId = Shader.PropertyToID("_TipWidthRatio");
+        private static readonly int WidthDensityScaleId = Shader.PropertyToID("_WidthDensityScale");
+
+        [Header("References")]
+        [SerializeField] private PonytailSimulationRunner _runner;
+        [SerializeField] private ComputeShader _expandComputeShader;
+
+        [Header("Strand Capacity & Resolution (Allocated Once)")]
+        [Range(MinActiveStrands, MaxSupportedStrands)]
+        [SerializeField] private int _maxStrandCount = MaxSupportedStrands;
+        [Range(MinActiveStrands, MaxSupportedStrands)]
+        [SerializeField] private int _activeStrandCount = 8000;
+        [Range(MinSegmentsPerStrand, MaxSegmentsPerStrand)]
+        [SerializeField] private int _segmentsPerStrand = 32;
+
+        [Header("Procedural Hair Texture (SI Units)")]
+        [Range(0.5f, 2.5f)]
+        [SerializeField] private float _bundleRadiusScale = 1.15f;
+        [Range(0.0f, 3.0f)]
+        [SerializeField] private float _clumpStrength = 0.65f;
+        [Range(0.0f, 0.015f)]
+        [SerializeField] private float _waveAmplitudeMeters = 0.0032f;
+        [Range(0.5f, 6.0f)]
+        [SerializeField] private float _waveFrequencyCycles = 2.4f;
+        [Range(0.03f, 0.06f)]
+        [SerializeField] private float _flyawayRatio = 0.045f;
+        [Range(0.0f, 1.5f)]
+        [SerializeField] private float _flyawayOffsetScale = 0.45f;
+        [Range(1.0f, 3.0f)]
+        [SerializeField] private float _flyawayWaveMultiplier = 1.75f;
+
+        [Header("Ribbon Width (SI Units)")]
+        [Range(0.0004f, 0.0040f)]
+        [SerializeField] private float _baseRibbonWidthMeters = 0.0014f;
+        [Range(0.05f, 0.80f)]
+        [SerializeField] private float _tipWidthRatio = 0.22f;
+
+        [Header("Wetness Sync")]
+        [SerializeField] private bool _syncWetnessFromRunner = true;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _wetnessOverride = 0.0f;
+
+        private GraphicsBuffer _guideNodeBuffer;
+        private GraphicsBuffer _strandSeedBuffer;
+        private GraphicsBuffer _ribbonPointBuffer;
+        private NativeArray<GuideNodeGpu> _guideNodeStaging;
+
+        private int _expandKernel = -1;
+        private int _allocatedGuideNodeCount;
+        private int _allocatedRodCount;
+        private int _allocatedNodesPerRod;
+        private int _allocatedMaxStrands;
+        private int _allocatedPointsPerStrand;
+        private float _allocatedFlyawayRatio;
+        private int _bufferReallocationCount;
+        private Bounds _worldBounds = new Bounds(new Vector3(0.0f, 1.25f, 0.0f), new Vector3(2.0f, 2.0f, 2.0f));
+        private bool _hasValidOutput;
+
+        public PonytailSimulationRunner Runner => _runner;
+        public ComputeShader ExpandComputeShader => _expandComputeShader;
+        public GraphicsBuffer GuideNodeBuffer => _guideNodeBuffer;
+        public GraphicsBuffer StrandSeedBuffer => _strandSeedBuffer;
+        public GraphicsBuffer RibbonPointBuffer => _ribbonPointBuffer;
+
+        public int MaxStrandCount => _allocatedMaxStrands > 0 ? _allocatedMaxStrands : math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
+        public int SegmentsPerStrand => math.clamp(_segmentsPerStrand, MinSegmentsPerStrand, MaxSegmentsPerStrand);
+        public int PointsPerStrand => SegmentsPerStrand + 1;
+        public Bounds WorldBounds => _worldBounds;
+        public bool HasValidOutput => _hasValidOutput && _ribbonPointBuffer != null && _ribbonPointBuffer.IsValid();
+
+        /// <summary>バッファ再確保回数（毛量・湿り気変更時に増えないことの監査用）。</summary>
+        public int BufferReallocationCount => _bufferReallocationCount;
+
+        /// <summary>
+        /// 実行中の描画ストランド本数（2,000〜12,000）。
+        /// 変更しても GPU バッファの再確保および GC Alloc を一切発生させない。
+        /// </summary>
+        public int ActiveStrandCount
+        {
+            get => math.clamp(_activeStrandCount, MinActiveStrands, MaxStrandCount);
+            set => _activeStrandCount = math.clamp(value, MinActiveStrands, MaxStrandCount);
+        }
+
+        /// <summary>
+        /// 現在の湿り気値 w in [0, 1]。Runner 同期有効時は Runner.Wetness を参照する。
+        /// </summary>
+        public float Wetness
+        {
+            get => _syncWetnessFromRunner && _runner != null ? _runner.Wetness : _wetnessOverride;
+            set
+            {
+                float clamped = math.clamp(value, 0.0f, 1.0f);
+                _wetnessOverride = clamped;
+                if (_syncWetnessFromRunner && _runner != null)
+                {
+                    _runner.Wetness = clamped;
+                }
+            }
+        }
+
+        public float ClumpStrength
+        {
+            get => _clumpStrength;
+            set => _clumpStrength = math.clamp(value, 0.0f, 3.0f);
+        }
+
+        public float WaveAmplitudeMeters
+        {
+            get => _waveAmplitudeMeters;
+            set => _waveAmplitudeMeters = math.clamp(value, 0.0f, 0.015f);
+        }
+
+        public float BaseRibbonWidthMeters
+        {
+            get => _baseRibbonWidthMeters;
+            set => _baseRibbonWidthMeters = math.clamp(value, 0.0004f, 0.0040f);
+        }
+
+        public void Configure(PonytailSimulationRunner runner, ComputeShader expandComputeShader = null)
+        {
+            _runner = runner;
+            if (expandComputeShader != null)
+            {
+                _expandComputeShader = expandComputeShader;
+                _expandKernel = -1;
+            }
+        }
+
+        private void Awake()
+        {
+            if (_runner == null)
+            {
+                _runner = GetComponent<PonytailSimulationRunner>();
+            }
+
+            SanitizeSerializedParameters();
+            VerifyStructStrides();
+        }
+
+        private void OnValidate()
+        {
+            SanitizeSerializedParameters();
+        }
+
+        private void LateUpdate()
+        {
+            ExecuteExpand();
+        }
+
+        private void OnDestroy()
+        {
+            ReleaseBuffers();
+        }
+
+        /// <summary>
+        /// 現在の PonytailState を GPU へ転送し、Compute Shader でリボン頂点群を展開する（Zero-GC）。
+        /// </summary>
+        public bool ExecuteExpand()
+        {
+            if (_runner == null || _runner.State == null || !_runner.State.IsCreated || _expandComputeShader == null)
+            {
+                _hasValidOutput = false;
+                return false;
+            }
+
+            PonytailState state = _runner.State;
+            if (!EnsureBuffersAllocated(state))
+            {
+                _hasValidOutput = false;
+                return false;
+            }
+
+            if (_expandKernel < 0)
+            {
+                _expandKernel = _expandComputeShader.FindKernel(ExpandKernelName);
+            }
+
+            UploadGuideNodesZeroGc(state);
+            UpdateWorldBounds(state);
+            DispatchCompute(state);
+
+            _hasValidOutput = true;
+            return true;
+        }
+
+        private bool EnsureBuffersAllocated(PonytailState state)
+        {
+            int targetGuideNodes = state.TotalNodeCount;
+            int targetRodCount = state.RodCount;
+            int targetNodesPerRod = state.NodesPerRod;
+            int targetMaxStrands = math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
+            int targetPointsPerStrand = PointsPerStrand;
+            float targetFlyaway = math.clamp(_flyawayRatio, 0.03f, 0.06f);
+
+            bool guideLayoutChanged = _guideNodeBuffer == null || !_guideNodeBuffer.IsValid() ||
+                                      _allocatedGuideNodeCount != targetGuideNodes ||
+                                      _allocatedRodCount != targetRodCount ||
+                                      _allocatedNodesPerRod != targetNodesPerRod;
+
+            bool strandCapacityChanged = _strandSeedBuffer == null || !_strandSeedBuffer.IsValid() ||
+                                         _ribbonPointBuffer == null || !_ribbonPointBuffer.IsValid() ||
+                                         _allocatedMaxStrands != targetMaxStrands ||
+                                         _allocatedPointsPerStrand != targetPointsPerStrand;
+
+            bool seedContentChanged = guideLayoutChanged || strandCapacityChanged ||
+                                      math.abs(_allocatedFlyawayRatio - targetFlyaway) > 1e-4f;
+
+            if (!guideLayoutChanged && !strandCapacityChanged && !seedContentChanged)
+            {
+                return true;
+            }
+
+            if (guideLayoutChanged)
+            {
+                if (_guideNodeBuffer != null)
+                {
+                    _guideNodeBuffer.Release();
+                    _guideNodeBuffer = null;
+                }
+
+                if (_guideNodeStaging.IsCreated)
+                {
+                    _guideNodeStaging.Dispose();
+                }
+
+                _guideNodeBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, targetGuideNodes, GuideNodeGpu.StrideBytes);
+                _guideNodeStaging = new NativeArray<GuideNodeGpu>(targetGuideNodes, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                _allocatedGuideNodeCount = targetGuideNodes;
+                _allocatedRodCount = targetRodCount;
+                _allocatedNodesPerRod = targetNodesPerRod;
+                _bufferReallocationCount++;
+            }
+
+            if (strandCapacityChanged)
+            {
+                if (_strandSeedBuffer != null)
+                {
+                    _strandSeedBuffer.Release();
+                    _strandSeedBuffer = null;
+                }
+
+                if (_ribbonPointBuffer != null)
+                {
+                    _ribbonPointBuffer.Release();
+                    _ribbonPointBuffer = null;
+                }
+
+                _strandSeedBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, targetMaxStrands, StrandSeedGpu.StrideBytes);
+                _ribbonPointBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    targetMaxStrands * targetPointsPerStrand,
+                    RibbonPointGpu.StrideBytes);
+
+                _allocatedMaxStrands = targetMaxStrands;
+                _allocatedPointsPerStrand = targetPointsPerStrand;
+                _activeStrandCount = math.clamp(_activeStrandCount, MinActiveStrands, _allocatedMaxStrands);
+                _bufferReallocationCount++;
+            }
+
+            if (seedContentChanged)
+            {
+                NativeArray<StrandSeedGpu> tempSeeds = new NativeArray<StrandSeedGpu>(
+                    _allocatedMaxStrands,
+                    Allocator.Temp,
+                    NativeArrayOptions.UninitializedMemory);
+                try
+                {
+                    StrandSeedGenerator.GeneratePonytailSeeds(
+                        tempSeeds,
+                        state.RodCount,
+                        state.DefaultRodRootOffsets,
+                        targetFlyaway);
+                    _strandSeedBuffer.SetData(tempSeeds);
+                    _allocatedFlyawayRatio = targetFlyaway;
+                }
+                finally
+                {
+                    tempSeeds.Dispose();
+                }
+            }
+
+            return true;
+        }
+
+        private void UploadGuideNodesZeroGc(PonytailState state)
+        {
+            int rodCount = state.RodCount;
+            int nodesPerRod = state.NodesPerRod;
+            int segsPerRod = state.SegmentsPerRod;
+
+            for (int r = 0; r < rodCount; r++)
+            {
+                for (int i = 0; i < nodesPerRod; i++)
+                {
+                    int nodeIdx = state.GetNodeIndex(r, i);
+                    quaternion nodeRot;
+
+                    if (i == 0)
+                    {
+                        nodeRot = state.Orientations[state.GetSegmentIndex(r, 0)];
+                    }
+                    else if (i >= segsPerRod)
+                    {
+                        nodeRot = state.Orientations[state.GetSegmentIndex(r, segsPerRod - 1)];
+                    }
+                    else
+                    {
+                        quaternion qPrev = state.Orientations[state.GetSegmentIndex(r, i - 1)];
+                        quaternion qNext = state.Orientations[state.GetSegmentIndex(r, i)];
+                        float4 qNextVal = math.dot(qPrev.value, qNext.value) < 0.0f ? -qNext.value : qNext.value;
+                        nodeRot = math.normalizesafe(new quaternion(qPrev.value + qNextVal));
+                    }
+
+                    _guideNodeStaging[nodeIdx] = new GuideNodeGpu
+                    {
+                        Position = state.Positions[nodeIdx],
+                        Radius = state.CollisionRadii[nodeIdx],
+                        Rotation = nodeRot.value
+                    };
+                }
+            }
+
+            _guideNodeBuffer.SetData(_guideNodeStaging, 0, 0, state.TotalNodeCount);
+        }
+
+        private void DispatchCompute(PonytailState state)
+        {
+            int activeStrands = ActiveStrandCount;
+            int segs = SegmentsPerStrand;
+            int pts = PointsPerStrand;
+            float wetness = Wetness;
+
+            // 毛量スライダーに応じてリボン幅を緩やかに補正し、2,000〜12,000 本の視認性を両立
+            float widthDensityScale = math.clamp(math.sqrt(8000.0f / math.max(1, activeStrands)), 0.84f, 1.45f);
+
+            _expandComputeShader.SetBuffer(_expandKernel, GuideNodesId, _guideNodeBuffer);
+            _expandComputeShader.SetBuffer(_expandKernel, StrandSeedsId, _strandSeedBuffer);
+            _expandComputeShader.SetBuffer(_expandKernel, RibbonPointsId, _ribbonPointBuffer);
+
+            _expandComputeShader.SetInt(ActiveStrandCountId, activeStrands);
+            _expandComputeShader.SetInt(GuideRodCountId, state.RodCount);
+            _expandComputeShader.SetInt(GuideNodesPerRodId, state.NodesPerRod);
+            _expandComputeShader.SetInt(SegmentsPerStrandId, segs);
+            _expandComputeShader.SetInt(PointsPerStrandId, pts);
+
+            _expandComputeShader.SetFloat(WetnessId, wetness);
+            _expandComputeShader.SetFloat(BundleRadiusScaleId, _bundleRadiusScale);
+            _expandComputeShader.SetFloat(ClumpStrengthId, _clumpStrength);
+            _expandComputeShader.SetFloat(WaveAmplitudeId, _waveAmplitudeMeters);
+            _expandComputeShader.SetFloat(WaveFrequencyId, _waveFrequencyCycles);
+            _expandComputeShader.SetFloat(FlyawayOffsetScaleId, _flyawayOffsetScale);
+            _expandComputeShader.SetFloat(FlyawayWaveMultiplierId, _flyawayWaveMultiplier);
+            _expandComputeShader.SetFloat(BaseRibbonWidthId, _baseRibbonWidthMeters);
+            _expandComputeShader.SetFloat(TipWidthRatioId, _tipWidthRatio);
+            _expandComputeShader.SetFloat(WidthDensityScaleId, widthDensityScale);
+
+            int groupsX = (activeStrands + ThreadGroupSizeX - 1) / ThreadGroupSizeX;
+            _expandComputeShader.Dispatch(_expandKernel, groupsX, 1, 1);
+        }
+
+        private void UpdateWorldBounds(PonytailState state)
+        {
+            float3 minPos = new float3(float.PositiveInfinity);
+            float3 maxPos = new float3(float.NegativeInfinity);
+
+            int totalNodes = state.TotalNodeCount;
+            for (int i = 0; i < totalNodes; i++)
+            {
+                float3 p = state.Positions[i];
+                minPos = math.min(minPos, p);
+                maxPos = math.max(maxPos, p);
+            }
+
+            float margin = math.max(0.08f, state.MaxCollisionRadius * _bundleRadiusScale * 2.5f + _waveAmplitudeMeters * 4.0f);
+            float3 center = 0.5f * (minPos + maxPos);
+            float3 size = (maxPos - minPos) + new float3(margin * 2.0f);
+            _worldBounds = new Bounds(
+                new Vector3(center.x, center.y, center.z),
+                new Vector3(size.x, size.y, size.z));
+        }
+
+        private void SanitizeSerializedParameters()
+        {
+            _maxStrandCount = math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
+            _activeStrandCount = math.clamp(_activeStrandCount, MinActiveStrands, _maxStrandCount);
+            _segmentsPerStrand = math.clamp(_segmentsPerStrand, MinSegmentsPerStrand, MaxSegmentsPerStrand);
+            _bundleRadiusScale = math.clamp(_bundleRadiusScale, 0.5f, 2.5f);
+            _clumpStrength = math.clamp(_clumpStrength, 0.0f, 3.0f);
+            _waveAmplitudeMeters = math.clamp(_waveAmplitudeMeters, 0.0f, 0.015f);
+            _waveFrequencyCycles = math.clamp(_waveFrequencyCycles, 0.5f, 6.0f);
+            _flyawayRatio = math.clamp(_flyawayRatio, 0.03f, 0.06f);
+            _flyawayOffsetScale = math.clamp(_flyawayOffsetScale, 0.0f, 1.5f);
+            _flyawayWaveMultiplier = math.clamp(_flyawayWaveMultiplier, 1.0f, 3.0f);
+            _baseRibbonWidthMeters = math.clamp(_baseRibbonWidthMeters, 0.0004f, 0.0040f);
+            _tipWidthRatio = math.clamp(_tipWidthRatio, 0.05f, 0.80f);
+            _wetnessOverride = math.clamp(_wetnessOverride, 0.0f, 1.0f);
+        }
+
+        private void ReleaseBuffers()
+        {
+            if (_guideNodeBuffer != null)
+            {
+                _guideNodeBuffer.Release();
+                _guideNodeBuffer = null;
+            }
+
+            if (_strandSeedBuffer != null)
+            {
+                _strandSeedBuffer.Release();
+                _strandSeedBuffer = null;
+            }
+
+            if (_ribbonPointBuffer != null)
+            {
+                _ribbonPointBuffer.Release();
+                _ribbonPointBuffer = null;
+            }
+
+            if (_guideNodeStaging.IsCreated)
+            {
+                _guideNodeStaging.Dispose();
+            }
+
+            _allocatedGuideNodeCount = 0;
+            _allocatedRodCount = 0;
+            _allocatedNodesPerRod = 0;
+            _allocatedMaxStrands = 0;
+            _allocatedPointsPerStrand = 0;
+            _hasValidOutput = false;
+        }
+
+        private static void VerifyStructStrides()
+        {
+            Debug.Assert(Marshal.SizeOf<GuideNodeGpu>() == GuideNodeGpu.StrideBytes, "GuideNodeGpu stride mismatch.");
+            Debug.Assert(Marshal.SizeOf<StrandSeedGpu>() == StrandSeedGpu.StrideBytes, "StrandSeedGpu stride mismatch.");
+            Debug.Assert(Marshal.SizeOf<RibbonPointGpu>() == RibbonPointGpu.StrideBytes, "RibbonPointGpu stride mismatch.");
+        }
+    }
+}
