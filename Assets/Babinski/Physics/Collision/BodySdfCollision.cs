@@ -116,9 +116,11 @@ namespace Babinski.Physics.Collision
                         float shareA = wA / wSum;
                         float shareB = wB / wSum;
 
+                        // 中点 m = 0.5*(xA + xB) を midPen だけ法線方向へ押し出すため、
+                        // XPBD 勾配 (0.5*n, 0.5*n) に従い各端点の押し出し量を 2 * midPen * share とする。
                         if (wA > 0.0f)
                         {
-                            float pushA = midPen * shareA;
+                            float pushA = 2.0f * midPen * shareA;
                             float3 pushedA = xA + midSample.Normal * pushA;
                             state.Positions[idxA] = ApplyCoulombFriction(
                                 pushedA,
@@ -132,7 +134,7 @@ namespace Babinski.Physics.Collision
 
                         if (wB > 0.0f)
                         {
-                            float pushB = midPen * shareB;
+                            float pushB = 2.0f * midPen * shareB;
                             float3 pushedB = xB + midSample.Normal * pushB;
                             state.Positions[idxB] = ApplyCoulombFriction(
                                 pushedB,

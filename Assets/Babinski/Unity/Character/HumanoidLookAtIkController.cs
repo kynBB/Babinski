@@ -1,4 +1,5 @@
 using Babinski.Physics.Character;
+using Babinski.Unity.Harness;
 using Babinski.Unity.UI;
 using Unity.Mathematics;
 using UnityEngine;
@@ -10,17 +11,20 @@ namespace Babinski.Unity.Character
     /// LateUpdate の物理サブステップ直前に評価・適用するコントローラ。
     ///
     /// - IMGUI Event 経由でマウス座標を取得するため New Input System 専用環境でも例外を発生させない。
-    /// - PonytailSimulationRunner.LateUpdate から明示順序（StandardMotion -> LookAt IK -> TieFrame/SDF 取得 -> Physics）で
-    ///   呼び出されるため、1 フレーム遅延による結び目のちぎれ・浮きが構造的に発生しない。
+    /// - PonytailSimulationRunner がアクティブな構成では Runner.LateUpdate から明示順序
+    ///   （StandardMotion -> LookAt IK -> TieFrame/SDF 取得 -> Physics）で呼び出され、
+    ///   単独フォールバック LateUpdate は無効化されるため 1 フレーム遅延や順序破壊が発生しない。
     /// </summary>
-    [DefaultExecutionOrder(170)]
+    [DefaultExecutionOrder(210)]
     public sealed class HumanoidLookAtIkController : MonoBehaviour
     {
         [Header("References")]
         [SerializeField] private Hs2CharacterRigBinding _rigBinding;
         [SerializeField] private HumanoidStandardMotionDriver _humanoidMotionDriver;
+        [SerializeField] private PonytailSimulationRunner _simulationRunner;
         [SerializeField] private Camera _targetCamera;
         [SerializeField] private KpiHudOverlay _hudOverlay;
+        [SerializeField] private DebugOrbitCamera _orbitCamera;
         [SerializeField] private Transform _overrideLookTarget;
 
         [Header("LookAt IK Controls")]
@@ -66,6 +70,7 @@ namespace Babinski.Unity.Character
         private Vector2 _lastValidGuiMousePos;
         private bool _hasValidMouseSample;
         private bool _isPointerDraggingCamera;
+        private int _activeOrbitDragButton = -1;
         private bool _externalSuppression;
         private int _lastEvaluatedFrame = -1;
 
@@ -91,14 +96,23 @@ namespace Babinski.Unity.Character
         }
 
         public LookAtIkOutput LastOutput => _lastOutput;
+        public bool HasBoundRig => _rigBinding != null && _rigBinding.IsBound;
         public bool IsEffectivelyActive => ComputeEffectiveWeight() > 1e-4f;
+
+        public void SetSimulationRunner(PonytailSimulationRunner runner)
+        {
+            _simulationRunner = runner;
+        }
 
         public void Configure(
             Hs2CharacterRigBinding rigBinding,
             HumanoidStandardMotionDriver humanoidMotionDriver = null,
             Camera targetCamera = null,
-            KpiHudOverlay hudOverlay = null)
+            KpiHudOverlay hudOverlay = null,
+            DebugOrbitCamera orbitCamera = null,
+            PonytailSimulationRunner simulationRunner = null)
         {
+            bool rigChanged = rigBinding != _rigBinding;
             _rigBinding = rigBinding;
             _humanoidMotionDriver = humanoidMotionDriver;
             if (targetCamera != null)
@@ -111,6 +125,25 @@ namespace Babinski.Unity.Character
                 _hudOverlay = hudOverlay;
             }
 
+            if (orbitCamera != null)
+            {
+                _orbitCamera = orbitCamera;
+            }
+            else if (_orbitCamera == null && _targetCamera != null)
+            {
+                _orbitCamera = _targetCamera.GetComponent<DebugOrbitCamera>();
+            }
+
+            if (simulationRunner != null)
+            {
+                _simulationRunner = simulationRunner;
+            }
+
+            if (rigChanged)
+            {
+                _hasCapturedRestPose = false;
+            }
+
             ResolveEyeBones();
         }
 
@@ -119,9 +152,9 @@ namespace Babinski.Unity.Character
             _ikState = LookAtIkState.Zero;
             _lastOutput = default;
             _lastEvaluatedFrame = -1;
-            if (_hasCapturedRestPose)
+            if (_hasCapturedRestPose && !IsBasePoseDrivenExternally())
             {
-                if (_rigBinding != null && !IsBasePoseDrivenExternally())
+                if (_rigBinding != null)
                 {
                     if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot;
                     if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _restHeadLocalRot;
@@ -159,7 +192,7 @@ namespace Babinski.Unity.Character
             LookAtIkConfig config = BuildIkConfig();
             _lastOutput = LookAtIkSolver.Step(ref _ikState, targetDirBodyLocal, deltaTime, config, effectiveWeight);
 
-            ApplyOutputToBones(_lastOutput);
+            ApplyOutputToBones(_lastOutput, applyEyeRotation: effectiveWeight > 1e-4f);
             _lastEvaluatedFrame = frame;
         }
 
@@ -175,9 +208,19 @@ namespace Babinski.Unity.Character
                 _humanoidMotionDriver = GetComponent<HumanoidStandardMotionDriver>();
             }
 
+            if (_simulationRunner == null)
+            {
+                _simulationRunner = GetComponent<PonytailSimulationRunner>();
+            }
+
             if (_targetCamera == null)
             {
                 _targetCamera = Camera.main;
+            }
+
+            if (_orbitCamera == null && _targetCamera != null)
+            {
+                _orbitCamera = _targetCamera.GetComponent<DebugOrbitCamera>();
             }
 
             ResolveEyeBones();
@@ -191,17 +234,21 @@ namespace Babinski.Unity.Character
                 return;
             }
 
-            if (e.type == EventType.MouseDown && (e.button == 0 || e.button == 1 || e.button == 2))
+            // オービット操作対象ボタン（右ボタン、および AllowLeftDragOrbit 有効時の左ボタン）のみをカメラドラッグ抑止対象にする
+            bool isOrbitButton = e.button == 1 || (e.button == 0 && _orbitCamera != null && _orbitCamera.AllowLeftDragOrbit);
+            if (e.type == EventType.MouseDown && isOrbitButton)
             {
                 bool overHud = _hudOverlay != null && _hudOverlay.IsPointerOverHud(e.mousePosition);
                 if (!overHud)
                 {
                     _isPointerDraggingCamera = true;
+                    _activeOrbitDragButton = e.button;
                 }
             }
-            else if (e.type == EventType.MouseUp)
+            else if (e.type == EventType.MouseUp && e.button == _activeOrbitDragButton)
             {
                 _isPointerDraggingCamera = false;
+                _activeOrbitDragButton = -1;
             }
 
             if (e.type == EventType.MouseMove || e.type == EventType.Repaint)
@@ -217,7 +264,13 @@ namespace Babinski.Unity.Character
 
         private void LateUpdate()
         {
-            // PonytailSimulationRunner が同フレームで未呼び出しの場合の単独動作フォールバック
+            // PonytailSimulationRunner が存在する構成では Runner 側の明示順序
+            // （StandardMotion -> LookAt IK -> TieFrame/SDF -> Physics）へ一本化し、フォールバックを実行しない。
+            if (_simulationRunner != null && _simulationRunner.isActiveAndEnabled)
+            {
+                return;
+            }
+
             EvaluateAndApplyBeforePhysics(Time.deltaTime);
         }
 
@@ -300,7 +353,7 @@ namespace Babinski.Unity.Character
             return new float3(dirLocal.x, dirLocal.y, dirLocal.z);
         }
 
-        private void ApplyOutputToBones(in LookAtIkOutput output)
+        private void ApplyOutputToBones(in LookAtIkOutput output, bool applyEyeRotation)
         {
             bool basePoseDrivenExternally = IsBasePoseDrivenExternally();
 
@@ -316,14 +369,21 @@ namespace Babinski.Unity.Character
                 _rigBinding.HeadBone.localRotation = baseHead * ToUnityQuat(output.HeadLocalDelta);
             }
 
-            if (_leftEyeBone != null)
+            // effectiveWeight == 0（抑止時）は目ボーンへ書き込まず外部駆動／現在姿勢を保護する。
+            // 有効時も外部駆動時は現在姿勢をベースに合成し、外部の目アニメーションを潰さない。
+            if (applyEyeRotation)
             {
-                _leftEyeBone.localRotation = _restLeftEyeLocalRot * ToUnityQuat(output.LeftEyeLocalDelta);
-            }
+                if (_leftEyeBone != null)
+                {
+                    Quaternion baseLeftEye = basePoseDrivenExternally ? _leftEyeBone.localRotation : _restLeftEyeLocalRot;
+                    _leftEyeBone.localRotation = baseLeftEye * ToUnityQuat(output.LeftEyeLocalDelta);
+                }
 
-            if (_rightEyeBone != null)
-            {
-                _rightEyeBone.localRotation = _restRightEyeLocalRot * ToUnityQuat(output.RightEyeLocalDelta);
+                if (_rightEyeBone != null)
+                {
+                    Quaternion baseRightEye = basePoseDrivenExternally ? _rightEyeBone.localRotation : _restRightEyeLocalRot;
+                    _rightEyeBone.localRotation = baseRightEye * ToUnityQuat(output.RightEyeLocalDelta);
+                }
             }
         }
 
@@ -338,6 +398,11 @@ namespace Babinski.Unity.Character
 
         private void ResolveEyeBones()
         {
+            if (_hasCapturedRestPose)
+            {
+                return;
+            }
+
             if (_rigBinding == null || _rigBinding.TargetAnimator == null || !_rigBinding.TargetAnimator.isHuman)
             {
                 return;

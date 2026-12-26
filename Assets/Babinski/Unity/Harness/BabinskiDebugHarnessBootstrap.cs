@@ -92,7 +92,7 @@ namespace Babinski.Unity.Harness
 
             if (lookAtIk != null && rigBinding != null && rigBinding.IsBound)
             {
-                lookAtIk.Configure(rigBinding, humanoidMotion, mainCam, hud);
+                lookAtIk.Configure(rigBinding, humanoidMotion, mainCam, hud, orbitCamera, runner);
             }
 
             hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer);

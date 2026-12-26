@@ -86,6 +86,12 @@ namespace Babinski.Physics.Character
             c.HeadRollCoupleRatio = math.clamp(c.HeadRollCoupleRatio, -0.25f, 0.25f);
             c.NeckShareOfGaze = math.clamp(c.NeckShareOfGaze, 0.0f, 1.0f);
             c.HeadShareOfGaze = math.clamp(c.HeadShareOfGaze, 0.0f, 1.0f);
+            if (c.NeckShareOfGaze + c.HeadShareOfGaze <= 1e-4f)
+            {
+                c.NeckShareOfGaze = Default.NeckShareOfGaze;
+                c.HeadShareOfGaze = Default.HeadShareOfGaze;
+            }
+
             c.EyeLeadWeight = math.clamp(c.EyeLeadWeight, 0.0f, 1.0f);
 
             c.EyeResponsiveness = math.clamp(c.EyeResponsiveness, 1.0f, 80.0f);
@@ -162,15 +168,19 @@ namespace Babinski.Physics.Character
                 float3 dir = math.normalize(targetDirBodyLocal);
                 float horizLen = math.max(1e-5f, math.sqrt(dir.x * dir.x + dir.z * dir.z));
 
-                // 背後（z < 0）へ極端に回り込んだ場合は最大視線角でソフトクランプしフリップを防ぐ
+                // 現在の総視線 Yaw に最も近い側へ連続 unwrap してから最大視線角で制限することで、
+                // 目標が真後ろ（z < 0, ±180°境界）をまたいでも +maxCombinedYaw ⇔ -maxCombinedYaw への不連続フリップを防ぐ。
                 float rawYawDeg = math.degrees(math.atan2(dir.x, dir.z));
                 float rawPitchDeg = math.degrees(math.atan2(-dir.y, horizLen));
+
+                float currentTotalYawDeg = state.NeckYawDeg + state.HeadYawDeg + state.EyeYawDeg;
+                float unwrappedYawDeg = currentTotalYawDeg + WrapDeltaDegrees(rawYawDeg - currentTotalYawDeg);
 
                 float maxCombinedYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees + cfg.MaxEyeYawDegrees;
                 float maxCombinedPitchUp = cfg.MaxNeckPitchUpDegrees + cfg.MaxHeadPitchUpDegrees + cfg.MaxEyePitchUpDegrees;
                 float maxCombinedPitchDown = cfg.MaxNeckPitchDownDegrees + cfg.MaxHeadPitchDownDegrees + cfg.MaxEyePitchDownDegrees;
 
-                desiredTotalYawDeg = math.clamp(rawYawDeg, -maxCombinedYaw, maxCombinedYaw) * w;
+                desiredTotalYawDeg = math.clamp(unwrappedYawDeg, -maxCombinedYaw, maxCombinedYaw) * w;
                 desiredTotalPitchDeg = math.clamp(rawPitchDeg, -maxCombinedPitchUp, maxCombinedPitchDown) * w;
             }
 
@@ -242,6 +252,17 @@ namespace Babinski.Physics.Character
             float step = (targetDeg - currentDeg) * alpha;
             float maxStep = maxDegPerSec * dt;
             return currentDeg + math.clamp(step, -maxStep, maxStep);
+        }
+
+        private static float WrapDeltaDegrees(float deltaDeg)
+        {
+            float wrapped = (deltaDeg + 180.0f) % 360.0f;
+            if (wrapped <= 0.0f)
+            {
+                wrapped += 360.0f;
+            }
+
+            return wrapped - 180.0f;
         }
 
         private static quaternion ComposeYawPitchRoll(float yawDeg, float pitchDeg, float rollDeg)

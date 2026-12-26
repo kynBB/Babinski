@@ -35,6 +35,9 @@ namespace Babinski.Physics.Config
         public float BodyStaticFriction;
         public float BodyDynamicFriction;
 
+        /// <summary>ボディ SDF の Smooth-Min 合成半径 k [m]（既定: 0.030 m）。</summary>
+        public float SmoothMinK;
+
         /// <summary>ボディ SDF 表面に対する微小クリアランス [m]（既定 0.0、HS2 素体接続時は 0.002 m 推奨）。</summary>
         public float BodySurfaceClearanceMeters;
 
@@ -65,6 +68,7 @@ namespace Babinski.Physics.Config
             DragQuadTangent = 0.10f,
             BodyStaticFriction = 0.45f,
             BodyDynamicFriction = 0.30f,
+            SmoothMinK = 0.030f,
             BodySurfaceClearanceMeters = 0.0f,
             EnableSegmentMidpointSdfProjection = false,
             HairFriction = 0.15f,
@@ -90,6 +94,7 @@ namespace Babinski.Physics.Config
             result.DragQuadTangent = math.max(0.0f, result.DragQuadTangent);
             result.BodyStaticFriction = math.max(0.0f, result.BodyStaticFriction);
             result.BodyDynamicFriction = math.clamp(result.BodyDynamicFriction, 0.0f, result.BodyStaticFriction);
+            result.SmoothMinK = math.clamp(result.SmoothMinK, 0.0f, 0.08f);
             result.BodySurfaceClearanceMeters = math.clamp(result.BodySurfaceClearanceMeters, 0.0f, 0.015f);
             result.HairFriction = math.max(0.0f, result.HairFriction);
             result.RodRepulsionCompliance = math.max(0.0f, result.RodRepulsionCompliance);

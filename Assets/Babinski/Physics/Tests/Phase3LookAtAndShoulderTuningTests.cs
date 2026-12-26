@@ -57,6 +57,117 @@ namespace Babinski.Physics.Tests
 
             LookAtIkOutput nanSafe = LookAtIkSolver.Step(ref state, new float3(float.NaN, 0.0f, 1.0f), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
             Assert.IsTrue(math.all(math.isfinite(nanSafe.HeadLocalDelta.value)));
+
+            // 4. 真後ろ（±180°境界）をまたぐ連続スイープで目標 Yaw が ±maxCombinedYaw 間で不連続フリップしないこと
+            LookAtIkState rearState = LookAtIkState.Zero;
+            float3 rightSide = math.normalize(new float3(0.95f, 0.0f, 0.30f));
+            for (int f = 0; f < 60; f++)
+            {
+                LookAtIkSolver.Step(ref rearState, rightSide, 1.0f / 60.0f, cfg, activeWeight: 1.0f);
+            }
+
+            LookAtIkOutput rearRight = LookAtIkSolver.Step(ref rearState, math.normalize(new float3(0.05f, 0.0f, -1.0f)), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
+            float yawBeforeCross = rearRight.NeckYawDeg + rearRight.HeadYawDeg;
+            LookAtIkOutput rearLeft = LookAtIkSolver.Step(ref rearState, math.normalize(new float3(-0.05f, 0.0f, -1.0f)), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
+            float yawAfterCross = rearLeft.NeckYawDeg + rearLeft.HeadYawDeg;
+            Assert.Greater(yawBeforeCross, 30.0f);
+            Assert.Greater(yawAfterCross, 30.0f, "Crossing straight behind must not flip gaze yaw to the opposite side.");
+            Assert.Less(math.abs(yawAfterCross - yawBeforeCross), 12.0f);
+
+            // 5. NeckShareOfGaze + HeadShareOfGaze == 0 の設定ミス時は Sanitized() が既定配分へフォールバックすること
+            LookAtIkConfig zeroShareCfg = LookAtIkConfig.Default;
+            zeroShareCfg.NeckShareOfGaze = 0.0f;
+            zeroShareCfg.HeadShareOfGaze = 0.0f;
+            LookAtIkConfig sanitizedZeroShare = zeroShareCfg.Sanitized();
+            Assert.Greater(sanitizedZeroShare.NeckShareOfGaze + sanitizedZeroShare.HeadShareOfGaze, 0.5f);
+        }
+
+        [Test]
+        public void StandardMotionKinematics_FigureEightJoggingHasLateralComponentAndApplyDeltaPreservesShoulderRotation()
+        {
+            float maxAbsX = 0.0f;
+            float maxAbsY = 0.0f;
+            for (int i = 0; i < 60; i++)
+            {
+                float t = i * (1.0f / 60.0f);
+                HumanoidMotionPoseDelta d = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.FigureEightJogging, t);
+                maxAbsX = math.max(maxAbsX, math.abs(d.RootPositionOffset.x));
+                maxAbsY = math.max(maxAbsY, math.abs(d.RootPositionOffset.y));
+            }
+
+            Assert.Greater(maxAbsX, 0.005f, "FigureEightJogging must include lateral X motion for a figure-eight trajectory.");
+            Assert.Greater(maxAbsY, 0.03f, "FigureEightJogging must preserve vertical bounce amplitude.");
+
+            // ApplyDeltaToPose が左右肩の rest 回転を階層変換で保持すること
+            HumanoidBonePoseSnapshot rest = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
+            rest.LeftShoulderRotation = quaternion.RotateZ(math.radians(15.0f));
+            rest.RightShoulderRotation = quaternion.RotateZ(math.radians(-15.0f));
+
+            HumanoidMotionPoseDelta turnDelta = HumanoidMotionPoseDelta.Identity;
+            turnDelta.ChestRotationDelta = quaternion.RotateY(math.radians(25.0f));
+            HumanoidBonePoseSnapshot posed = StandardMotionKinematics.ApplyDeltaToPose(rest, turnDelta);
+
+            float leftRightDot = math.abs(math.dot(posed.LeftShoulderRotation.value, posed.RightShoulderRotation.value));
+            Assert.Less(leftRightDot, 0.99f, "Left and right shoulder rest rotations must be preserved hierarchically.");
+        }
+
+        [Test]
+        public void BodyCollisionTuningAndMidpointProjection_AppliesSmoothMinKAndFullMidpointPushout()
+        {
+            // Default は仕様既定値 0.45 / 0.30 / 0.030 m を維持し、Hs2ShoulderTuned は SmoothMinK も反映すること
+            SolverConfig defaultCfg = SolverConfig.Default;
+            Assert.AreEqual(0.45f, BodyCollisionTuningProfile.Default.BodyStaticFriction, 1e-5f);
+            Assert.AreEqual(0.30f, BodyCollisionTuningProfile.Default.BodyDynamicFriction, 1e-5f);
+            Assert.AreEqual(0.030f, BodyCollisionTuningProfile.Default.SmoothMinK, 1e-5f);
+
+            BodyCollisionTuningProfile.Hs2ShoulderTuned.ApplyTo(ref defaultCfg);
+            Assert.AreEqual(0.48f, defaultCfg.BodyStaticFriction, 1e-5f);
+            Assert.AreEqual(0.28f, defaultCfg.BodyDynamicFriction, 1e-5f);
+            Assert.AreEqual(0.032f, defaultCfg.SmoothMinK, 1e-5f);
+
+            // セグメント中点の押し出しが半減せず、中点が midPen 分だけ押し出されることを単一セグメント＋球 SDF で検証
+            HairProfile singleSegProfile = HairProfile.Default;
+            singleSegProfile.RodCount = 1;
+            singleSegProfile.SegmentsPerRod = 2;
+            singleSegProfile.LengthMeters = 0.40f;
+            singleSegProfile.RootRadiusMeters = 0.005f;
+            singleSegProfile.MidRadiusMeters = 0.005f;
+            singleSegProfile.TipRadiusMeters = 0.005f;
+
+            TieFrame tie = new TieFrame(new float3(-0.10f, 1.0f, 0.0f), quaternion.identity);
+            using var state = new PonytailState(singleSegProfile, Allocator.Temp);
+            state.ResetPose(tie);
+
+            // 自由粒子 1・2 の中点 (0, 0.09, 0) が原点中心・半径 0.10 m の球へ 0.01 m 食い込む弦を配置（端点は球外）
+            state.Positions[1] = new float3(-0.10f, 0.09f, 0.0f);
+            state.Positions[2] = new float3(0.10f, 0.09f, 0.0f);
+            state.PrevPositions[1] = state.Positions[1];
+            state.PrevPositions[2] = state.Positions[2];
+
+            BodySdfRigPair sphereRig = new BodySdfRigPair { PrimitiveCount = 0, SmoothMinK = 0.0f };
+            SdfPrimitivePose spherePose = new SdfPrimitivePose(float3.zero, quaternion.identity, new float3(0.10f, 0.10f, 0.10f));
+            sphereRig.SetPrimitive(0, new BodySdfPrimitivePair
+            {
+                Type = SdfPrimitiveType.Ellipsoid,
+                Prev = spherePose,
+                Curr = spherePose
+            });
+
+            SolverConfig midCfg = SolverConfig.Default;
+            midCfg.EnableSegmentMidpointSdfProjection = true;
+            midCfg.BodySurfaceClearanceMeters = 0.0f;
+            midCfg.BodyStaticFriction = 0.0f;
+            midCfg.BodyDynamicFriction = 0.0f;
+
+            float expectedMargin = 0.5f * (state.CollisionRadii[1] + state.CollisionRadii[2]);
+            BodySdfCollision.Project(state, sphereRig, midCfg, 0.0f, 1.0f);
+
+            float3 projectedMid = 0.5f * (state.Positions[1] + state.Positions[2]);
+            float postMidDist = BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, projectedMid);
+            Assert.GreaterOrEqual(
+                postMidDist,
+                expectedMargin - 5e-4f,
+                $"Segment midpoint should be pushed fully to contact margin (postDist={postMidDist:F5}, margin={expectedMargin:F5}).");
         }
 
         [Test]
@@ -136,51 +247,81 @@ namespace Babinski.Physics.Tests
             SolverConfig tunedConfig = SolverConfig.Default;
             BodyCollisionTuningProfile.Hs2ShoulderTuned.ApplyTo(ref tunedConfig);
 
-            // 1. 首を右へ 55° 向けた緩傾斜（8°）姿勢 -> 肩・鎖骨 Smooth-Min SDF 上へ乗って留まる
-            HumanoidMotionPoseDelta gentleDelta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.ShoulderTiltTest, simTime: 0.5f);
-            HumanoidBonePoseSnapshot gentlePose = StandardMotionKinematics.ApplyDeltaToPose(restPose, gentleDelta);
-            TieFrame gentleTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(gentlePose, fit, tieElevationDegrees: 8.0f);
-            BodySdfRigPair gentleRig = BodySdfBoneRigBuilder.BuildRigPair(gentlePose, gentlePose, fit);
+            const float frameDt = 1.0f / 60.0f;
+            HumanoidMotionPoseDelta initialDelta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.ShoulderTiltTest, simTime: 0.0f);
+            HumanoidBonePoseSnapshot prevPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, initialDelta);
+            TieFrame prevTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(prevPose, fit, tieElevationDegrees: 8.0f);
 
-            using var gentleSolver = new PonytailSolver(hairProfile, tunedConfig, gentleTie, Allocator.Temp);
-            for (int f = 0; f < 45; f++)
+            // 単一ソルバで「緩傾斜(8°)保持 -> 急傾斜(42°)へ連続遷移 -> 急傾斜保持」を通しで検証する
+            using var solver = new PonytailSolver(hairProfile, tunedConfig, prevTie, Allocator.Temp);
+
+            float3 gentleTipLocalAtSettle = float3.zero;
+            float3 gentleTipLocalEnd = float3.zero;
+            int gentleContactNodes = 0;
+            float maxPenetration = 0.0f;
+
+            // t = 0.0..1.8s (108 frames): 8° 緩傾斜で肩・上背部 Smooth-Min SDF 上へ静定・保持
+            // t = 1.8..2.6s (48 frames):  8° -> 42° へ連続遷移
+            // t = 2.6..4.0s (84 frames): 42° 急傾斜で静止摩擦コーンを超えて肩から相対滑り落ち
+            HumanoidBonePoseSnapshot currPose = prevPose;
+            for (int f = 1; f <= 240; f++)
             {
-                gentleSolver.StepFrame(1.0f / 60.0f, TieFramePair.Stationary(gentleTie), gentleRig, WindField.Calm, Stage2Input.Empty);
-            }
+                float simTime = f * frameDt;
+                HumanoidMotionPoseDelta delta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.ShoulderTiltTest, simTime);
+                currPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, delta);
+                TieFrame currTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(currPose, fit, tieElevationDegrees: 8.0f);
+                BodySdfRigPair sdfPair = BodySdfBoneRigBuilder.BuildRigPair(prevPose, currPose, fit);
 
-            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(gentleSolver.State));
-            float gentleTipY = ComputeMeanTipPosition(gentleSolver.State).y;
+                solver.StepFrame(frameDt, new TieFramePair(prevTie, currTie), sdfPair, WindField.Calm, Stage2Input.Empty);
 
-            // 2. そのまま 42° 急傾き姿勢へ遷移すると静止摩擦コーンを超えて肩から滑り落ちる
-            HumanoidMotionPoseDelta steepDelta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.ShoulderTiltTest, simTime: 3.2f);
-            HumanoidBonePoseSnapshot steepPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, steepDelta);
-            TieFrame steepTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(steepPose, fit, tieElevationDegrees: 8.0f);
-            BodySdfRigPair steepRig = BodySdfBoneRigBuilder.BuildRigPair(steepPose, steepPose, fit);
-
-            using var steepSolver = new PonytailSolver(hairProfile, tunedConfig, steepTie, Allocator.Temp);
-            float maxSteepPen = 0.0f;
-            for (int f = 0; f < 45; f++)
-            {
-                steepSolver.StepFrame(1.0f / 60.0f, TieFramePair.Stationary(steepTie), steepRig, WindField.Calm, Stage2Input.Empty);
-                for (int r = 0; r < steepSolver.State.RodCount; r++)
+                for (int r = 0; r < solver.State.RodCount; r++)
                 {
-                    for (int i = 1; i < steepSolver.State.NodesPerRod; i++)
+                    for (int i = 1; i < solver.State.NodesPerRod; i++)
                     {
-                        int idx = steepSolver.State.GetNodeIndex(r, i);
-                        float d = BodySdfEvaluator.EvaluateDistance(steepRig, 1.0f, steepSolver.State.Positions[idx]);
-                        maxSteepPen = math.max(maxSteepPen, steepSolver.State.CollisionRadii[idx] - d);
+                        int idx = solver.State.GetNodeIndex(r, i);
+                        float d = BodySdfEvaluator.EvaluateDistance(sdfPair, 1.0f, solver.State.Positions[idx]);
+                        maxPenetration = math.max(maxPenetration, solver.State.CollisionRadii[idx] - d);
                     }
                 }
+
+                if (f == 72) // t = 1.2s（緩傾斜静定後）
+                {
+                    gentleTipLocalAtSettle = ToTorsoLocal(currPose, ComputeMeanTipPosition(solver.State));
+                }
+                else if (f == 108) // t = 1.8s（緩傾斜保持終了直前）
+                {
+                    gentleTipLocalEnd = ToTorsoLocal(currPose, ComputeMeanTipPosition(solver.State));
+                    gentleContactNodes = CountBodyContactNodes(solver.State, sdfPair, tunedConfig.BodySurfaceClearanceMeters + 0.005f);
+                }
+
+                prevPose = currPose;
+                prevTie = currTie;
             }
 
-            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(steepSolver.State));
-            Assert.LessOrEqual(maxSteepPen, 1.5e-3f, $"Shoulder tilt penetration exceeded tolerance: {maxSteepPen:F5} m");
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+            Assert.LessOrEqual(maxPenetration, 1.5e-3f, $"Shoulder tilt transition penetration exceeded tolerance: {maxPenetration:F5} m");
+            Assert.Greater(gentleContactNodes, 0, "Ponytail should rest in contact with shoulder/upper-body SDF during gentle tilt.");
 
-            float steepTipY = ComputeMeanTipPosition(steepSolver.State).y;
+            float3 steepTipLocalEnd = ToTorsoLocal(currPose, ComputeMeanTipPosition(solver.State));
+            float gentleHoldDriftLocal = math.distance(gentleTipLocalEnd, gentleTipLocalAtSettle);
+            float steepRelativeSlipLocal = math.distance(steepTipLocalEnd, gentleTipLocalEnd);
+
             Assert.Less(
-                steepTipY,
-                gentleTipY - 0.02f,
-                $"Steep shoulder tilt should lower/slide ponytail off shoulder (gentleY={gentleTipY:F4}, steepY={steepTipY:F4}).");
+                gentleHoldDriftLocal,
+                0.025f,
+                $"Ponytail should stay held by static friction during gentle tilt (local drift={gentleHoldDriftLocal:F4} m).");
+            Assert.Greater(
+                steepRelativeSlipLocal,
+                0.04f,
+                $"Transitioning to steep tilt should cause measurable sliding relative to the shoulder/torso frame (slip={steepRelativeSlipLocal:F4} m).");
+            Assert.Greater(
+                steepRelativeSlipLocal,
+                gentleHoldDriftLocal * 2.5f,
+                $"Steep-tilt relative slip ({steepRelativeSlipLocal:F4} m) must significantly exceed gentle-hold drift ({gentleHoldDriftLocal:F4} m).");
+            Assert.Greater(
+                steepTipLocalEnd.x,
+                gentleTipLocalEnd.x + 0.03f,
+                $"Ponytail tip should slide downhill (+X in torso-local frame) at 42 deg tilt (gentleX={gentleTipLocalEnd.x:F4}, steepX={steepTipLocalEnd.x:F4}).");
         }
 
         [Test]
@@ -223,9 +364,12 @@ namespace Babinski.Physics.Tests
                     WindField.Calm,
                     Stage2Input.Empty);
 
-                float3 expectedCenter = currTie.TransformPoint(solver.State.DefaultRodRootOffsets[0]);
-                float3 actualCenter = solver.State.Positions[solver.State.GetNodeIndex(0, 0)];
-                Assert.LessOrEqual(math.distance(expectedCenter, actualCenter), 1e-4f);
+                for (int r = 0; r < solver.State.RodCount; r++)
+                {
+                    float3 expectedRoot = currTie.TransformPoint(solver.State.DefaultRodRootOffsets[r]);
+                    float3 actualRoot = solver.State.Positions[solver.State.GetNodeIndex(r, 0)];
+                    Assert.LessOrEqual(math.distance(expectedRoot, actualRoot), 1e-4f, $"Rod {r} must have zero 1-frame lag at TieFrame root.");
+                }
 
                 prevPose = currPose;
                 prevTie = currTie;
@@ -233,6 +377,32 @@ namespace Babinski.Physics.Tests
 
             Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
             Assert.Less(PhysicsKpiMetrics.ComputeMaxRelativeLengthError(solver.State, hairProfile.LengthMeters), 0.005f);
+        }
+
+        private static float3 ToTorsoLocal(in HumanoidBonePoseSnapshot pose, float3 worldPos)
+        {
+            float3 refPos = pose.HasUpperChest ? pose.UpperChestPosition : pose.ChestPosition;
+            quaternion refRot = math.normalizesafe(pose.HasUpperChest ? pose.UpperChestRotation : pose.ChestRotation);
+            return math.mul(math.conjugate(refRot), worldPos - refPos);
+        }
+
+        private static int CountBodyContactNodes(PonytailState state, in BodySdfRigPair rigPair, float contactTolerance)
+        {
+            int count = 0;
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int i = 1; i < state.NodesPerRod; i++)
+                {
+                    int idx = state.GetNodeIndex(r, i);
+                    float d = BodySdfEvaluator.EvaluateDistance(rigPair, 1.0f, state.Positions[idx]);
+                    if (d <= state.CollisionRadii[idx] + contactTolerance)
+                    {
+                        count++;
+                    }
+                }
+            }
+
+            return count;
         }
 
         private static float3 ComputeMeanTipPosition(PonytailState state)

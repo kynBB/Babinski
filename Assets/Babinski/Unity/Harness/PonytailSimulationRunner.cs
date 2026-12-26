@@ -67,13 +67,15 @@ namespace Babinski.Unity.Harness
         [Header("Collision & Wind")]
         [SerializeField] private bool _enableBodySdf = true;
         [SerializeField] private bool _applyHs2ShoulderTuningOnRigBind = true;
+        // 仕様既定値（design_spec_v2 §3.3: mu_s = 0.45, mu_d = 0.30, clearance = 0.0, midpoint = false）を維持。
+        // Hs2ShoulderTuned（0.48 / 0.28）は _applyHs2ShoulderTuningOnRigBind 等の明示条件でのみ適用する。
         [Range(0.0f, 1.2f)]
-        [SerializeField] private float _bodyStaticFriction = 0.48f;
+        [SerializeField] private float _bodyStaticFriction = 0.45f;
         [Range(0.0f, 1.0f)]
-        [SerializeField] private float _bodyDynamicFriction = 0.28f;
+        [SerializeField] private float _bodyDynamicFriction = 0.30f;
         [Range(0.0f, 0.01f)]
-        [SerializeField] private float _bodySurfaceClearanceMeters = 0.002f;
-        [SerializeField] private bool _enableSegmentMidpointSdfProjection = true;
+        [SerializeField] private float _bodySurfaceClearanceMeters = 0.0f;
+        [SerializeField] private bool _enableSegmentMidpointSdfProjection = false;
         [Range(0.0f, 12.0f)]
         [SerializeField] private float _windSpeedMetersPerSec = 0.0f;
         [Range(-180.0f, 180.0f)]
@@ -124,11 +126,19 @@ namespace Babinski.Unity.Harness
         public HumanoidStandardMotionDriver HumanoidMotionDriver => _humanoidMotionDriver;
         public HumanoidLookAtIkController LookAtIkController => _lookAtIkController;
         public bool IsUsingCharacterRig => _characterRigBinding != null && _characterRigBinding.IsBound;
+        private bool HasActiveHumanoidMotionDriver =>
+            _humanoidMotionDriver != null &&
+            _humanoidMotionDriver.enabled &&
+            (IsUsingCharacterRig || _humanoidMotionDriver.HasBoundRig);
+        private bool HasActiveLookAtIkController =>
+            _lookAtIkController != null &&
+            _lookAtIkController.enabled &&
+            (IsUsingCharacterRig || _lookAtIkController.HasBoundRig);
         public MotionPreset ActiveMotionPreset
         {
             get
             {
-                if (IsUsingCharacterRig && _humanoidMotionDriver != null)
+                if (HasActiveHumanoidMotionDriver)
                 {
                     return _humanoidMotionDriver.Preset;
                 }
@@ -263,6 +273,7 @@ namespace Babinski.Unity.Harness
             set
             {
                 float clamped = math.clamp(value, 0.0f, 0.08f);
+                bool changed = math.abs(clamped - BodySmoothMinK) > 1e-5f;
                 if (_characterRigBinding != null)
                 {
                     _characterRigBinding.SmoothMinK = clamped;
@@ -271,6 +282,11 @@ namespace Babinski.Unity.Harness
                 if (_motionDriver != null)
                 {
                     _motionDriver.SmoothMinK = clamped;
+                }
+
+                if (changed)
+                {
+                    ApplyRuntimeSolverConfig();
                 }
             }
         }
@@ -389,6 +405,10 @@ namespace Babinski.Unity.Harness
         {
             _humanoidMotionDriver = humanoidMotionDriver;
             _lookAtIkController = lookAtIkController;
+            if (_lookAtIkController != null)
+            {
+                _lookAtIkController.SetSimulationRunner(this);
+            }
         }
 
         public void SelectMotionPreset(MotionPreset preset, bool resetSimulation = true)
@@ -398,7 +418,7 @@ namespace Babinski.Unity.Harness
                 _motionDriver.Preset = preset;
             }
 
-            if (_humanoidMotionDriver != null)
+            if (HasActiveHumanoidMotionDriver)
             {
                 _humanoidMotionDriver.Preset = preset;
             }
@@ -438,13 +458,13 @@ namespace Babinski.Unity.Harness
             _historyCount = 0;
             _historySampleAccumulator = 0.0f;
 
-            if (_humanoidMotionDriver != null)
+            if (HasActiveHumanoidMotionDriver)
             {
                 _humanoidMotionDriver.ResetToRestPose();
                 _humanoidMotionDriver.EvaluateAndApplyBeforePhysics(0.0f, forceApply: true);
             }
 
-            if (_lookAtIkController != null)
+            if (HasActiveLookAtIkController)
             {
                 _lookAtIkController.ResetLookAt();
             }
@@ -490,6 +510,16 @@ namespace Babinski.Unity.Harness
             if (_lookAtIkController == null)
             {
                 _lookAtIkController = GetComponent<HumanoidLookAtIkController>();
+            }
+
+            if (_lookAtIkController != null)
+            {
+                _lookAtIkController.SetSimulationRunner(this);
+            }
+
+            if (_applyHs2ShoulderTuningOnRigBind && IsUsingCharacterRig)
+            {
+                ApplyHs2ShoulderCollisionTuning();
             }
 
             EnsureSolverCreated();
@@ -685,6 +715,7 @@ namespace Babinski.Unity.Harness
             SolverConfig config = SolverConfig.Default;
             config.BodyStaticFriction = _bodyStaticFriction;
             config.BodyDynamicFriction = math.min(_bodyDynamicFriction, _bodyStaticFriction);
+            config.SmoothMinK = BodySmoothMinK;
             config.BodySurfaceClearanceMeters = _bodySurfaceClearanceMeters;
             config.EnableSegmentMidpointSdfProjection = _enableSegmentMidpointSdfProjection;
             return config.Sanitized();
@@ -692,17 +723,12 @@ namespace Babinski.Unity.Harness
 
         private void PrepareHumanoidPoseBeforePhysics(float simTime, float ikDeltaTime)
         {
-            if (!IsUsingCharacterRig)
-            {
-                return;
-            }
-
-            if (_humanoidMotionDriver != null)
+            if (HasActiveHumanoidMotionDriver)
             {
                 _humanoidMotionDriver.EvaluateAndApplyBeforePhysics(simTime, forceApply: true);
             }
 
-            if (_lookAtIkController != null)
+            if (HasActiveLookAtIkController)
             {
                 _lookAtIkController.EvaluateAndApplyBeforePhysics(ikDeltaTime, forceApply: true);
             }

@@ -9,14 +9,17 @@ namespace Babinski.Unity.Character
     /// 標準テスト動作（90°急振り返り・うなずき・8の字共振ジョギング・ジャンプ着地・肩乗っかり＆滑り落ち）を
     /// HS2 Humanoid 素体リグへ適用するドライバ。
     ///
-    /// PonytailSimulationRunner の LateUpdate 物理サブステップ直前に同期評価されることで、
-    /// LookAt IK・TieFrame・BodySDF との 1 フレーム遅延ゼロを保証する。
+    /// [DefaultExecutionOrder(160)] は Awake/Start で Hs2CharacterRigBinding(150) 完了後・Animator 評価前に
+    /// 静止基準姿勢を確定するための順序指定であり、フレーム内の EvaluateAndApplyBeforePhysics() 呼び出し順序は
+    /// PonytailSimulationRunner.LateUpdate 側で明示的に制御する（1 フレーム遅延ゼロ保証）。
     /// </summary>
     [DefaultExecutionOrder(160)]
     public sealed class HumanoidStandardMotionDriver : MonoBehaviour
     {
         [Header("References")]
         [SerializeField] private Hs2CharacterRigBinding _rigBinding;
+        [Tooltip("任意: ルート並進・回転オフセット専用 Transform。未指定時は記録済み基準ルート姿勢へ直接加算再計算する（毎フレーム累積なし）。")]
+        [SerializeField] private Transform _rootOffsetTransform;
 
         [Header("Motion Preset")]
         [SerializeField] private MotionPreset _preset = MotionPreset.Idle;
@@ -42,11 +45,22 @@ namespace Babinski.Unity.Character
         private HumanoidMotionPoseDelta _lastDelta = HumanoidMotionPoseDelta.Identity;
 
         public Hs2CharacterRigBinding RigBinding => _rigBinding;
+        public bool HasBoundRig => _rigBinding != null && _rigBinding.IsBound;
 
+        /// <summary>
+        /// 現在の標準テスト動作プリセット。変更時は直前プリセットの残留姿勢を防ぐため自動で ResetToRestPose() を実行する。
+        /// </summary>
         public MotionPreset Preset
         {
             get => _preset;
-            set => _preset = value;
+            set
+            {
+                if (_preset != value)
+                {
+                    _preset = value;
+                    ResetToRestPose();
+                }
+            }
         }
 
         public bool IsActiveNonIdlePreset => _preset != MotionPreset.Idle;
@@ -56,7 +70,7 @@ namespace Babinski.Unity.Character
         {
             _rigBinding = rigBinding;
             _hasCapturedRestPose = false;
-            CaptureRestPoseIfNeeded();
+            CaptureRestPose();
         }
 
         /// <summary>
@@ -90,7 +104,10 @@ namespace Babinski.Unity.Character
         }
 
         /// <summary>
-        /// 素体ボーンを静止基準姿勢へ戻す（プリセット切替・リセット時）。
+        /// 素体姿勢をリセットする（プリセット切替・リセット時）。
+        /// - ルート（または _rootOffsetTransform）は additive の有無にかかわらず常に基準位置・基準回転へ戻す。
+        /// - 上半身ボーン（Spine/Chest/Neck/Head）は非 additive 時、または Animator Controller 未設定時に基準姿勢へ戻す
+        ///   （additive かつ Animator 稼働時は次フレームの Animator 評価で基準姿勢へ戻る）。
         /// </summary>
         public void ResetToRestPose()
         {
@@ -99,13 +116,18 @@ namespace Babinski.Unity.Character
                 return;
             }
 
-            if (!_additiveOverAnimator && _rootTransform != null)
+            if (_rootOffsetTransform != null)
+            {
+                _rootOffsetTransform.localPosition = Vector3.zero;
+                _rootOffsetTransform.localRotation = Quaternion.identity;
+            }
+            else if (_rootTransform != null)
             {
                 _rootTransform.localPosition = _restRootLocalPos;
                 _rootTransform.localRotation = _restRootLocalRot;
             }
 
-            if (!_additiveOverAnimator)
+            if (!_additiveOverAnimator || !HasActiveAnimatorController())
             {
                 if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot;
                 if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot;
@@ -154,6 +176,21 @@ namespace Babinski.Unity.Character
             {
                 _rigBinding = GetComponent<Hs2CharacterRigBinding>();
             }
+
+            // Animator / LookAt IK の初回評価前に静止基準姿勢を明示取得する
+            CaptureRestPoseIfNeeded();
+        }
+
+        private void Start()
+        {
+            CaptureRestPoseIfNeeded();
+        }
+
+        private bool HasActiveAnimatorController()
+        {
+            return _rigBinding != null &&
+                   _rigBinding.TargetAnimator != null &&
+                   _rigBinding.TargetAnimator.runtimeAnimatorController != null;
         }
 
         private void CaptureRestPoseIfNeeded()
@@ -173,14 +210,21 @@ namespace Babinski.Unity.Character
             Quaternion neckDelta = ToUnityQuat(delta.NeckRotationDelta);
             Quaternion headDelta = ToUnityQuat(delta.HeadRotationDelta);
 
+            // ルートは毎フレーム「基準姿勢 + offset」（または専用 _rootOffsetTransform）で再計算し、
+            // additive モードでもフレーム間ドリフト・回転累積を起こさない。
+            if (_rootOffsetTransform != null)
+            {
+                _rootOffsetTransform.localPosition = rootOffset;
+                _rootOffsetTransform.localRotation = rootDelta;
+            }
+            else if (_rootTransform != null)
+            {
+                _rootTransform.localPosition = _restRootLocalPos + rootOffset;
+                _rootTransform.localRotation = _restRootLocalRot * rootDelta;
+            }
+
             if (_additiveOverAnimator)
             {
-                if (_rootTransform != null)
-                {
-                    _rootTransform.localPosition += rootOffset;
-                    _rootTransform.localRotation = _rootTransform.localRotation * rootDelta;
-                }
-
                 if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _rigBinding.SpineBone.localRotation * spineDelta;
                 if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _rigBinding.ChestBone.localRotation * chestDelta;
                 if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _rigBinding.NeckBone.localRotation * neckDelta;
@@ -188,12 +232,6 @@ namespace Babinski.Unity.Character
             }
             else
             {
-                if (_rootTransform != null)
-                {
-                    _rootTransform.localPosition = _restRootLocalPos + rootOffset;
-                    _rootTransform.localRotation = _restRootLocalRot * rootDelta;
-                }
-
                 if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot * spineDelta;
                 if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot * chestDelta;
                 if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot * neckDelta;
