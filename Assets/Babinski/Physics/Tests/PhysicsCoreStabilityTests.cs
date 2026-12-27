@@ -1127,6 +1127,85 @@ namespace Babinski.Physics.Tests
             }
         }
 
+        [Test]
+        public void PonytailSolver_Step45StrictDistancePolishUsesSplitImpulseWithoutVelocityCatapult()
+        {
+            // 自由落下（StiffnessScale = 0.3, 初期静止 y = 1.50 m）で Step 4.5 の厳格距離射影が
+            // 速度カタパルト（エネルギー注入）を起こして毛先を結び目より上方へ跳ね上げないことを検証する
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 20;
+            profile.LengthMeters = 0.40f;
+            profile.TotalMassKg = 0.090f;
+            profile.StiffnessScale = 0.3f;
+
+            SolverConfig config = SolverConfig.Default;
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.50f, 0.0f), quaternion.identity);
+            TieFramePair stationary = TieFramePair.Stationary(tie);
+
+            using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
+            int tipIdx = solver.State.GetNodeIndex(0, profile.SegmentsPerRod);
+
+            float maxTipY = float.NegativeInfinity;
+            for (int k = 0; k < 1440; k++)
+            {
+                solver.StepSubsteps(1, config.FixedSubstepDt, stationary, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+                maxTipY = math.max(maxTipY, solver.State.Positions[tipIdx].y);
+            }
+
+            float finalTipY = solver.State.Positions[tipIdx].y;
+            float finalLenErr = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(solver.State, profile.LengthMeters);
+
+            Assert.LessOrEqual(maxTipY, tie.Position.y + 0.005f, $"Passive gravity drop must never catapult tip above tie root (maxTipY={maxTipY:F5}).");
+            Assert.Less(finalTipY, 1.25f, $"Soft rod should settle below y=1.25 m (finalTipY={finalTipY:F5}).");
+            Assert.Less(finalLenErr, 0.005f, $"Final relative length error exceeded 0.5%: {finalLenErr:P3}.");
+        }
+
+        [Test]
+        public void PonytailSolver_Step45SplitImpulsePreservesZeroVelocityUnderBodyStaticFriction()
+        {
+            // Step 4.5 の厳格距離射影後に静止摩擦が移動を打ち消す場合、
+            // Split-Impulse 差分が残存成分のみで計算され偽の逆向き滑り速度を注入しないことを検証する
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 4;
+            profile.LengthMeters = 0.08f; // l = 0.02 m
+            profile.RootRadiusMeters = 0.008f;
+            profile.MidRadiusMeters = 0.008f;
+            profile.TipRadiusMeters = 0.008f;
+
+            SolverConfig config = SolverConfig.Default;
+            config.ConstraintIterations = 1;
+            config.Gravity = float3.zero;
+            config.BodyStaticFriction = 1.0f;
+            config.BodyDynamicFriction = 0.5f;
+
+            // Z 軸方向へ平坦（半径 10 m）な水平床楕円球（頂点 y = 1.500 m, 法線 +Y）
+            // Step 4 で自由粒子 1..4 が y = 1.508 m へ押し出されて seg 0 が +7.7% (> 5%) 伸長し、
+            // Step 4.5 の厳格距離射影 (-Z 1.67 mm) と静止摩擦スナップバックが確実に発動する幾何
+            BodySdfRigPair floorRig = BodySdfRigPair.Empty;
+            floorRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose floorPose = new SdfPrimitivePose(new float3(0.0f, 0.500f, 0.0f), quaternion.identity, new float3(1.0f, 1.0f, 10.0f));
+            floorRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = floorPose, Curr = floorPose });
+
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.500f, 0.0f), quaternion.identity);
+            using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
+
+            solver.StepSubsteps(1, config.FixedSubstepDt, TieFramePair.Stationary(tie), floorRig, WindField.Calm, Stage2Input.Empty);
+
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+            for (int i = 1; i <= 4; i++)
+            {
+                int idx = solver.State.GetNodeIndex(0, i);
+                float3 vel = solver.State.Velocities[idx];
+                Assert.Less(
+                    math.abs(vel.z),
+                    0.05f,
+                    $"Node {i}: static friction + split-impulse must not inject a phantom catapult or slip velocity along Z (vz={vel.z:F4} m/s).");
+            }
+        }
+
         private static float ComputeIndependentMaxSegmentRelError(PonytailState state)
         {
             float segLen = state.SegmentLength;
