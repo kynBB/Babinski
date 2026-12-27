@@ -53,6 +53,9 @@ namespace Babinski.Physics.Character
     /// </summary>
     public struct BodySdfFitProfile
     {
+        public const float MinDefaultUpperArmLengthMeters = 0.15f;
+        public const float MaxDefaultUpperArmLengthMeters = 0.40f;
+
         /// <summary>Polynomial Smooth-Min の滑らか合成半径 k [m]（首〜鎖骨〜肩〜背中の継ぎ目用）。</summary>
         public float SmoothMinK;
 
@@ -163,7 +166,11 @@ namespace Babinski.Physics.Character
             p.LowerTorsoRadius = SanitizeFloat(p.LowerTorsoRadius, 0.06f, 0.22f, defaults.LowerTorsoRadius);
             p.LowerTorsoHalfLength = SanitizeFloat(p.LowerTorsoHalfLength, 0.04f, 0.22f, defaults.LowerTorsoHalfLength);
             p.UpperArmRadius = SanitizeFloat(p.UpperArmRadius, 0.02f, 0.08f, defaults.UpperArmRadius);
-            p.DefaultUpperArmLength = SanitizeFloat(p.DefaultUpperArmLength, 0.15f, 0.40f, defaults.DefaultUpperArmLength);
+            p.DefaultUpperArmLength = SanitizeFloat(
+                p.DefaultUpperArmLength,
+                MinDefaultUpperArmLengthMeters,
+                MaxDefaultUpperArmLengthMeters,
+                defaults.DefaultUpperArmLength);
             p.UpperBackLocalOffset = SanitizeFloat3(
                 p.UpperBackLocalOffset,
                 new float3(-0.20f, -0.20f, -0.25f),
@@ -247,9 +254,9 @@ namespace Babinski.Physics.Character
         private const float MinNeckToHeadMeters = 0.04f;
         private const float MaxNeckToHeadMeters = 0.22f;
         private const float MinHipsToChestMeters = 0.16f;
-        private const float MaxHipsToChestMeters = 0.55f;
-        private const float MinUpperArmLengthMeters = 0.15f;
-        private const float MaxUpperArmLengthMeters = 0.42f;
+        private const float MaxHipsToChestMeters = 0.52f;
+        private const float MinUpperArmLengthMeters = BodySdfFitProfile.MinDefaultUpperArmLengthMeters;
+        private const float MaxUpperArmLengthMeters = BodySdfFitProfile.MaxDefaultUpperArmLengthMeters;
         private const float MinAutoFitBodyScale = 0.70f;
         private const float MaxAutoFitBodyScale = 1.55f;
 
@@ -278,17 +285,29 @@ namespace Babinski.Physics.Character
             };
 
             if (!math.all(math.isfinite(pose.HipsPosition)) ||
+                !math.all(math.isfinite(pose.HipsRotation.value)) ||
+                !math.all(math.isfinite(pose.SpinePosition)) ||
+                !math.all(math.isfinite(pose.SpineRotation.value)) ||
                 !math.all(math.isfinite(pose.ChestPosition)) ||
+                !math.all(math.isfinite(pose.ChestRotation.value)) ||
+                (pose.HasUpperChest && (!math.all(math.isfinite(pose.UpperChestPosition)) ||
+                                        !math.all(math.isfinite(pose.UpperChestRotation.value)))) ||
                 !math.all(math.isfinite(pose.NeckPosition)) ||
+                !math.all(math.isfinite(pose.NeckRotation.value)) ||
                 !math.all(math.isfinite(pose.HeadPosition)) ||
+                !math.all(math.isfinite(pose.HeadRotation.value)) ||
+                (pose.HasShoulders && (!math.all(math.isfinite(pose.LeftShoulderPosition)) ||
+                                       !math.all(math.isfinite(pose.RightShoulderPosition)))) ||
                 !math.all(math.isfinite(pose.LeftUpperArmPosition)) ||
+                !math.all(math.isfinite(pose.LeftUpperArmRotation.value)) ||
                 !math.all(math.isfinite(pose.RightUpperArmPosition)) ||
+                !math.all(math.isfinite(pose.RightUpperArmRotation.value)) ||
                 (pose.HasLowerArms && (!math.all(math.isfinite(pose.LeftLowerArmPosition)) ||
                                        !math.all(math.isfinite(pose.RightLowerArmPosition)))) ||
                 !math.isfinite(smoothMinK))
             {
                 result.ErrorKind = SiScaleErrorKind.NonFinite;
-                result.SummaryMessage = "[Babinski AutoFit] Non-finite bone position or smoothMinK detected.";
+                result.SummaryMessage = "[Babinski AutoFit] Non-finite bone position, rotation, or smoothMinK detected.";
                 return result;
             }
 
@@ -357,16 +376,24 @@ namespace Babinski.Physics.Character
             float avgArmLen = fallback.DefaultUpperArmLength;
             if (pose.HasLowerArms)
             {
-                avgArmLen = 0.5f * (
-                    math.distance(pose.LeftUpperArmPosition, pose.LeftLowerArmPosition) +
-                    math.distance(pose.RightUpperArmPosition, pose.RightLowerArmPosition));
-                if (!math.isfinite(avgArmLen) || avgArmLen < MinUpperArmLengthMeters || avgArmLen > MaxUpperArmLengthMeters)
+                float leftArmLen = math.distance(pose.LeftUpperArmPosition, pose.LeftLowerArmPosition);
+                float rightArmLen = math.distance(pose.RightUpperArmPosition, pose.RightLowerArmPosition);
+                bool leftValid = math.isfinite(leftArmLen) &&
+                                 leftArmLen >= MinUpperArmLengthMeters &&
+                                 leftArmLen <= MaxUpperArmLengthMeters;
+                bool rightValid = math.isfinite(rightArmLen) &&
+                                  rightArmLen >= MinUpperArmLengthMeters &&
+                                  rightArmLen <= MaxUpperArmLengthMeters;
+
+                if (!leftValid || !rightValid)
                 {
                     result.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
                     result.SummaryMessage =
-                        $"[Babinski AutoFit] Raw upper-arm length {avgArmLen:F3} m is outside SI range [{MinUpperArmLengthMeters:F2}, {MaxUpperArmLengthMeters:F2}] m.";
+                        $"[Babinski AutoFit] Raw upper-arm lengths outside SI range [{MinUpperArmLengthMeters:F2}, {MaxUpperArmLengthMeters:F2}] m (left={leftArmLen:F3} m, right={rightArmLen:F3} m).";
                     return result;
                 }
+
+                avgArmLen = 0.5f * (leftArmLen + rightArmLen);
             }
 
             float bodyScale = rawBodyScale;
@@ -418,12 +445,14 @@ namespace Babinski.Physics.Character
                 fit.LowerTorsoRadius < 0.06f || fit.LowerTorsoRadius > 0.22f ||
                 fit.LowerTorsoHalfLength < 0.04f || fit.LowerTorsoHalfLength > 0.22f ||
                 fit.UpperArmRadius < 0.02f || fit.UpperArmRadius > 0.08f ||
+                fit.DefaultUpperArmLength < BodySdfFitProfile.MinDefaultUpperArmLengthMeters ||
+                fit.DefaultUpperArmLength > BodySdfFitProfile.MaxDefaultUpperArmLengthMeters ||
                 fit.UpperBackRadii.x < 0.05f || fit.UpperBackRadii.x > 0.22f ||
                 fit.PelvisRadii.x < 0.07f || fit.PelvisRadii.x > 0.26f)
             {
                 result.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
                 result.SummaryMessage =
-                    $"[Babinski AutoFit] Derived raw SDF radii fell outside valid SI bounds (rawBodyScale={rawBodyScale:F3}, shoulderSpan={shoulderSpan:F3} m).";
+                    $"[Babinski AutoFit] Derived raw SDF radii or dimensions fell outside valid SI bounds (rawBodyScale={rawBodyScale:F3}, shoulderSpan={shoulderSpan:F3} m, defaultUpperArmLength={fit.DefaultUpperArmLength:F3} m).";
                 return result;
             }
 
@@ -607,12 +636,13 @@ namespace Babinski.Physics.Character
 
         /// <summary>
         /// ボーン姿勢とバウンディング高さから SiUnitScaleGuard 向けの計測メトリクスを算出する。
+        /// measuredPonytailLengthMeters が null の場合は毛先長未実測（HasMeasuredPonytailLength = false）として返す。
         /// </summary>
         public static CharacterScaleMetrics MeasureCharacterScaleMetrics(
             in HumanoidBonePoseSnapshot pose,
             float measuredBoundsHeightMeters,
             float measuredHeadHeightMeters,
-            float ponytailLengthMeters)
+            float? measuredPonytailLengthMeters = null)
         {
             float shoulderMidY = 0.5f * (pose.LeftUpperArmPosition.y + pose.RightUpperArmPosition.y);
             float scaleHint = measuredBoundsHeightMeters > 0.0f
@@ -631,7 +661,8 @@ namespace Babinski.Physics.Character
                 HeadToShoulderMeters = headToShoulder,
                 ShoulderWidthMeters = shoulderWidth,
                 HeadHeightMeters = measuredHeadHeightMeters,
-                PonytailLengthMeters = ponytailLengthMeters
+                PonytailLengthMeters = measuredPonytailLengthMeters ?? float.NaN,
+                HasMeasuredPonytailLength = measuredPonytailLengthMeters.HasValue
             };
         }
 

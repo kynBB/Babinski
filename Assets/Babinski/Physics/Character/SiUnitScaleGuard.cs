@@ -36,17 +36,36 @@ namespace Babinski.Physics.Character
         /// <summary>頭部高さ [m]（想定: 0.16 - 0.28 m）。</summary>
         public float HeadHeightMeters;
 
-        /// <summary>結び目〜毛先長 [m]（インポート時基準レンジ: 0.25 - 0.55 m）。</summary>
+        /// <summary>結び目〜毛先長 [m]（インポート時基準レンジ: 0.25 - 0.55 m）。未実測時は NaN。</summary>
         public float PonytailLengthMeters;
 
+        /// <summary>結び目〜毛先長が実測済みか（既定 false。未実測のまま単一引数 Validate を通過させない）。</summary>
+        public bool HasMeasuredPonytailLength;
+
+        /// <summary>
+        /// 身長 ~1.62 m クラスの標準 HS2 素体参照メトリクス（素体寸法のみ。毛先長は未実測）。
+        /// 実測毛先長を含める場合は <see cref="WithMeasuredPonytailLength"/> を明示呼び出しする。
+        /// </summary>
         public static CharacterScaleMetrics DefaultHs2Reference => new CharacterScaleMetrics
         {
             HeightMeters = 1.62f,
             HeadToShoulderMeters = 0.21f,
             ShoulderWidthMeters = 0.34f,
             HeadHeightMeters = 0.21f,
-            PonytailLengthMeters = 0.40f
+            PonytailLengthMeters = float.NaN,
+            HasMeasuredPonytailLength = false
         };
+
+        /// <summary>
+        /// 実測された結び目〜毛先長 [m] を明示的に付与したコピーを返す。
+        /// </summary>
+        public CharacterScaleMetrics WithMeasuredPonytailLength(float measuredLengthMeters)
+        {
+            CharacterScaleMetrics copy = this;
+            copy.PonytailLengthMeters = measuredLengthMeters;
+            copy.HasMeasuredPonytailLength = true;
+            return copy;
+        }
     }
 
     /// <summary>
@@ -101,12 +120,13 @@ namespace Babinski.Physics.Character
         public const float MaxImportPonytailLengthMeters = 0.55f;
 
         /// <summary>
-        /// 計測メトリクス（素体＋実測ポニーテール長）が SI 単位系レンジを満たすかを検証し、
-        /// 異常スケール（cm / mm 事故等）を診断する。
+        /// 計測メトリクスが SI 単位系レンジを満たすかを検証する。
+        /// <see cref="CharacterScaleMetrics.HasMeasuredPonytailLength"/> が false の場合は未実測として扱い、
+        /// 毛先長未検証のまま IsValid=true にならない契約を強制する。
         /// </summary>
         public static SiUnitValidationReport Validate(in CharacterScaleMetrics metrics)
         {
-            return Validate(metrics, hasMeasuredPonytailLength: true);
+            return Validate(metrics, metrics.HasMeasuredPonytailLength);
         }
 
         /// <summary>
@@ -125,6 +145,7 @@ namespace Babinski.Physics.Character
         public static SiUnitValidationReport Validate(in CharacterScaleMetrics metrics, bool hasMeasuredPonytailLength)
         {
             CharacterScaleMetrics normalizedMetrics = metrics;
+            normalizedMetrics.HasMeasuredPonytailLength = hasMeasuredPonytailLength;
             if (!hasMeasuredPonytailLength)
             {
                 normalizedMetrics.PonytailLengthMeters = float.NaN;
@@ -172,8 +193,8 @@ namespace Babinski.Physics.Character
                 return report;
             }
 
-            // 逆に 0.01 倍縮小されたケース（cm->m 二重変換など: 身長 0.016 m）
-            if (metrics.HeightMeters >= MinHeightMeters * 0.005f && metrics.HeightMeters <= MaxHeightMeters * 0.025f)
+            // 逆に 0.01 倍縮小されたケース（cm->m 二重変換など: 身長 0.0108 - 0.0234 m 付近）
+            if (metrics.HeightMeters >= MinHeightMeters * 0.008f && metrics.HeightMeters <= MaxHeightMeters * 0.012f)
             {
                 report.ErrorKind = SiScaleErrorKind.TooSmall;
                 report.SuggestedScaleFactor = 100.0f;

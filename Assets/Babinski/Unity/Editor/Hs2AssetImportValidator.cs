@@ -127,7 +127,8 @@ namespace Babinski.Unity.Editor
                     HeadToShoulderMeters = measuredHeight * 0.13f,
                     ShoulderWidthMeters = measuredHeight * 0.21f,
                     HeadHeightMeters = measuredHeight * 0.13f,
-                    PonytailLengthMeters = hasMeasuredPonytail ? actualPonytailLength : float.NaN
+                    PonytailLengthMeters = hasMeasuredPonytail ? actualPonytailLength : float.NaN,
+                    HasMeasuredPonytailLength = hasMeasuredPonytail
                 };
                 SiUnitValidationReport coarseReport = SiUnitScaleGuard.Validate(coarse, hasMeasuredPonytail);
                 if (!coarseReport.IsBodyScaleValid || (hasMeasuredPonytail && !coarseReport.IsValid))
@@ -194,7 +195,7 @@ namespace Babinski.Unity.Editor
                 snapshot,
                 measuredHeight,
                 estimatedHeadHeight,
-                hasMeasuredPonytail ? actualPonytailLength : float.NaN);
+                hasMeasuredPonytail ? (float?)actualPonytailLength : null);
 
             SiUnitValidationReport report = SiUnitScaleGuard.Validate(metrics, hasMeasuredPonytail);
             if (!report.IsBodyScaleValid || (hasMeasuredPonytail && !report.IsValid))
@@ -240,7 +241,8 @@ namespace Babinski.Unity.Editor
             }
 
             Hs2CharacterRigBinding binding = root.GetComponentInChildren<Hs2CharacterRigBinding>();
-            if (binding != null && binding.TryMeasurePonytailLengthMeters(out float tipMeasured))
+            if (binding != null && binding.TryMeasurePonytailLengthMeters(out float tipMeasured) &&
+                math.isfinite(tipMeasured) && tipMeasured > 1e-4f)
             {
                 measuredLengthMeters = tipMeasured;
                 return true;

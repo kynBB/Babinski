@@ -225,14 +225,11 @@ namespace Babinski.Unity.Character
             InspectAndFilterRenderers();
             _hasResolvedBones = true;
 
-            SiUnitValidationReport report = TryMeasurePonytailLengthMeters(out float measuredPonytailLength)
-                ? ValidateSiScale(measuredPonytailLength)
-                : ValidateBodyScaleOnly();
-
-            if (!report.IsBodyScaleValid)
+            SiUnitValidationReport bodyReport = ValidateBodyScaleOnly();
+            if (!bodyReport.IsBodyScaleValid)
             {
                 _isBound = false;
-                Debug.LogError(report.SummaryMessage, this);
+                Debug.LogError(bodyReport.SummaryMessage, this);
                 return false;
             }
 
@@ -241,6 +238,10 @@ namespace Babinski.Unity.Character
                 _isBound = false;
                 return false;
             }
+
+            SiUnitValidationReport report = TryMeasurePonytailLengthMeters(out float measuredPonytailLength)
+                ? ValidateSiScale(measuredPonytailLength)
+                : bodyReport;
 
             if (!report.IsValid)
             {
@@ -336,7 +337,7 @@ namespace Babinski.Unity.Character
                 return _lastScaleReport;
             }
 
-            CharacterScaleMetrics metrics = CaptureScaleMetrics(float.NaN);
+            CharacterScaleMetrics metrics = CaptureScaleMetrics(measuredPonytailLengthMeters: null);
             _lastScaleReport = SiUnitScaleGuard.ValidateBodyOnly(metrics);
             _isBound = false;
             return _lastScaleReport;
@@ -561,7 +562,7 @@ namespace Babinski.Unity.Character
             return false;
         }
 
-        private CharacterScaleMetrics CaptureScaleMetrics(float ponytailLengthMeters)
+        private CharacterScaleMetrics CaptureScaleMetrics(float? measuredPonytailLengthMeters)
         {
             HumanoidBonePoseSnapshot pose = CapturePoseSnapshot();
             float boundsHeight = MeasureCharacterBoundsHeight();
@@ -570,7 +571,7 @@ namespace Babinski.Unity.Character
                 pose,
                 boundsHeight,
                 headHeight,
-                ponytailLengthMeters);
+                measuredPonytailLengthMeters);
         }
 
         private void Awake()
