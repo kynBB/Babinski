@@ -202,6 +202,19 @@ namespace Babinski.Unity.Rendering
         }
 
         /// <summary>
+        /// 白黒シルエットモード時に黒一色へ切り替える素体レンダラ配列を登録する（HS2 素体接続用）。
+        /// </summary>
+        public void SetCharacterRenderersForSilhouette(Renderer[] renderers)
+        {
+            RestoreCharacterSilhouetteMaterials();
+            _characterRenderersForSilhouette = renderers;
+            if (_silhouetteMode)
+            {
+                ApplyCharacterSilhouetteMaterials(true);
+            }
+        }
+
+        /// <summary>
         /// 外部コンポーネントやテストからも白黒シルエットのグローバルフラグを直接制御できるユーティリティ。
         /// </summary>
         public static void SetGlobalSilhouetteFlag(bool enabled)

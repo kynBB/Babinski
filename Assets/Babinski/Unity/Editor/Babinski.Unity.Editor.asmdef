@@ -1,0 +1,20 @@
+{
+    "name": "Babinski.Unity.Editor",
+    "rootNamespace": "Babinski.Unity.Editor",
+    "references": [
+        "Babinski.Physics",
+        "Babinski.Unity",
+        "Unity.Mathematics"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
