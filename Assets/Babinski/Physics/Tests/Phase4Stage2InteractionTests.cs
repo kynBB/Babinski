@@ -39,7 +39,7 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(rootRayHit.Valid);
             Assert.GreaterOrEqual(rootRayHit.NodeIndex, 1, "Pinned root node (index 0) must never be picked.");
 
-            // 2. 中腹ノード狙いで最寄り自由節を選び、近接最大4本の異なるロッドからなるつまみクラスタを構築できること
+            // 2. M1: 中腹ノード（rod 0, targetNode）を正確に狙うレイで最寄り自由節そのものが選ばれること
             int targetNode = profile.SegmentsPerRod / 2;
             float3 midPos = state.Positions[state.GetNodeIndex(0, targetNode)];
             GrabPickHit midHit = Stage2RayPicker.PickClosestNode(
@@ -49,7 +49,9 @@ namespace Babinski.Physics.Tests
                 maxPickRadiusMeters: 0.06f);
 
             Assert.IsTrue(midHit.Valid);
-            Assert.LessOrEqual(midHit.DistanceToRay, 0.03f);
+            Assert.AreEqual(0, midHit.RodIndex, "Ray aimed directly through rod 0 must pick rod 0.");
+            Assert.AreEqual(targetNode, midHit.NodeIndex, "Ray aimed directly through targetNode must pick targetNode.");
+            Assert.LessOrEqual(midHit.DistanceToRay, 1e-4f, "Direct ray hit should have near-zero distance to ray.");
 
             GrabPinCluster cluster = Stage2RayPicker.BuildPinchCluster(state, midHit, maxClusterPins: 4, clusterRadiusMeters: 0.04f);
             Assert.AreEqual(4, cluster.Count, "Dense 16-rod bundle should yield 4 distinct rods in pinch cluster.");
@@ -118,7 +120,7 @@ namespace Babinski.Physics.Tests
             float3 gentleLiftGoal = tie.Position + new float3(0.14f, -0.14f, 0.14f);
             float maxLengthError = 0.0f;
 
-            // 1. 届く範囲へ滑らかに持ち上げる -> 保持したまま持ち上がり、すり抜けない
+            // 1. 届く範囲へ滑らかに持ち上げる -> 全スロット保持したまま持ち上がり、1 本もすり抜けない
             for (int f = 0; f < 28; f++)
             {
                 cluster.PrevAnchorWorldPos = cluster.AnchorWorldPos;
@@ -135,7 +137,11 @@ namespace Babinski.Physics.Tests
             cluster.GetSlot(0, out int primaryRod, out int primaryNode, out _);
             float liftedY = solver.State.Positions[solver.State.GetNodeIndex(primaryRod, primaryNode)].y;
             Assert.Greater(liftedY, initialY + 0.05f, "Grab cluster should lift ponytail smoothly within reach.");
-            Assert.AreEqual(0, solver.State.GrabPinSlipped[0], "Gentle lift within reach must not slip.");
+            // M1: 全アクティブスロットがすり抜けていないことを検証
+            for (int p = 0; p < cluster.Count; p++)
+            {
+                Assert.AreEqual(0, solver.State.GrabPinSlipped[p], $"Gentle lift within reach must not slip slot {p}.");
+            }
 
             // 2. 全長 L=0.36 m を大きく超える位置（距離 0.90 m）へ強く引っ張る -> 張力超過ですり抜け解除
             float3 overstretchGoal = tie.Position + new float3(0.90f, 0.10f, 0.0f);
@@ -238,11 +244,13 @@ namespace Babinski.Physics.Tests
                 centroidBefore.x + 0.015f,
                 $"Finger sweep should displace hair nodes along +X travel direction (beforeX={centroidBefore.x:F4}, afterFingerX={centroidAfterFinger.x:F4}).");
 
-            // 3. 手のひらプリセット球体（r=5.5cm）へ切り替え、背中側から右肩越しに前方（+X, +Z）へ毛束を運ぶ
+            // 3. M2: 手のひら開始直前の重心（centroidBeforePalm）を基準に、手のひらプリセット球体（r=5.5cm）で
+            //        右肩越しにさらに横（+X）かつ前方（+Z）へ毛束を運べることを検証する
+            float3 centroidBeforePalm = centroidAfterFinger;
             DynamicSphereMotionConfig palmCfg = DynamicSphereMotionConfig.Palm;
-            float3 palmStart = centroidBefore + new float3(-0.04f, 0.04f, -0.06f);
-            float3 palmMid = new float3(0.14f, centroidBefore.y + 0.04f, -0.06f);
-            float3 palmFront = new float3(0.16f, centroidBefore.y - 0.02f, 0.08f);
+            float3 palmStart = centroidBeforePalm + new float3(-0.04f, 0.04f, -0.06f);
+            float3 palmMid = new float3(math.max(0.16f, centroidBeforePalm.x + 0.12f), centroidBeforePalm.y + 0.04f, centroidBeforePalm.z - 0.04f);
+            float3 palmFront = new float3(math.max(0.18f, centroidBeforePalm.x + 0.14f), centroidBeforePalm.y - 0.02f, 0.08f);
             float palmMaxStepAllowed = palmCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
 
             DynamicSphereDriver.Begin(ref sphereState, palmStart, palmCfg, bodyRig);
@@ -272,12 +280,12 @@ namespace Babinski.Physics.Tests
 
             Assert.Greater(
                 centroidAfter.x,
-                centroidBefore.x + 0.03f,
-                $"Palm sweep should carry ponytail laterally toward right shoulder (beforeX={centroidBefore.x:F4}, afterX={centroidAfter.x:F4}).");
+                centroidBeforePalm.x + 0.03f,
+                $"Palm sweep should carry ponytail laterally toward right shoulder relative to pre-palm centroid (beforePalmX={centroidBeforePalm.x:F4}, afterX={centroidAfter.x:F4}).");
             Assert.Greater(
                 centroidAfter.z,
-                centroidBefore.z + 0.02f,
-                $"Palm sweep should bring ponytail forward toward +Z over the shoulder (beforeZ={centroidBefore.z:F4}, afterZ={centroidAfter.z:F4}).");
+                centroidBeforePalm.z + 0.02f,
+                $"Palm sweep should bring ponytail forward toward +Z over the shoulder relative to pre-palm centroid (beforePalmZ={centroidBeforePalm.z:F4}, afterZ={centroidAfter.z:F4}).");
             Assert.LessOrEqual(
                 maxBodyPenetration,
                 1.5e-3f,
@@ -332,17 +340,28 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(observedAccelClamp, "Violent reversals must engage angular acceleration clamp.");
             Assert.IsTrue(observedSpeedClamp, "Sustained full-range violent swings must engage angular speed clamp.");
 
-            // 2. NaN 入力でも有限状態を維持すること
+            // 2. M3: NaN 入力でも出力（HumanoidDelta・RootPositionOffset・各回転）および state の角度・並進すべてが有限であること
             HeadDragInput nanInput = new HeadDragInput
             {
                 TargetAnglesDeg = new float3(float.NaN, float.PositiveInfinity, float.NegativeInfinity),
-                TargetLinearOffsetMeters = new float3(float.NaN, 0.0f, 0.0f),
+                TargetLinearOffsetMeters = new float3(float.NaN, float.PositiveInfinity, float.NegativeInfinity),
                 IsDragging = true,
                 AutoReturnOnRelease = true
             };
             HeadDragOutput nanOut = HeadDragSolver.Step(ref state, nanInput, frameDt, cfg);
             Assert.IsTrue(math.all(math.isfinite(nanOut.AnglesDeg)));
             Assert.IsTrue(math.all(math.isfinite(nanOut.TotalHeadRotationDelta.value)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.RootPositionOffset)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.HumanoidDelta.RootPositionOffset)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.HumanoidDelta.RootRotationDelta.value)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.HumanoidDelta.SpineRotationDelta.value)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.HumanoidDelta.ChestRotationDelta.value)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.HumanoidDelta.NeckRotationDelta.value)));
+            Assert.IsTrue(math.all(math.isfinite(nanOut.HumanoidDelta.HeadRotationDelta.value)));
+            Assert.IsTrue(math.all(math.isfinite(state.AnglesDeg)));
+            Assert.IsTrue(math.all(math.isfinite(state.AngularVelocityDegPerSec)));
+            Assert.IsTrue(math.all(math.isfinite(state.LinearOffsetMeters)));
+            Assert.IsTrue(math.all(math.isfinite(state.LinearVelocityMetersPerSec)));
 
             // 3. ドラッグ解除（AutoReturnOnRelease=true）で滑らかにニュートラルへ復帰すること
             HeadDragInput releaseInput = new HeadDragInput
@@ -597,7 +616,18 @@ namespace Babinski.Physics.Tests
             Assert.IsFalse(reusedInput.GetGrabPin(2).Active, "Shrunk cluster must deactivate unused slot 2.");
             Assert.IsFalse(reusedInput.GetGrabPin(3).Active, "Shrunk cluster must deactivate unused slot 3.");
 
-            // 3. 空クラスタ（Count == 0）での解放上書き -> 全 4 スロットが Active=false、GrabPinCount == 0 になること
+            // 3. active=false による解放経路 -> 全 4 スロットが Active=false、GrabPinCount == 0 になること
+            fullCluster.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
+            Assert.AreEqual(4, reusedInput.GrabPinCount);
+            fullCluster.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: false);
+            Assert.AreEqual(0, reusedInput.GrabPinCount);
+            for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+            {
+                Assert.IsFalse(reusedInput.GetGrabPin(p).Active, $"Release with active=false must deactivate slot {p}.");
+            }
+
+            // 4. 空クラスタ（Count == 0）での解放上書き -> 全 4 スロットが Active=false、GrabPinCount == 0 になること
+            fullCluster.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
             GrabPinCluster.Empty.WriteToStage2Input(ref reusedInput, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
             Assert.AreEqual(0, reusedInput.GrabPinCount);
             for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
@@ -620,7 +650,10 @@ namespace Babinski.Physics.Tests
 
             DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
             DynamicSphereDriver.Begin(ref sphereState, new float3(-0.30f, 1.35f, -0.05f), cfg, bodyRig);
+            // M4: ドライバが確実にアクティブ化され、極端目標に対して実際に移動した上で速度クランプが効くことを検証
+            Assert.IsTrue(sphereState.IsActive, "DynamicSphereDriver.Begin must activate sphere state.");
 
+            float maxObservedMove = 0.0f;
             // ボディ胴体を横切る極端なワープ目標を与え続けても、SDF 押し出し後を含め実効移動量が上限を超えないこと
             for (int f = 0; f < 30; f++)
             {
@@ -629,13 +662,22 @@ namespace Babinski.Physics.Tests
                     : new float3(-0.40f, 1.35f, -0.10f);
 
                 DynamicSphereInput step = DynamicSphereDriver.Step(ref sphereState, extremeTarget, frameDt, cfg, bodyRig);
+                Assert.IsTrue(sphereState.IsActive, $"sphereState must stay active at frame {f}.");
+                Assert.IsTrue(step.Active, $"DynamicSphereInput must be active at frame {f}.");
+
                 float actualMove = math.distance(step.CurrCenter, step.PrevCenter);
+                maxObservedMove = math.max(maxObservedMove, actualMove);
                 Assert.IsTrue(math.all(math.isfinite(step.CurrCenter)));
                 Assert.LessOrEqual(
                     actualMove,
                     maxStep + 1e-5f,
                     $"Effective sphere displacement ({actualMove:F5}m) exceeded clamped max step ({maxStep:F5}m) after SDF projection.");
             }
+
+            Assert.Greater(
+                maxObservedMove,
+                maxStep * 0.5f,
+                $"DynamicSphereDriver must actually move toward extreme targets rather than staying stationary (maxObservedMove={maxObservedMove:F5}m, maxStep={maxStep:F5}m).");
         }
 
         private static float3 ComputeNodeCentroid(PonytailState state, int localNodeIndex)
