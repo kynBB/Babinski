@@ -321,7 +321,6 @@ namespace Babinski.Physics.Solver
                 currTau);
 
             bool stalledNoMovement = false;
-            bool strictDistanceUsed = false;
 
             for (int pass = 0; pass < MaxFinalCoexistencePasses && !violations.AllSatisfied; pass++)
             {
@@ -338,7 +337,6 @@ namespace Babinski.Physics.Solver
                                 bodySdfRigPair,
                                 prevTau,
                                 currTau,
-                                ref strictDistanceUsed,
                                 out StrictDistanceProjectionResult rodResult);
                             anyMoved |= rodResult.AnyMoved;
                         }
@@ -348,7 +346,7 @@ namespace Babinski.Physics.Solver
                 if ((anyMoved || violations.HasRepulsionViolation) && hasRodRepulsion)
                 {
                     float repRelax = violations.HasRepulsionViolation ? 0.25f : 0.10f;
-                    anyMoved |= RodRepulsionConstraints.Project(State, Profile, Config, dt, repRelax);
+                    anyMoved |= ApplyRodRepulsionSplitImpulse(dt, repRelax);
                 }
 
                 if ((anyMoved || violations.HasDynamicSphereViolation) && hasDynamicSpheres)
@@ -400,7 +398,6 @@ namespace Babinski.Physics.Solver
                                 bodySdfRigPair,
                                 prevTau,
                                 currTau,
-                                ref strictDistanceUsed,
                                 out StrictDistanceProjectionResult rodResult);
                             guardMoved |= rodResult.AnyMoved;
                         }
@@ -423,7 +420,7 @@ namespace Babinski.Physics.Solver
                 bool postMoved = false;
                 if (violations.HasRepulsionViolation && hasRodRepulsion)
                 {
-                    postMoved |= RodRepulsionConstraints.Project(State, Profile, Config, dt, 0.25f);
+                    postMoved |= ApplyRodRepulsionSplitImpulse(dt, 0.25f);
                 }
 
                 if (violations.HasDynamicSphereViolation && hasDynamicSpheres)
@@ -460,7 +457,6 @@ namespace Babinski.Physics.Solver
                                     bodySdfRigPair,
                                     prevTau,
                                     currTau,
-                                    ref strictDistanceUsed,
                                     out _);
                             }
                         }
@@ -484,26 +480,14 @@ namespace Babinski.Physics.Solver
             LastFinalViolations = violations;
 
             // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
-            // Step 4.5 の厳格非伸縮ポリッシュによる位置補正（dStrict）は Split-Impulse として扱い、
-            // 残存成分のみ速度算出から差し引くことで人工的な反発キック（カタパルト）を防止する。
+            // Step 4.5 の厳格非伸縮ポリッシュによる位置補正は ApplyStrictDistancePolishTracked 内で
+            // 呼び出しごとに PrevPositions へ即時 Split-Impulse 分離済みのため、
+            // Positions - PrevPositions は後段の非厳格補正の有無・向き・大きさによらず
+            // 厳格射影分のみを厳密除外した純物理変位となる。
             float invDt = 1.0f / dt;
             for (int i = 0; i < nodeCount; i++)
             {
                 float3 disp = State.Positions[i] - State.PrevPositions[i];
-                if (strictDistanceUsed)
-                {
-                    float3 dStrict = State.StrictDistancePositionDeltas[i];
-                    float strictLenSq = math.lengthsq(dStrict);
-                    if (strictLenSq > 1.0e-18f)
-                    {
-                        float3 d45 = State.Positions[i] - State.Step4EndPositions[i];
-                        float strictLen = math.sqrt(strictLenSq);
-                        float3 strictDir = dStrict / strictLen;
-                        float survivingLen = math.clamp(math.dot(d45, strictDir), 0.0f, strictLen);
-                        disp -= strictDir * survivingLen;
-                    }
-                }
-
                 float3 vel = disp * invDt;
                 State.Velocities[i] = CosseratMath.ClampMagnitude(vel, Config.MaxLinearSpeed);
             }
@@ -746,27 +730,14 @@ namespace Babinski.Physics.Solver
             in BodySdfRigPair bodySdfRigPair,
             float prevTau,
             float currTau,
-            ref bool strictDistanceUsed,
             out StrictDistanceProjectionResult rodResult)
         {
-            if (!strictDistanceUsed)
-            {
-                int nodeCount = State.TotalNodeCount;
-                for (int i = 0; i < nodeCount; i++)
-                {
-                    State.Step4EndPositions[i] = State.Positions[i];
-                    State.StrictDistancePositionDeltas[i] = float3.zero;
-                }
-
-                strictDistanceUsed = true;
-            }
-
             int baseNode = State.GetNodeIndex(rodIndex, 0);
             int nodesPerRod = State.NodesPerRod;
             for (int local = 0; local < nodesPerRod; local++)
             {
                 int idx = baseNode + local;
-                State.StrictDistancePositionDeltas[idx] -= State.Positions[idx];
+                State.Step45SplitImpulseBeforePositions[idx] = State.Positions[idx];
             }
 
             bool moved = CosseratRodConstraints.ProjectDistanceStrictRootToTip(
@@ -778,10 +749,52 @@ namespace Babinski.Physics.Solver
                 currTau,
                 out rodResult);
 
-            for (int local = 0; local < nodesPerRod; local++)
+            if (moved)
             {
-                int idx = baseNode + local;
-                State.StrictDistancePositionDeltas[idx] += State.Positions[idx];
+                for (int local = 0; local < nodesPerRod; local++)
+                {
+                    int idx = baseNode + local;
+                    if (State.InvMasses[idx] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 delta = State.Positions[idx] - State.Step45SplitImpulseBeforePositions[idx];
+                    if (math.all(math.isfinite(delta)) && math.lengthsq(delta) > 0.0f)
+                    {
+                        State.PrevPositions[idx] += delta;
+                        State.StrictDistancePositionDeltas[idx] += delta;
+                    }
+                }
+            }
+
+            return moved;
+        }
+
+        private bool ApplyRodRepulsionSplitImpulse(float dt, float relaxation)
+        {
+            int nodeCount = State.TotalNodeCount;
+            for (int i = 0; i < nodeCount; i++)
+            {
+                State.Step45SplitImpulseBeforePositions[i] = State.Positions[i];
+            }
+
+            bool moved = RodRepulsionConstraints.Project(State, Profile, Config, dt, relaxation);
+            if (moved)
+            {
+                for (int i = 0; i < nodeCount; i++)
+                {
+                    if (State.InvMasses[i] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 delta = State.Positions[i] - State.Step45SplitImpulseBeforePositions[i];
+                    if (math.all(math.isfinite(delta)) && math.lengthsq(delta) > 0.0f)
+                    {
+                        State.PrevPositions[i] += delta;
+                    }
+                }
             }
 
             return moved;
