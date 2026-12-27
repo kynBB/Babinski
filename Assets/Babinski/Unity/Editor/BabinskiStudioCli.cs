@@ -610,12 +610,36 @@ namespace Babinski.Unity.Editor
 
             if (state == PlayModeStateChange.ExitingPlayMode && SessionState.GetBool(KeyActive, false) && _phase != CapturePhase.Finishing)
             {
-                // ユーザー手動停止など予期せぬ Play Mode 終了時はクリーン中断して SessionState を消す
                 ReleaseCaptureResources();
                 RestoreRunInBackground();
-                ClearSessionState();
-                UnregisterEditorHooks();
-                _phase = CapturePhase.Idle;
+
+                if (_exitOnComplete)
+                {
+                    // バッチ実行中に予期せず Play Mode が終了した場合は、レポートを保存して EditMode 復帰後に exitCode=1 で終了する
+                    if (_report == null)
+                    {
+                        _report = CreateInitialReport(_options);
+                    }
+
+                    _report.Status = "FAILED";
+                    _report.ExitCode = 1;
+                    _report.ErrorMessage = $"Play Mode exited unexpectedly before the capture job completed (phase: {_phase}).";
+                    WriteReportFile(_options.OutputDirectory, _report);
+
+                    SessionState.SetBool(KeyActive, false);
+                    SessionState.SetBool(KeyHasPendingBatchExit, true);
+                    SessionState.SetInt(KeyPendingBatchExitCode, 1);
+                    SessionState.SetString(KeyExitRequestedUtcTicks, DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture));
+                    _phase = CapturePhase.Idle;
+                }
+                else
+                {
+                    // ユーザー手動停止など予期せぬ Play Mode 終了時はクリーン中断して SessionState を消す
+                    ClearSessionState();
+                    UnregisterEditorHooks();
+                    _phase = CapturePhase.Idle;
+                }
+
                 Debug.LogWarning("[Babinski Studio CLI] Capture job aborted because Play Mode exited early.");
             }
         }
@@ -758,20 +782,20 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
-            if ((simTime >= _options.SettleSeconds && elapsedFrames >= 10) || elapsedFrames >= MaxSettleFrames)
+            if (simTime >= _options.SettleSeconds && elapsedFrames >= 10)
             {
-                if (simTime < _options.SettleSeconds * 0.5)
-                {
-                    FailJob(exitCode: 1, $"Idle settle reached frame cap ({MaxSettleFrames}) at only {simTime:F3} s simulated time.");
-                    return;
-                }
-
                 // 3 種類の静止ショットを同一フレーム姿勢で 1:1 比較できるよう一時停止する
                 _runner.IsPaused = true;
                 _currentShotIndex = 0;
                 _shotModeApplied = false;
                 _captureArmed = false;
                 _phase = CapturePhase.CapturingStaticShots;
+                return;
+            }
+
+            if (elapsedFrames >= MaxSettleFrames)
+            {
+                FailJob(exitCode: 1, $"Idle settle reached frame cap ({MaxSettleFrames}) at {simTime:F3} s simulated time before reaching target {_options.SettleSeconds:F3} s.");
             }
         }
 
@@ -805,20 +829,20 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
-            if ((simTime >= _options.MotionSampleSeconds && elapsedFrames >= 8) || elapsedFrames >= MaxSettleFrames)
+            if (simTime >= _options.MotionSampleSeconds && elapsedFrames >= 8)
             {
-                if (simTime < _options.MotionSampleSeconds * 0.5)
-                {
-                    FailJob(exitCode: 1, $"Motion settle reached frame cap ({MaxSettleFrames}) at only {simTime:F3} s simulated time.");
-                    return;
-                }
-
                 // 動作ピークフレームで一時停止し、GPU ストランドと白黒シルエットを同一姿勢で並置比較撮影する
                 _runner.IsPaused = true;
                 _currentShotIndex = 0;
                 _shotModeApplied = false;
                 _captureArmed = false;
                 _phase = CapturePhase.CapturingMotionShots;
+                return;
+            }
+
+            if (elapsedFrames >= MaxSettleFrames)
+            {
+                FailJob(exitCode: 1, $"Motion settle reached frame cap ({MaxSettleFrames}) at {simTime:F3} s simulated time before reaching target {_options.MotionSampleSeconds:F3} s.");
             }
         }
 
@@ -1178,7 +1202,11 @@ namespace Babinski.Unity.Editor
                 _report.Status = "FAILED";
                 _report.ExitCode = 1;
                 _report.ErrorMessage = string.Join(" | ", failures);
-                WriteReportFile(_options.OutputDirectory, _report);
+                if (!WriteReportFile(_options.OutputDirectory, _report))
+                {
+                    Debug.LogError("[Babinski Studio CLI] Failed to persist capture_report.json for failed verification job.");
+                }
+
                 Debug.LogError($"[Babinski Studio CLI] Verification capture finished with failures: {_report.ErrorMessage}");
                 FinishAndScheduleExit(exitCode: 1);
             }
@@ -1187,7 +1215,17 @@ namespace Babinski.Unity.Editor
                 _report.Status = "PASS";
                 _report.ExitCode = 0;
                 _report.ErrorMessage = string.Empty;
-                WriteReportFile(_options.OutputDirectory, _report);
+                if (!WriteReportFile(_options.OutputDirectory, _report))
+                {
+                    _report.Status = "FAILED";
+                    _report.ExitCode = 1;
+                    _report.ErrorMessage = "Failed to write capture_report.json.";
+                    WriteReportFile(_options.OutputDirectory, _report);
+                    Debug.LogError($"[Babinski Studio CLI] Verification capture failed because capture_report.json could not be written to '{_options.OutputDirectory}'.");
+                    FinishAndScheduleExit(exitCode: 1);
+                    return;
+                }
+
                 Debug.Log($"[Babinski Studio CLI] Verification capture PASS ({_report.Shots.Count} shots written to '{Path.GetFullPath(_options.OutputDirectory)}').");
                 FinishAndScheduleExit(exitCode: 0);
             }
@@ -1205,7 +1243,10 @@ namespace Babinski.Unity.Editor
             _report.Status = "FAILED";
             _report.ExitCode = exitCode;
             _report.ErrorMessage = errorMessage;
-            WriteReportFile(_options.OutputDirectory, _report);
+            if (!WriteReportFile(_options.OutputDirectory, _report))
+            {
+                Debug.LogError("[Babinski Studio CLI] Failed to persist capture_report.json during FailJob.");
+            }
 
             Debug.LogError($"[Babinski Studio CLI] {errorMessage}");
             FinishAndScheduleExit(exitCode);
@@ -1251,7 +1292,10 @@ namespace Babinski.Unity.Editor
             report.Status = "FAILED";
             report.ExitCode = exitCode;
             report.ErrorMessage = errorMessage;
-            WriteReportFile(opts.OutputDirectory, report);
+            if (!WriteReportFile(opts.OutputDirectory, report))
+            {
+                Debug.LogError("[Babinski Studio CLI] Failed to persist capture_report.json during WriteFailureAndExitNow.");
+            }
 
             Debug.LogError($"[Babinski Studio CLI] {errorMessage}");
             ClearSessionState();
@@ -1281,11 +1325,11 @@ namespace Babinski.Unity.Editor
             };
         }
 
-        private static void WriteReportFile(string outDir, VerificationCaptureReport report)
+        private static bool WriteReportFile(string outDir, VerificationCaptureReport report)
         {
             if (string.IsNullOrWhiteSpace(outDir) || report == null)
             {
-                return;
+                return false;
             }
 
             try
@@ -1293,10 +1337,12 @@ namespace Babinski.Unity.Editor
                 Directory.CreateDirectory(outDir);
                 string reportPath = Path.Combine(outDir, "capture_report.json");
                 File.WriteAllText(reportPath, JsonUtility.ToJson(report, prettyPrint: true));
+                return true;
             }
             catch (Exception ex)
             {
                 Debug.LogError($"[Babinski Studio CLI] Failed to write capture_report.json: {ex.Message}");
+                return false;
             }
         }
 
