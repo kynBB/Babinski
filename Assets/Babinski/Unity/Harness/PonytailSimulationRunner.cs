@@ -40,6 +40,12 @@ namespace Babinski.Unity.Harness
         private const float SingleFrameStepDt = 1.0f / 60.0f;
         private const float ReferenceLengthMeters = 0.40f;
 
+        /// <summary>設計上の結び目〜毛先長レンジ下限 [m]（SI 単位系ガードと単一ソース）。</summary>
+        public const float MinLengthMeters = SiUnitScaleGuard.MinImportPonytailLengthMeters;
+
+        /// <summary>設計上の結び目〜毛先長レンジ上限 [m]（SI 単位系ガードと単一ソース）。</summary>
+        public const float MaxLengthMeters = SiUnitScaleGuard.MaxImportPonytailLengthMeters;
+
         [Header("References")]
         [SerializeField] private StandardMotionDriver _motionDriver;
         [SerializeField] private Hs2CharacterRigBinding _characterRigBinding;
@@ -52,7 +58,7 @@ namespace Babinski.Unity.Harness
         [SerializeField] private int _segmentsPerRod = 20;
 
         [Header("Hair Profile (SI Units)")]
-        [Range(0.20f, 0.65f)]
+        [Range(MinLengthMeters, MaxLengthMeters)]
         [SerializeField] private float _lengthMeters = 0.40f;
         [Range(0.03f, 0.25f)]
         [SerializeField] private float _totalMassKg = 0.090f;
@@ -127,8 +133,24 @@ namespace Babinski.Unity.Harness
             get => _lengthMeters;
             set
             {
-                float clamped = math.clamp(value, 0.20f, 0.65f);
-                if (math.abs(clamped - _lengthMeters) > 1e-5f)
+                if (_characterRigBinding != null &&
+                    _characterRigBinding.RejectSimulationOnScaleError &&
+                    !IsPonytailLengthInSiRange(value))
+                {
+                    // HS2 リグ接続時は設計レンジ外（0.25 - 0.55 m 外）や非有限値を黙ってクランプせず、SI ガード経由でエラー検知する
+                    _lengthMeters = value;
+                    if (_characterRigBinding.HasResolvedBones)
+                    {
+                        _characterRigBinding.ValidateSiScale(value);
+                    }
+
+                    _loggedScaleGuardBlock = false;
+                    LogScaleGuardBlockOnce();
+                    return;
+                }
+
+                float clamped = math.clamp(value, MinLengthMeters, MaxLengthMeters);
+                if (!math.isfinite(_lengthMeters) || math.abs(clamped - _lengthMeters) > 1e-5f)
                 {
                     _lengthMeters = clamped;
                     ApplyRuntimeProfile();
@@ -260,6 +282,7 @@ namespace Babinski.Unity.Harness
         {
             _characterRigBinding = binding;
             _hasBonePoseSnapshot = false;
+            _lastBodySdfRigPair = BodySdfRigPair.Empty;
             _loggedScaleGuardBlock = false;
             _wasBlockedByScaleGuard = false;
             _hasInitializedPose = false;
@@ -531,6 +554,17 @@ namespace Babinski.Unity.Harness
         {
             if (_characterRigBinding != null)
             {
+                // クランプ前に _lengthMeters の SI レンジ外を検知し、設計外値の隠蔽を防ぐ
+                if (_characterRigBinding.HasResolvedBones && !IsPonytailLengthInSiRange(_lengthMeters))
+                {
+                    _characterRigBinding.ValidateSiScale(_lengthMeters);
+                    if (!_characterRigBinding.IsReadyForSimulation)
+                    {
+                        LogScaleGuardBlockOnce();
+                        return false;
+                    }
+                }
+
                 bool canAttemptPonytailMeasurement =
                     _characterRigBinding.HasResolvedBones &&
                     _characterRigBinding.IsBodyScaleValid &&
@@ -613,7 +647,11 @@ namespace Babinski.Unity.Harness
                 return true;
             }
 
-            if (_solver != null && !_solver.IsDisposed && _characterRigBinding.HasResolvedBones)
+            if (_characterRigBinding.HasResolvedBones && !IsPonytailLengthInSiRange(_lengthMeters))
+            {
+                _characterRigBinding.ValidateSiScale(_lengthMeters);
+            }
+            else if (_solver != null && !_solver.IsDisposed && _characterRigBinding.HasResolvedBones)
             {
                 float measuredLength = MeasureActualPonytailLengthMeters(_solver.State);
                 _characterRigBinding.ValidateSiScale(measuredLength);
@@ -643,6 +681,17 @@ namespace Babinski.Unity.Harness
 
         private void ApplyRuntimeProfile()
         {
+            if (_characterRigBinding != null && _characterRigBinding.HasResolvedBones && !IsPonytailLengthInSiRange(_lengthMeters))
+            {
+                _characterRigBinding.ValidateSiScale(_lengthMeters);
+                if (!_characterRigBinding.IsReadyForSimulation)
+                {
+                    _loggedScaleGuardBlock = false;
+                    LogScaleGuardBlockOnce();
+                    return;
+                }
+            }
+
             if (_solver == null || _solver.IsDisposed)
             {
                 // 毛先長不正でソルバ未生成状態だった場合、長さ変更時に再実測できるよう未実測状態へ戻す
@@ -665,12 +714,17 @@ namespace Babinski.Unity.Harness
             }
         }
 
+        private static bool IsPonytailLengthInSiRange(float value)
+        {
+            return math.isfinite(value) && value >= MinLengthMeters && value <= MaxLengthMeters;
+        }
+
         private HairProfile BuildHairProfile()
         {
             HairProfile profile = HairProfile.Default;
             profile.RodCount = math.clamp(_rodCount, 1, 24);
             profile.SegmentsPerRod = math.clamp(_segmentsPerRod, 4, 32);
-            profile.LengthMeters = math.clamp(_lengthMeters, 0.20f, 0.65f);
+            profile.LengthMeters = math.clamp(_lengthMeters, MinLengthMeters, MaxLengthMeters);
 
             // design_spec_v2 §3.3: 長さ変更時はセグメント長 l と総質量 M_total を比例更新する
             float lengthRatio = _scaleMassWithLength ? (profile.LengthMeters / ReferenceLengthMeters) : 1.0f;
