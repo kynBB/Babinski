@@ -118,7 +118,8 @@ namespace Babinski.Unity.Editor
     /// - Play 突入時の Domain Reload を跨ぐ状態は UnityEditor.SessionState で保持する。
     /// - -nographics 環境は即時検知して非ゼロ終了（exit code 2）し、空白画像の偽陽性やハングを防ぐ。
     /// - BabinskiCliCaptureHook（LateUpdate order 1000）から動的描画キューが生きた同一フレーム内で
-    ///   Camera.Render() を同期実行し、完了後に非 MSAA RenderTexture への Graphics.Blit を経て ReadPixels する。
+    ///   Camera.Render() を同期実行し、完了後に MSAA 時は ResolveAntiAliasedSurface(resolveRt) で
+    ///   非 MSAA RenderTexture へ単一解決してから ReadPixels する。
     ///   これにより -batchmode（GameView 非表示）および D3D11/D3D12 の MSAA RT 直接 ReadPixels 真っ黒化を回避する。
     /// </summary>
     [InitializeOnLoad]
@@ -388,6 +389,10 @@ namespace Babinski.Unity.Editor
                     {
                         opts.MotionPreset = parsedPreset;
                     }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid -babinskiMotionPreset value '{value}'. Using default '{opts.MotionPreset}'.");
+                    }
                 }
             }
 
@@ -412,6 +417,7 @@ namespace Babinski.Unity.Editor
 
         /// <summary>
         /// 指定解像度・要求 MSAA サンプル数を GPU 対応値（4 / 2 / 1）へ正規化する。
+        /// 実 RT 生成と同じ解像度で照会し、サイズ差異によるサポート判定ズレを防ぐ。
         /// </summary>
         public static int ResolveCaptureMsaaSamples(int width, int height, int requestedMsaa)
         {
@@ -420,9 +426,9 @@ namespace Babinski.Unity.Editor
                 return 1;
             }
 
-            int clampedWidth = Mathf.Clamp(width, 1, 3840);
-            int clampedHeight = Mathf.Clamp(height, 1, 2160);
-            RenderTextureDescriptor desc = new RenderTextureDescriptor(clampedWidth, clampedHeight, RenderTextureFormat.ARGB32, 24)
+            int safeWidth = Mathf.Max(1, width);
+            int safeHeight = Mathf.Max(1, height);
+            RenderTextureDescriptor desc = new RenderTextureDescriptor(safeWidth, safeHeight, RenderTextureFormat.ARGB32, 24)
             {
                 msaaSamples = requestedMsaa,
                 sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear,
@@ -451,7 +457,7 @@ namespace Babinski.Unity.Editor
 
         /// <summary>
         /// 指定カメラを同期的に RenderTexture へ描画し、Camera.Render() 完了後に
-        /// MSAA 時は Resolve + 非 MSAA RenderTexture への Graphics.Blit を経て sRGB Texture2D へ読み戻す。
+        /// MSAA 時は ResolveAntiAliasedSurface(resolveRt) で非 MSAA RenderTexture へ単一解決してから sRGB Texture2D へ読み戻す。
         /// 呼び出し側のカメラ targetTexture / allowMSAA および RenderTexture.active は例外時も含め確実に復元する。
         /// 返却された Texture2D の破棄責務は呼び出し側にある。
         /// </summary>
@@ -514,10 +520,11 @@ namespace Babinski.Unity.Editor
                 actualMsaaSamples = captureRt.antiAliasing;
 
                 // 1. カメラへ captureRt をバインドし、Camera.Render() を完全に完了させてからターゲットを復元する
-                cam.targetTexture = captureRt;
-                cam.allowMSAA = actualMsaaSamples > 1;
+                //    setter 例外時も含め復元漏れしないよう代入を try 内へ収める
                 try
                 {
+                    cam.targetTexture = captureRt;
+                    cam.allowMSAA = actualMsaaSamples > 1;
                     cam.Render();
                 }
                 finally
@@ -527,16 +534,13 @@ namespace Babinski.Unity.Editor
                 }
 
                 // 2. D3D11/D3D12 での MSAA RT 直接 ReadPixels 真っ黒化を避けるため、
-                //    Camera.Render() 完了後に Resolve + 非 MSAA RT へ Blit してから読み戻す
+                //    Camera.Render() 完了後に同一 graphicsFormat の非 MSAA RT へ単一 Resolve する
                 RenderTexture readSource = captureRt;
                 if (actualMsaaSamples > 1)
                 {
-                    captureRt.ResolveAntiAliasedSurface();
-
-                    RenderTextureDescriptor resolveDesc = new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0)
+                    RenderTextureDescriptor resolveDesc = new RenderTextureDescriptor(width, height, captureRt.graphicsFormat, 0)
                     {
                         msaaSamples = 1,
-                        sRGB = useSrgb,
                         useMipMap = false,
                         autoGenerateMips = false
                     };
@@ -546,11 +550,11 @@ namespace Babinski.Unity.Editor
                     };
                     if (!resolveRt.Create())
                     {
-                        throw new InvalidOperationException($"Failed to create resolve RenderTexture ({width}x{height}, msaa=1, sRGB={useSrgb}).");
+                        throw new InvalidOperationException($"Failed to create resolve RenderTexture ({width}x{height}, msaa=1, format={captureRt.graphicsFormat}).");
                     }
 
                     RenderTexture.active = null;
-                    Graphics.Blit(captureRt, resolveRt);
+                    captureRt.ResolveAntiAliasedSurface(resolveRt);
                     readSource = resolveRt;
                 }
 
@@ -811,40 +815,45 @@ namespace Babinski.Unity.Editor
                 }
             }
 
-            if (state == PlayModeStateChange.ExitingPlayMode && SessionState.GetBool(KeyActive, false) && _phase != CapturePhase.Finishing)
+            if (state == PlayModeStateChange.ExitingPlayMode)
             {
+                // Play Mode 終了時はフェーズを問わずグローバルシルエットフラグと撮影リソースを確実に解放する
                 ReleaseCaptureResources();
                 BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
-                RestoreRunInBackground();
 
-                if (_exitOnComplete)
+                if (SessionState.GetBool(KeyActive, false) && _phase != CapturePhase.Finishing)
                 {
-                    // バッチ実行中に予期せず Play Mode が終了した場合は、レポートを保存して EditMode 復帰後に exitCode=1 で終了する
-                    if (_report == null)
+                    RestoreRunInBackground();
+
+                    if (_exitOnComplete)
                     {
-                        _report = CreateInitialReport(_options);
+                        // バッチ実行中に予期せず Play Mode が終了した場合は、レポートを保存して EditMode 復帰後に exitCode=1 で終了する
+                        if (_report == null)
+                        {
+                            _report = CreateInitialReport(_options);
+                        }
+
+                        _report.Status = "FAILED";
+                        _report.ExitCode = 1;
+                        _report.ErrorMessage = $"Play Mode exited unexpectedly before the capture job completed (phase: {_phase}).";
+                        WriteReportFile(_options.OutputDirectory, _report);
+
+                        SessionState.SetBool(KeyActive, false);
+                        SessionState.SetBool(KeyHasPendingBatchExit, true);
+                        SessionState.SetInt(KeyPendingBatchExitCode, 1);
+                        SessionState.SetString(KeyExitRequestedUtcTicks, DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture));
+                        _phase = CapturePhase.Idle;
+                    }
+                    else
+                    {
+                        // ユーザー手動停止など予期せぬ Play Mode 終了時はクリーン中断して SessionState を消す
+                        ClearSessionState();
+                        UnregisterEditorHooks();
+                        _phase = CapturePhase.Idle;
                     }
 
-                    _report.Status = "FAILED";
-                    _report.ExitCode = 1;
-                    _report.ErrorMessage = $"Play Mode exited unexpectedly before the capture job completed (phase: {_phase}).";
-                    WriteReportFile(_options.OutputDirectory, _report);
-
-                    SessionState.SetBool(KeyActive, false);
-                    SessionState.SetBool(KeyHasPendingBatchExit, true);
-                    SessionState.SetInt(KeyPendingBatchExitCode, 1);
-                    SessionState.SetString(KeyExitRequestedUtcTicks, DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture));
-                    _phase = CapturePhase.Idle;
+                    Debug.LogWarning("[Babinski Studio CLI] Capture job aborted because Play Mode exited early.");
                 }
-                else
-                {
-                    // ユーザー手動停止など予期せぬ Play Mode 終了時はクリーン中断して SessionState を消す
-                    ClearSessionState();
-                    UnregisterEditorHooks();
-                    _phase = CapturePhase.Idle;
-                }
-
-                Debug.LogWarning("[Babinski Studio CLI] Capture job aborted because Play Mode exited early.");
             }
         }
 
@@ -953,8 +962,6 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
-            EnsureCaptureHookAttached();
-
             if (_hud != null)
             {
                 _hud.ShowControls = _options.ShowHud;
@@ -989,7 +996,7 @@ namespace Babinski.Unity.Editor
         {
             if (_captureHook != null)
             {
-                _captureHook.OnLateUpdateCallback = OnHookLateUpdate;
+                _captureHook.SetCallback(OnHookLateUpdate);
                 return;
             }
 
@@ -998,7 +1005,7 @@ namespace Babinski.Unity.Editor
                 hideFlags = HideFlags.HideAndDontSave
             };
             _captureHook = hookGo.AddComponent<BabinskiCliCaptureHook>();
-            _captureHook.OnLateUpdateCallback = OnHookLateUpdate;
+            _captureHook.SetCallback(OnHookLateUpdate);
         }
 
         private static void StepSettlingIdle()
@@ -1147,10 +1154,9 @@ namespace Babinski.Unity.Editor
 
             if (_captureCompletedThisShot)
             {
+                // per-shot でフックと撮影状態を明示解放し、次ショットへの残留を防ぐ
+                ReleaseCaptureResources();
                 _shotModeApplied = false;
-                _captureArmed = false;
-                _pendingHookCapture = false;
-                _retryWithNonMsaaRequested = false;
                 _currentShotIndex++;
                 return;
             }
@@ -1159,19 +1165,21 @@ namespace Babinski.Unity.Editor
             if (Time.frameCount >= _captureArmedFrame + RenderCallbackTimeoutFrames)
             {
                 _pendingHookCapture = false;
-                int requestedMsaa = _retryWithNonMsaaRequested ? 1 : 4;
-                string fallbackPath = _retryWithNonMsaaRequested
+                bool alreadyRetryingNonMsaa = _retryWithNonMsaaRequested;
+                int requestedMsaa = alreadyRetryingNonMsaa ? 1 : 4;
+                string fallbackPath = alreadyRetryingNonMsaa
                     ? "EditorUpdateFallback_1xMsaaRetry"
                     : "EditorUpdateFallback";
 
                 ExecuteSynchronizedShotCapture(
                     requestedMsaa,
                     usedFallback: true,
-                    usedNonMsaaRetry: _retryWithNonMsaaRequested,
+                    usedNonMsaaRetry: alreadyRetryingNonMsaa,
                     capturePath: fallbackPath,
-                    allowImmediateNonMsaaRetry: !_retryWithNonMsaaRequested);
+                    allowImmediateNonMsaaRetry: !alreadyRetryingNonMsaa);
 
-                if (!_captureCompletedThisShot && _retryWithNonMsaaRequested)
+                // 初回 MSAA フォールバックが flat で 1x リトライを要求した場合のみ 1 回だけ追加実行する（二重 1x 実行しない）
+                if (!_captureCompletedThisShot && !alreadyRetryingNonMsaa && _retryWithNonMsaaRequested)
                 {
                     ExecuteSynchronizedShotCapture(
                         requestedMsaa: 1,
@@ -1181,10 +1189,16 @@ namespace Babinski.Unity.Editor
                         allowImmediateNonMsaaRetry: false);
                 }
 
+                bool completed = _captureCompletedThisShot;
+                ReleaseCaptureResources();
                 _shotModeApplied = false;
-                _captureArmed = false;
-                _pendingHookCapture = false;
-                _retryWithNonMsaaRequested = false;
+
+                if (!completed)
+                {
+                    FailJob(exitCode: 1, $"Fallback capture failed to complete shot '{spec.ShotId}'.");
+                    return;
+                }
+
                 _currentShotIndex++;
             }
         }
@@ -1282,6 +1296,7 @@ namespace Babinski.Unity.Editor
 
         private static void ArmCameraCapture(ShotSpec spec)
         {
+            ReleaseCaptureResources();
             EnsureCaptureHookAttached();
 
             _activeShotSpec = spec;
@@ -1300,6 +1315,7 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
+            string shotLabel = string.IsNullOrEmpty(_activeShotSpec.ShotId) ? "unknown" : _activeShotSpec.ShotId;
             try
             {
                 _pendingHookCapture = false;
@@ -1316,7 +1332,7 @@ namespace Babinski.Unity.Editor
             }
             catch (Exception ex)
             {
-                FailJob(exitCode: 1, $"Unhandled exception during LateUpdate capture ({_activeShotSpec.ShotId}): {ex}");
+                FailJob(exitCode: 1, $"Unhandled exception during LateUpdate capture ({shotLabel}): {ex}");
             }
         }
 
@@ -1425,7 +1441,7 @@ namespace Babinski.Unity.Editor
 
             if (_captureHook != null)
             {
-                _captureHook.OnLateUpdateCallback = null;
+                _captureHook.ClearCallback();
                 if (_captureHook.gameObject != null)
                 {
                     UnityEngine.Object.DestroyImmediate(_captureHook.gameObject);
@@ -1451,10 +1467,15 @@ namespace Babinski.Unity.Editor
                 _report.GpuStrandOutputValid = _strandExpand.HasValidOutput;
             }
 
-            // シルエットフラグを必ずオフへ戻してから終了
+            // シルエットフラグおよびベース髪表示状態を必ず既定へ戻してから終了
             if (_hairRenderer != null)
             {
                 _hairRenderer.SilhouetteMode = false;
+            }
+
+            if (_baseHair != null)
+            {
+                _baseHair.EnableBaseHair = true;
             }
 
             BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
@@ -1465,15 +1486,20 @@ namespace Babinski.Unity.Editor
                 failures.Add("Simulation KPI reported non-finite state.");
             }
 
-            int expectedShotCount = StaticShots.Length + MotionShots.Length;
-            if (_report.Shots.Count < expectedShotCount)
-            {
-                failures.Add($"Captured shot count ({_report.Shots.Count}) is less than expected ({expectedShotCount}).");
-            }
+            // 期待する全 5 ShotId の過不足・重複を厳密検査する
+            HashSet<string> expectedIds = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < StaticShots.Length; i++) expectedIds.Add(StaticShots[i].ShotId);
+            for (int i = 0; i < MotionShots.Length; i++) expectedIds.Add(MotionShots[i].ShotId);
 
+            HashSet<string> seenIds = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < _report.Shots.Count; i++)
             {
                 CapturedShotReport shot = _report.Shots[i];
+                if (!seenIds.Add(shot.ShotId))
+                {
+                    failures.Add($"Duplicate shot entry recorded for '{shot.ShotId}'.");
+                }
+
                 if (shot.Captured && !string.IsNullOrEmpty(shot.Warning))
                 {
                     failures.Add(shot.Warning);
@@ -1481,6 +1507,14 @@ namespace Babinski.Unity.Editor
                 else if (!shot.Captured && !shot.Skipped)
                 {
                     failures.Add($"Shot '{shot.ShotId}' was neither captured nor skipped.");
+                }
+            }
+
+            foreach (string expectedId in expectedIds)
+            {
+                if (!seenIds.Contains(expectedId))
+                {
+                    failures.Add($"Expected shot '{expectedId}' is missing from capture_report.json.");
                 }
             }
 
@@ -1521,6 +1555,11 @@ namespace Babinski.Unity.Editor
         private static void FailJob(int exitCode, string errorMessage)
         {
             ReleaseCaptureResources();
+            if (_hairRenderer != null)
+            {
+                _hairRenderer.SilhouetteMode = false;
+            }
+
             BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
 
             if (_report == null)

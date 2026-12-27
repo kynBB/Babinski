@@ -179,8 +179,18 @@ namespace Babinski.Unity.Tests
         {
             Assert.AreEqual(1, BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 1));
             Assert.AreEqual(1, BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 0));
-            int msaa4 = BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 4);
-            Assert.IsTrue(msaa4 == 1 || msaa4 == 2 || msaa4 == 4, $"Unexpected resolved MSAA sample count: {msaa4}");
+
+            RenderTextureDescriptor probeDesc = new RenderTextureDescriptor(128, 72, RenderTextureFormat.ARGB32, 24)
+            {
+                msaaSamples = 4,
+                sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear,
+                useMipMap = false,
+                autoGenerateMips = false
+            };
+            int hwSupported = SystemInfo.GetRenderTextureSupportedMSAASampleCount(probeDesc);
+            int expected4x = hwSupported >= 4 ? 4 : (hwSupported >= 2 ? 2 : 1);
+            int resolved4x = BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 4);
+            Assert.AreEqual(expected4x, resolved4x, $"ResolveCaptureMsaaSamples(4) must match hardware capability (supported={hwSupported}).");
 
             string rpDesc = BabinskiStudioCli.DescribeActiveRenderPipeline(out bool isSrp);
             Assert.IsNotEmpty(rpDesc);
@@ -209,7 +219,7 @@ namespace Babinski.Unity.Tests
         }
 
         [Test]
-        public void CaptureCameraToTexture2D_MsaaAndNonMsaaBlit_CapturesWhiteClearAndBlackGeometryWithoutFlatBlack()
+        public void CaptureCameraToTexture2D_MsaaAndNonMsaaResolve_CapturesWhiteClearAndBlackGeometryWithoutFlatBlack()
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
             {
@@ -253,9 +263,16 @@ namespace Babinski.Unity.Tests
                 if (blackMat.HasProperty("_BaseColor")) blackMat.SetColor("_BaseColor", Color.black);
                 quadGo.GetComponent<Renderer>().sharedMaterial = blackMat;
 
-                // 1. 4x MSAA 要求（Camera.Render 完了後の Resolve + 非 MSAA Blit 経由読み戻し）
+                // 1. MSAA 経路の直接検証（GPU が 4x/2x MSAA 対応なら実際に >1x MSAA Resolve 経路を通過したことを厳格 assert）
+                int expectedMsaa = BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 4);
                 tex4x = BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, 72, requestedMsaa: 4, out int actual4x);
                 Assert.IsNotNull(tex4x);
+                Assert.AreEqual(expectedMsaa, actual4x, $"CaptureCameraToTexture2D must execute with expected MSAA sample count ({expectedMsaa}x).");
+                if (expectedMsaa > 1)
+                {
+                    Assert.Greater(actual4x, 1, "Hardware supports MSAA; capture must actually exercise the MSAA resolve path.");
+                }
+
                 Assert.AreEqual(128, tex4x.width);
                 Assert.AreEqual(72, tex4x.height);
                 Assert.IsNull(cam.targetTexture, "Camera.targetTexture must be restored after capture.");
@@ -263,7 +280,7 @@ namespace Babinski.Unity.Tests
                 Assert.AreEqual(prevActive, RenderTexture.active, "RenderTexture.active must be restored after capture.");
 
                 PixelAnalysisResult analysis4x = BabinskiStudioCli.AnalyzeCapturedPixels(tex4x.GetPixels32());
-                Assert.IsFalse(analysis4x.IsFlatImage, $"4x MSAA ({actual4x}x) capture must not be flat/blank (luma {analysis4x.MinLuminance:F3}..{analysis4x.MaxLuminance:F3}).");
+                Assert.IsFalse(analysis4x.IsFlatImage, $"MSAA ({actual4x}x) capture must not be flat/blank (luma {analysis4x.MinLuminance:F3}..{analysis4x.MaxLuminance:F3}).");
                 Assert.Greater(analysis4x.MaxLuminance, 0.90f, "White clear background must read back bright (not black 0.0).");
                 Assert.Greater(analysis4x.BrightPixelRatio, 0.30f, $"Expected white background ratio > 30%, got {analysis4x.BrightPixelRatio:P2}.");
                 Assert.Greater(analysis4x.DarkPixelRatio, 0.05f, $"Expected black quad foreground ratio > 5%, got {analysis4x.DarkPixelRatio:P2}.");
@@ -284,6 +301,7 @@ namespace Babinski.Unity.Tests
             }
             finally
             {
+                RenderTexture.active = prevActive;
                 if (tex4x != null) UnityEngine.Object.DestroyImmediate(tex4x);
                 if (tex1x != null) UnityEngine.Object.DestroyImmediate(tex1x);
                 if (blackMat != null) UnityEngine.Object.DestroyImmediate(blackMat);

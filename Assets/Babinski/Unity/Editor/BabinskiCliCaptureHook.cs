@@ -8,20 +8,53 @@ namespace Babinski.Unity.Editor
     /// HairTie=228 / HairRenderer=230 / Visualizer=250）の LateUpdate 完了直後に同期コールバックを発火するフック。
     /// -batchmode で GameView の自動カメラ描画が走らない環境でも、同一フレームの動的描画キュー
     /// （Graphics.RenderPrimitives / RenderMesh / DrawMesh）が生きた状態で Camera.Render() を実行する。
+    /// 単一コールバック所有・再入防止・例外時ワンショット解除により毎フレーム再発を防ぐ。
     /// </summary>
     [DefaultExecutionOrder(1000)]
     public sealed class BabinskiCliCaptureHook : MonoBehaviour
     {
-        public Action OnLateUpdateCallback;
+        private Action _callback;
+        private bool _isInvoking;
+
+        public void SetCallback(Action callback)
+        {
+            _callback = callback;
+        }
+
+        public void ClearCallback()
+        {
+            _callback = null;
+        }
 
         private void LateUpdate()
         {
-            OnLateUpdateCallback?.Invoke();
+            if (_isInvoking || _callback == null)
+            {
+                return;
+            }
+
+            Action cb = _callback;
+            _isInvoking = true;
+            try
+            {
+                cb.Invoke();
+            }
+            catch (Exception ex)
+            {
+                // 未捕捉例外が次フレーム以降も毎フレーム再発するのを防ぐためコールバックを解除して記録する
+                _callback = null;
+                Debug.LogException(ex, this);
+            }
+            finally
+            {
+                _isInvoking = false;
+            }
         }
 
         private void OnDestroy()
         {
-            OnLateUpdateCallback = null;
+            _callback = null;
+            _isInvoking = false;
         }
     }
 }
