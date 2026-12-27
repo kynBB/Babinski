@@ -3,35 +3,35 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Config
 {
     /// <summary>
-    /// XPBD + Cosserat Rod ソルバの数値設定および外力係数（SI 単位系）。
+    /// XPBD + Cosserat Rod ソルバの数値・減衰・空気抵抗・摩擦パラメータ（SI 単位系）。
     /// </summary>
     public struct SolverConfig
     {
         /// <summary>固定サブステップ刻み幅 dt [s]（既定: 1/960 s）。</summary>
         public float FixedSubstepDt;
 
-        /// <summary>1フレームあたりの最大サブステップ回数（spiral of death 防止）。</summary>
+        /// <summary>1フレームあたりの最大サブステップ数（スパイク時の発散防止）。</summary>
         public int MaxSubstepsPerFrame;
 
-        /// <summary>1サブステップあたりの XPBD 制約射影反復回数（既定: 2）。</summary>
+        /// <summary>1サブステップ内の制約射影反復回数（既定: 2）。</summary>
         public int ConstraintIterations;
 
-        /// <summary>重力加速度ベクトル [m/s^2]（既定: (0, -9.81, 0)）。</summary>
+        /// <summary>重力加速度 [m/s^2]（既定: (0, -9.81, 0)）。</summary>
         public float3 Gravity;
 
-        /// <summary>根元固定端（Clamped Cantilever）姿勢拘束のコンプライアンス。</summary>
+        /// <summary>根元固定端クォータニオン拘束の極小コンプライアンス。</summary>
         public float RootOrientationCompliance;
 
-        /// <summary>Bend-Twist / Root Orientation 制約内粘性減衰（Kelvin-Voigt）係数 beta_bt [s]。</summary>
+        /// <summary>Bend-Twist 制約内粘性減衰比 beta_bt [s]（既定: 0.004 s）。</summary>
         public float ConstraintDampingBeta;
 
-        // 異方性二次空気抵抗係数（法線方向は接線方向の約 8 倍）
+        /// <summary>異方性空気抵抗（単位質量あたり：低速線形 [1/s]・高速二次 [1/m]）。</summary>
         public float DragLinearNormal;
         public float DragLinearTangent;
         public float DragQuadNormal;
         public float DragQuadTangent;
 
-        // 衝突・クーロン摩擦・ロッド間体積保存パラメータ（Issue #5 で使用）
+        /// <summary>ボディ SDF に対する静止／動クーロン摩擦係数。</summary>
         public float BodyStaticFriction;
         public float BodyDynamicFriction;
 
@@ -50,7 +50,7 @@ namespace Babinski.Physics.Config
         /// <summary>ガイドロッド間ソフト体積保存反発のコンプライアンス。</summary>
         public float RodRepulsionCompliance;
 
-        // 数値発散ガード（安全上限クランプ）
+        /// <summary>異常発散防止用の速度・角速度上限クランプ [m/s], [rad/s]。</summary>
         public float MaxLinearSpeed;
         public float MaxAngularSpeed;
 
@@ -61,7 +61,7 @@ namespace Babinski.Physics.Config
             ConstraintIterations = 2,
             Gravity = new float3(0.0f, -9.81f, 0.0f),
             RootOrientationCompliance = 1.0e-5f,
-            ConstraintDampingBeta = 1.5e-4f,
+            ConstraintDampingBeta = 0.004f,
             DragLinearNormal = 0.45f,
             DragLinearTangent = 0.06f,
             DragQuadNormal = 0.80f,
