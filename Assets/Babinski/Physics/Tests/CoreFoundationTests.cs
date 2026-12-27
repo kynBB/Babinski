@@ -331,12 +331,14 @@ namespace Babinski.Physics.Tests
             HairProfile profile = HairProfile.Default;
             profile.RodCount = 3;
             profile.SegmentsPerRod = 7;
+            // 外力ゼロ＋ロッド間反発無効（半径 0）にすることで、制約違反ゼロの 1 サブステップ後に全 λ == 0 を厳密検証する
+            profile.RootRadiusMeters = 0.0f;
+            profile.MidRadiusMeters = 0.0f;
+            profile.TipRadiusMeters = 0.0f;
 
             int expectedNodes = profile.RodCount * (profile.SegmentsPerRod + 1);
             int expectedSegments = profile.RodCount * profile.SegmentsPerRod;
 
-            // 外力ゼロ（無重力・無風・無接触）の静止ソルバを使い、StepSubsteps 冒頭で旧 λ が確実にゼロクリアされた後に
-            // 残留せず 0 のままであることを厳密検証する（重力有効時は実 λ ≠ 0 が正常）
             SolverConfig zeroGravityConfig = SolverConfig.Default;
             zeroGravityConfig.Gravity = float3.zero;
             using var solver = new PonytailSolver(profile, zeroGravityConfig, TieFrame.Identity, Allocator.Temp);
@@ -397,7 +399,7 @@ namespace Babinski.Physics.Tests
                 Assert.AreEqual(0.0f, state.LambdaGrabPin[p], 1e-7f);
             }
 
-            // 2. 再度非ゼロ値を書き込んでから無重力 StepSubsteps(1) を実行し、サブステップ開始時クリアを検証
+            // 2. 再度非ゼロ値を書き込んでから無重力・無反発 StepSubsteps(1) を実行し、サブステップ開始時クリアを検証
             for (int j = 0; j < expectedSegments; j++)
             {
                 state.LambdaStretchShear[j] = new float3(1.5f, -2.5f, 3.5f);
