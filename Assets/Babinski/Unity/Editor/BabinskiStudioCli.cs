@@ -929,6 +929,11 @@ namespace Babinski.Unity.Editor
                 _syncRetryRequested = false;
                 _captureUsedFallback = true;
                 _isRetryReadback = true;
+                // ReadRenderTextureAndSave の finally で復元されたターゲットを再バインドする
+                if (_captureCamera != null && _captureRt != null)
+                {
+                    _captureCamera.targetTexture = _captureRt;
+                }
                 _captureCamera.Render();
                 if (!_captureCompletedThisShot)
                 {
