@@ -58,7 +58,7 @@ namespace Babinski.Physics.Data
 
         // ボディ SDF サブステップ内累積垂直押し出し・摩擦補正履歴（長さ: TotalNodeCount、毎サブステップ 0 クリア）
         public NativeArray<float> BodyAccumulatedPushout;
-        public NativeArray<float> BodyAccumulatedFrictionApplied;
+        public NativeArray<float3> BodyAccumulatedFrictionApplied;
         public NativeArray<float3> BodyLastContactNormal;
         public NativeArray<float3> BodyLastContactDisplacement;
 
@@ -105,7 +105,7 @@ namespace Babinski.Physics.Data
             LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
             BodyAccumulatedPushout = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            BodyAccumulatedFrictionApplied = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            BodyAccumulatedFrictionApplied = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             BodyLastContactNormal = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             BodyLastContactDisplacement = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
 
@@ -320,9 +320,10 @@ namespace Babinski.Physics.Data
             for (int i = 0; i < TotalNodeCount; i++)
             {
                 BodyAccumulatedPushout[i] = 0.0f;
-                BodyAccumulatedFrictionApplied[i] = 0.0f;
+                BodyAccumulatedFrictionApplied[i] = float3.zero;
                 BodyLastContactNormal[i] = float3.zero;
                 BodyLastContactDisplacement[i] = float3.zero;
+                SpatialHashContactCounts[i] = 0;
             }
         }
 

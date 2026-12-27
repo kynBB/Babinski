@@ -19,6 +19,8 @@ namespace Babinski.Physics.Constraints
         private const float DenomEpsilon = 1.0e-20f;
         private const float DistanceDegenerateSq = 1.0e-12f;
         private const float StrictDistanceToleranceRatio = 1.0e-6f;
+        private const float ParallelNormalToleranceSq = 1.0e-8f;
+        private const int MaxSdfGuardIterations = 4;
 
         /// <summary>
         /// Stretch-Shear 制約を Root-to-Tip 一方向 Gauss-Seidel（コンプライアンス 0）で射影する。
@@ -300,21 +302,26 @@ namespace Babinski.Physics.Constraints
                 float distSq = math.lengthsq(delta);
 
                 float3 xBNew;
+                bool modified = false;
                 if (distSq > DistanceDegenerateSq)
                 {
                     float dist = math.sqrt(distSq);
                     if (math.abs(dist - segmentLength) <= tol)
                     {
-                        continue;
+                        xBNew = xB;
                     }
-
-                    xBNew = xA + delta * (segmentLength / dist);
+                    else
+                    {
+                        xBNew = xA + delta * (segmentLength / dist);
+                        modified = true;
+                    }
                 }
                 else
                 {
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
                     float3 d3 = CosseratMath.Director3(state.Orientations[segIdx]);
                     xBNew = xA + d3 * segmentLength;
+                    modified = true;
                 }
 
                 if (hasSdf)
@@ -323,56 +330,102 @@ namespace Babinski.Physics.Constraints
                     float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, xBNew);
                     if (math.isfinite(d) && d < contactMargin)
                     {
-                        SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, xBNew);
-                        float pen = contactMargin - sample.Distance;
-                        if (pen > 0.0f && math.isfinite(pen))
+                        modified = true;
+
+                        // 球面 |xB - xA| = l 上で SDF 外向き法線成分を pen だけ厳密に増やす閉形式射影を最大 MaxSdfGuardIterations 回反復する。
+                        // 法線とセグメント方向がほぼ平行・反平行でも c' = c + pen / l の球面角により一次で確実に SDF 距離を増やす。
+                        for (int guardIter = 0; guardIter < MaxSdfGuardIterations; guardIter++)
                         {
-                            float3 pushed = xBNew + sample.Normal * pen;
-                            float3 pDelta = pushed - xA;
-                            float pDistSq = math.lengthsq(pDelta);
-                            if (pDistSq > DistanceDegenerateSq)
+                            SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, xBNew);
+                            float pen = contactMargin - sample.Distance;
+                            if (pen <= 0.0f || !math.isfinite(pen))
                             {
-                                float pDist = math.sqrt(pDistSq);
-                                float3 dir = pDelta / pDist;
-                                xBNew = xA + dir * segmentLength;
+                                break;
+                            }
 
-                                // 再正規化後もわずかに内側へ食い込む場合は、球面接線に沿って外向き法線成分へ逃がす
-                                float d2 = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, xBNew);
-                                if (math.isfinite(d2) && d2 < contactMargin)
-                                {
-                                    float3 tangentOut = sample.Normal - math.dot(sample.Normal, dir) * dir;
-                                    if (math.lengthsq(tangentOut) < 1.0e-8f)
-                                    {
-                                        float3 refAxis = math.abs(sample.Normal.y) < 0.9f
-                                            ? new float3(0.0f, 1.0f, 0.0f)
-                                            : new float3(1.0f, 0.0f, 0.0f);
-                                        tangentOut = math.cross(sample.Normal, refAxis);
-                                    }
+                            float3 n = math.normalizesafe(sample.Normal, new float3(0.0f, 1.0f, 0.0f));
+                            float3 curDelta = xBNew - xA;
+                            float curDistSq = math.lengthsq(curDelta);
+                            float3 u = curDistSq > DistanceDegenerateSq
+                                ? curDelta / math.sqrt(curDistSq)
+                                : n;
 
-                                    tangentOut = math.normalize(tangentOut);
-                                    float pen2 = contactMargin - d2;
-                                    float3 lifted = xBNew + tangentOut * pen2;
-                                    float3 lDelta = lifted - xA;
-                                    float lDistSq = math.lengthsq(lDelta);
-                                    if (lDistSq > DistanceDegenerateSq)
-                                    {
-                                        xBNew = xA + lDelta * (segmentLength / math.sqrt(lDistSq));
-                                    }
-                                }
+                            float c = math.dot(u, n);
+                            float cTarget = c + pen / segmentLength;
+
+                            if (cTarget >= 1.0f)
+                            {
+                                // 球面上で法線方向へ最も離れた極点へ移動し、次反復で新法線を再評価する
+                                xBNew = xA + n * segmentLength;
                             }
                             else
                             {
-                                float3 refAxis = math.abs(sample.Normal.y) < 0.9f
-                                    ? new float3(0.0f, 1.0f, 0.0f)
-                                    : new float3(1.0f, 0.0f, 0.0f);
-                                float3 tangent = math.normalize(math.cross(sample.Normal, refAxis));
-                                xBNew = xA + tangent * segmentLength;
+                                float3 perp = u - c * n;
+                                float perpSq = math.lengthsq(perp);
+                                float3 tAxis;
+                                if (perpSq > ParallelNormalToleranceSq)
+                                {
+                                    tAxis = perp / math.sqrt(perpSq);
+                                }
+                                else
+                                {
+                                    float3 origPerp = delta - math.dot(delta, n) * n;
+                                    float origPerpSq = math.lengthsq(origPerp);
+                                    if (origPerpSq > ParallelNormalToleranceSq)
+                                    {
+                                        tAxis = origPerp / math.sqrt(origPerpSq);
+                                    }
+                                    else
+                                    {
+                                        int segIdx = state.GetSegmentIndex(rodIndex, j);
+                                        float3 d3 = CosseratMath.Director3(state.Orientations[segIdx]);
+                                        float3 d3Perp = d3 - math.dot(d3, n) * n;
+                                        float d3PerpSq = math.lengthsq(d3Perp);
+                                        if (d3PerpSq > ParallelNormalToleranceSq)
+                                        {
+                                            tAxis = d3Perp / math.sqrt(d3PerpSq);
+                                        }
+                                        else
+                                        {
+                                            float3 refAxis = math.abs(n.y) < 0.9f
+                                                ? new float3(0.0f, 1.0f, 0.0f)
+                                                : new float3(1.0f, 0.0f, 0.0f);
+                                            tAxis = math.normalize(math.cross(n, refAxis));
+                                        }
+                                    }
+                                }
+
+                                float sinTerm = math.sqrt(math.max(0.0f, 1.0f - cTarget * cTarget));
+                                float3 dirNew = math.normalize(cTarget * n + sinTerm * tAxis);
+                                xBNew = xA + dirNew * segmentLength;
+                            }
+
+                            float dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, xBNew);
+                            if (!math.isfinite(dCheck) || dCheck >= contactMargin)
+                            {
+                                break;
+                            }
+                        }
+
+                        // 最終 EvaluateDistance 再チェック: 球面上に非貫通解が存在しない退化配置（例: xA 自体が深く SDF 内）でも
+                        // 非貫通を安全側で必ず保証する
+                        float dFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, xBNew);
+                        if (math.isfinite(dFinal) && dFinal < contactMargin)
+                        {
+                            SdfSample finalSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, xBNew);
+                            float finalPen = contactMargin - finalSample.Distance;
+                            if (finalPen > 0.0f && math.isfinite(finalPen))
+                            {
+                                xBNew += finalSample.Normal * finalPen;
                             }
                         }
                     }
                 }
 
-                state.Positions[nodeB] = xBNew;
+                if (modified)
+                {
+                    state.Positions[nodeB] = xBNew;
+                }
             }
         }
     }
