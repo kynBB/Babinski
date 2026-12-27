@@ -13,6 +13,8 @@ namespace Babinski.Physics.Diagnostics
     public struct KymographWaveAnalysis
     {
         public bool IsValid;
+
+        /// <summary>入力スナップショットの全サンプル値が有限（NaN / Inf なし）であったか（出力各指標の有限性は個別に math.isfinite で確認すること）。</summary>
         public bool AllFinite;
 
         /// <summary>伝播追跡の開始弧長インデックス（根元または最初の有意振幅スライス）。</summary>
@@ -87,6 +89,7 @@ namespace Babinski.Physics.Diagnostics
         private const float MinCorrelationForFit = 0.40f;
         private const float MinAmplitudeFloorMeters = 1.0e-6f;
         private const float DefaultMaxLagSeconds = 0.40f;
+        private const int MinCorrelationOverlapSamples = 8;
 
         /// <summary>
         /// キモグラフ・スナップショットから波動伝播速度・伝播遅延・毛先減衰時間・基本周期を解析する。
@@ -160,7 +163,7 @@ namespace Babinski.Physics.Diagnostics
 
             if (resolvedRootIndex < 0 || resolvedRootIndex >= tipIndex)
             {
-                result.IsValid = true;
+                result.IsValid = rootArcIndex < 0;
                 return result;
             }
 
@@ -371,6 +374,7 @@ namespace Babinski.Physics.Diagnostics
 
         /// <summary>
         /// 平均除去・正規化相互相関の最大ピークへ放物線 3 点サブサンプル補間を適用して伝播ラグ [s] を求める。
+        /// 短い時系列で 2 点オーバーラップによる ±1 偽陽性相関を防ぐため、最低オーバーラップ点数を強制する。
         /// </summary>
         private static float EstimateSubsampleCrossCorrelationLagSeconds(
             float[] rootSignal,
@@ -381,14 +385,15 @@ namespace Babinski.Physics.Diagnostics
         {
             peakCorrelation = float.NaN;
             if (rootSignal == null || targetSignal == null || rootSignal.Length != targetSignal.Length ||
-                rootSignal.Length < 4 || sampleDt <= 0.0f || !math.isfinite(sampleDt))
+                rootSignal.Length < MinCorrelationOverlapSamples || sampleDt <= 0.0f || !math.isfinite(sampleDt))
             {
                 return float.NaN;
             }
 
             int n = rootSignal.Length;
+            int hardMaxLag = n - MinCorrelationOverlapSamples;
             double maxLagRaw = math.isfinite(maxLagSeconds) ? math.max(0.0, (double)maxLagSeconds) / sampleDt : 0.0;
-            int maxLagSamples = maxLagRaw >= (n - 2) ? (n - 2) : math.clamp((int)math.round(maxLagRaw), 0, n - 2);
+            int maxLagSamples = maxLagRaw >= hardMaxLag ? hardMaxLag : math.clamp((int)math.round(maxLagRaw), 0, hardMaxLag);
             double[] corrs = new double[maxLagSamples + 1];
 
             double bestCorr = double.NegativeInfinity;
@@ -434,7 +439,7 @@ namespace Babinski.Physics.Diagnostics
         private static double ComputeNormalizedCorrelationAtLag(float[] rootSignal, float[] targetSignal, int lag)
         {
             int count = rootSignal.Length - lag;
-            if (count < 2)
+            if (count < MinCorrelationOverlapSamples)
             {
                 return double.NaN;
             }

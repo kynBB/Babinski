@@ -84,6 +84,7 @@ namespace Babinski.Physics.Diagnostics
             Width > 0 &&
             Height > 0 &&
             Rgba32Pixels != null &&
+            (long)Width * Height <= int.MaxValue / 4 &&
             Rgba32Pixels.Length == Width * Height * 4;
 
         public KymographHeatmapImage(int width, int height, float effectiveScaleMeters, byte[] rgba32Pixels)
@@ -176,6 +177,11 @@ namespace Babinski.Physics.Diagnostics
 
             KymographHeatmapOptions opts = rawOptions.Sanitized();
             float autoMax = snapshot.ComputeMaxAbsDisplacement();
+            if (!math.isfinite(autoMax))
+            {
+                autoMax = 0.0f;
+            }
+
             effectiveScaleMeters = opts.MaxAbsDisplacementMeters > 0.0f
                 ? opts.MaxAbsDisplacementMeters
                 : math.max(MinAutoScaleMeters, autoMax);
@@ -243,7 +249,7 @@ namespace Babinski.Physics.Diagnostics
                 case KymographColormap.CyanBlackOrange:
                 {
                     float3 negColor = new float3(0.10f, 0.85f, 0.95f);
-                    float3 zeroColor = new float3(0.06f, 0.07f, 0.09f);
+                    float3 zeroColor = new float3(0.0f, 0.0f, 0.0f);
                     float3 posColor = new float3(1.0f, 0.55f, 0.10f);
                     rgb = v < 0.0f
                         ? math.lerp(zeroColor, negColor, -v)
@@ -276,15 +282,14 @@ namespace Babinski.Physics.Diagnostics
                 throw new ArgumentOutOfRangeException(width <= 0 ? nameof(width) : nameof(height), "Image dimensions must be positive.");
             }
 
-            long pixelCountLong = (long)width * height;
-            long requiredRgbaLong = pixelCountLong * 4L;
-            if (pixelCountLong <= 0 || requiredRgbaLong > int.MaxValue)
+            // 乗算前に除算でオーバーフローを完全防止
+            if (width > (int.MaxValue / 4) / height)
             {
                 throw new ArgumentOutOfRangeException(nameof(width), "Image dimensions exceed supported buffer size.");
             }
 
-            int pixelCount = (int)pixelCountLong;
-            int requiredRgba = (int)requiredRgbaLong;
+            int pixelCount = width * height;
+            int requiredRgba = pixelCount * 4;
             if (rgba32Pixels == null || rgba32Pixels.Length < requiredRgba)
             {
                 throw new ArgumentException($"rgba32Pixels length must be at least {requiredRgba} bytes.", nameof(rgba32Pixels));
@@ -292,7 +297,7 @@ namespace Babinski.Physics.Diagnostics
 
             string headerText = string.Format(CultureInfo.InvariantCulture, "P6\n{0} {1}\n255\n", width, height);
             byte[] headerBytes = Encoding.ASCII.GetBytes(headerText);
-            long totalOutputLong = headerBytes.Length + pixelCountLong * 3L;
+            long totalOutputLong = headerBytes.Length + (long)pixelCount * 3L;
             if (totalOutputLong > int.MaxValue)
             {
                 throw new ArgumentOutOfRangeException(nameof(width), "Encoded PPM size exceeds supported buffer size.");
