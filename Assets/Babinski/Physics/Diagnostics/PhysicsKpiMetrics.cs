@@ -21,8 +21,19 @@ namespace Babinski.Physics.Diagnostics
     }
 
     /// <summary>
-    /// Babinski 物理コアの即時状態監査・ベンチマーク検証・実物レンジ KPI 計測ユーティリティ。
-    /// UnityEngine 非依存・即時状態計測メソッドは Zero-GC でリアルタイム HUD からも再利用可能。
+    /// Babinski 物理コアの即時状態監査・ベンチマーク検証・実物レンジ KPI 計測ユーティリティ（UnityEngine 非依存）。
+    ///
+    /// <para><b>Zero-GC 適用範囲:</b>
+    /// 即時状態計測メソッド（<see cref="ComputeRodLength"/>, <see cref="ComputeRelativeLengthError"/>,
+    /// <see cref="ComputeMaxRelativeLengthError"/>, <see cref="AreAllValuesFinite"/>, <see cref="ComputeRodCenterOfMass"/>）は
+    /// Zero-GC であり、毎フレームのリアルタイム HUD からも安全に再利用できる。
+    /// 一方、時系列配列を受け取る解析メソッド（<see cref="EstimateDecayTimeToRatioSeconds"/> 等の <c>Estimate*</c> / <c>Measure*</c> 系）は
+    /// オフライン検証・NUnit ベンチマーク専用であり、内部で一時 <see cref="List{T}"/> を確保し得るため毎フレーム経路からは呼び出さないこと。</para>
+    ///
+    /// <para><b>非有限値（NaN / PositiveInfinity）返却契約:</b>
+    /// <c>Estimate*</c> 系は測定不能時に <see cref="float.NaN"/>、期間内未減衰時に <see cref="float.PositiveInfinity"/> を返す。
+    /// NUnit の範囲比較（<c>Assert.LessOrEqual</c> 等）では NaN が偽陽性になり得るため、
+    /// 呼び出し側はレンジ検証の前に必ず <c>math.isfinite(value)</c> を検証すること。</para>
     /// </summary>
     public static class PhysicsKpiMetrics
     {
@@ -44,6 +55,7 @@ namespace Babinski.Physics.Diagnostics
 
         /// <summary>
         /// 指定ロッドの全長相対誤差 |sum(l_i) - L| / L を計算する（Zero-GC）。
+        /// expectedLength が非正または非有限の場合は <see cref="float.NaN"/> を返す。
         /// </summary>
         public static float ComputeRelativeLengthError(PonytailState state, int rodIndex, float expectedLength)
         {
@@ -128,7 +140,7 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 2本の毛先軌跡間の時間平均 L2（RMS）誤差 [m] を計算する。
+        /// 2本の毛先軌跡間の時間平均 L2（RMS）誤差 [m] を計算する（オフライン検証用）。
         /// </summary>
         public static float ComputeTrajectoryL2Error(float3[] trajectoryA, float3[] trajectoryB)
         {
@@ -153,8 +165,9 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 線形補間付きの立ち上がりゼロ交差から基本周期 T1 [s] を推定する。
-        /// ゼロ交差が2回未満の場合は NaN を返す。
+        /// 線形補間付きの立ち上がりゼロ交差から基本周期 T1 [s] を推定する（オフライン検証用）。
+        /// ゼロ交差が2回未満または入力不正の場合は <see cref="float.NaN"/> を返すため、
+        /// レンジ assert の前に必ず <c>math.isfinite</c> を確認すること。
         /// </summary>
         public static float EstimateFundamentalPeriodSeconds(
             float[] signal,
@@ -207,7 +220,9 @@ namespace Babinski.Physics.Diagnostics
 
         /// <summary>
         /// 初期ピーク振幅からピーク包絡線が targetRatio（既定 10%）以下へ交差するまでの減衰時間 [s] を
-        /// 半周期ごとのピーク包絡線抽出＋線形補間で算出する。期間内に減衰しきらない場合は PositiveInfinity を返す。
+        /// 半周期ごとのピーク包絡線抽出＋線形補間で算出する（オフライン検証用・内部で List 確保あり）。
+        /// 入力不正時は <see cref="float.NaN"/>、期間内に減衰しきらない場合は <see cref="float.PositiveInfinity"/> を返すため、
+        /// レンジ assert の前に必ず <c>math.isfinite</c> を確認すること。
         /// </summary>
         public static float EstimateDecayTimeToRatioSeconds(
             float[] signal,
@@ -349,9 +364,10 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 根元入力波形から毛先応答波形への立ち上がり伝播遅延 [s] を算出する。
+        /// 根元入力波形から毛先応答波形への立ち上がり伝播遅延 [s] を算出する（オフライン検証用）。
         /// 各波形の平衡値（未指定時は初期サンプル値）を差し引いたうえで、ピーク振幅の
         /// thresholdFraction（既定 15%）を初めて超えた時刻の差（線形補間付き）を返す。
+        /// 測定不能時・入力不正時は <see cref="float.NaN"/> を返すため、レンジ assert の前に必ず <c>math.isfinite</c> を確認すること。
         /// </summary>
         public static float EstimateOnsetPropagationDelaySeconds(
             float[] rootSignal,
@@ -397,7 +413,8 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 根元波形と毛先波形の平均除去・正規化相互相関の最大ピークから伝播遅延 [s] を推定する。
+        /// 根元波形と毛先波形の平均除去・正規化相互相関の最大ピークから正方向伝播遅延 [s] を推定する（オフライン検証用）。
+        /// 相関不能時・入力不正時は <see cref="float.NaN"/> を返すため、レンジ assert の前に必ず <c>math.isfinite</c> を確認すること。
         /// </summary>
         public static float EstimateCrossCorrelationLagSeconds(
             float[] rootSignal,
@@ -465,7 +482,9 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 定常区間（steadyStartIndex 以降）の左右スイング統計量（左右別の片振幅を含む）と推定周期を集計する。
+        /// 定常区間（steadyStartIndex 以降）の左右スイング統計量（左右別の片振幅を含む）と推定周期を集計する（オフライン検証用）。
+        /// 周期検出不能時は <see cref="LateralSwingStats.EstimatedPeriodSeconds"/> に <see cref="float.NaN"/> を返すため、
+        /// レンジ assert の前に必ず <c>math.isfinite</c> を確認すること。
         /// </summary>
         public static LateralSwingStats MeasureSteadyStateLateralSwing(
             float[] lateralSignal,

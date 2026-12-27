@@ -1,3 +1,4 @@
+using System;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
@@ -21,7 +22,8 @@ namespace Babinski.Physics.Tests
     }
 
     /// <summary>
-    /// 完全合成入力のみでポニーテールの実物レンジ KPI 3指標を計測する検証ヘルパー。
+    /// 完全合成入力のみでポニーテールの実物レンジ KPI 3指標を計測する NUnit テスト専用検証ヘルパー。
+    /// 計測対象は代表 1 ガイドロッド（<c>RodCount == 1</c>）とする。
     /// </summary>
     public static class PhysicsKpiMeasurer
     {
@@ -68,11 +70,21 @@ namespace Babinski.Physics.Tests
         }
 
         /// <summary>
+        /// 代表 1 ガイドロッド（<c>RodCount == 1</c>）に対して、
         /// 1次固有周期・30°解放10%減衰時間・根元→毛先伝播遅延の3大実物レンジ KPI を計測する。
+        /// 複数ロッドのバンドル設定を計測する場合は事前に <see cref="CreateSingleRepresentativeRodProfile"/> で 1 本換算すること。
         /// </summary>
+        /// <exception cref="ArgumentException"><paramref name="rawProfile"/> のサニタイズ後 <c>RodCount</c> が 1 でない場合。</exception>
         public static PonytailKpiReport MeasureStandardPonytailKpis(in HairProfile rawProfile, in SolverConfig rawConfig)
         {
             HairProfile profile = rawProfile.Sanitized();
+            if (profile.RodCount != 1)
+            {
+                throw new ArgumentException(
+                    $"MeasureStandardPonytailKpis requires a single representative rod profile (RodCount == 1), but got RodCount={profile.RodCount}. Call CreateSingleRepresentativeRodProfile first.",
+                    nameof(rawProfile));
+            }
+
             SolverConfig config = rawConfig.Sanitized();
             float dt = config.FixedSubstepDt;
             TieFrame tie = new TieFrame(DefaultTiePos, quaternion.identity);
