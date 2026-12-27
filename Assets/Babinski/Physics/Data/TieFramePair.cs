@@ -15,7 +15,7 @@ namespace Babinski.Physics.Data
         public TieFrame(float3 position, quaternion rotation)
         {
             Position = position;
-            Rotation = math.normalizesafe(rotation);
+            Rotation = math.normalizesafe(rotation, quaternion.identity);
         }
 
         public static TieFrame Identity => new TieFrame(float3.zero, quaternion.identity);
@@ -62,12 +62,13 @@ namespace Babinski.Physics.Data
 
         /// <summary>
         /// 進行度 tau in [0, 1] で TieFrame を補間する（位置: Lerp、回転: 最短経路 SLERP）。
+        /// ゼロクォータニオンや非有限回転が渡された場合は quaternion.identity へフォールバックする。
         /// </summary>
         public TieFrame Evaluate(float tau)
         {
             float t = math.clamp(tau, 0.0f, 1.0f);
-            quaternion q0 = math.normalizesafe(PrevRotation);
-            quaternion q1 = math.normalizesafe(CurrRotation);
+            quaternion q0 = math.normalizesafe(PrevRotation, quaternion.identity);
+            quaternion q1 = math.normalizesafe(CurrRotation, quaternion.identity);
 
             if (t <= 0.0f)
             {
@@ -86,7 +87,7 @@ namespace Babinski.Physics.Data
             }
 
             float3 pos = math.lerp(PrevPosition, CurrPosition, t);
-            quaternion rot = math.normalizesafe(math.slerp(q0, q1, t));
+            quaternion rot = math.normalizesafe(math.slerp(q0, q1, t), quaternion.identity);
             return new TieFrame(pos, rot);
         }
     }
