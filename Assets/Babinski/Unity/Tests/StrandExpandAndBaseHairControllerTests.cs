@@ -76,7 +76,7 @@ namespace Babinski.Unity.Tests
 
             // ベース髪領域とポニーテール領域が重複せず、実シードバッファの regionFlag / GuideId 契約と一致すること
             using NativeArray<StrandSeedGpu> seeds = new NativeArray<StrandSeedGpu>(totalCapacity, Allocator.Temp);
-            using NativeArray<float3> rootOffsets = new NativeArray<float3>(rodCount, Allocator.Temp);
+            NativeArray<float3> rootOffsets = new NativeArray<float3>(rodCount, Allocator.Temp);
             for (int r = 0; r < rodCount; r++)
             {
                 float angle = (r / (float)rodCount) * (2.0f * math.PI);
@@ -105,6 +105,7 @@ namespace Babinski.Unity.Tests
                 Assert.AreEqual(StrandSeedGpu.RegionPonytail, seeds[i].RegionFlag, $"Expected ponytail seed at index {i}.");
                 Assert.Less(seeds[i].PrimaryGuideId, (uint)rodCount);
             }
+            rootOffsets.Dispose();
         }
 
         [Test]
