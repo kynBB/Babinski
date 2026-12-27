@@ -82,6 +82,7 @@ namespace Babinski.Physics.Config
 
         /// <summary>
         /// 安全な数値範囲へサニタイズしたコピーを返す。
+        /// RootOrientationCompliance の float.PositiveInfinity（自由ヒンジ明示指定）はそのまま保持する。
         /// </summary>
         public SolverConfig Sanitized()
         {
@@ -94,9 +95,19 @@ namespace Babinski.Physics.Config
                 result.Gravity = Default.Gravity;
             }
 
-            result.RootOrientationCompliance = math.isfinite(result.RootOrientationCompliance)
-                ? math.max(MinRootOrientationCompliance, result.RootOrientationCompliance)
-                : Default.RootOrientationCompliance;
+            if (float.IsPositiveInfinity(result.RootOrientationCompliance))
+            {
+                result.RootOrientationCompliance = float.PositiveInfinity;
+            }
+            else if (math.isfinite(result.RootOrientationCompliance))
+            {
+                result.RootOrientationCompliance = math.max(MinRootOrientationCompliance, result.RootOrientationCompliance);
+            }
+            else
+            {
+                result.RootOrientationCompliance = Default.RootOrientationCompliance;
+            }
+
             result.ConstraintDampingBeta = math.max(0.0f, result.ConstraintDampingBeta);
             result.DragLinearNormal = math.max(0.0f, result.DragLinearNormal);
             result.DragLinearTangent = math.max(0.0f, result.DragLinearTangent);
