@@ -42,6 +42,12 @@ namespace Babinski.Physics.Solver
 
         public bool IsDisposed { get; private set; }
 
+        /// <summary>
+        /// ソルバを初期化する。
+        /// Burst Job は <see cref="Allocator.Temp"/> の NativeArray を受け付けないため、
+        /// <paramref name="allocator"/> に <see cref="Allocator.Temp"/> が指定された場合は Job 安全な
+        /// <see cref="Allocator.Persistent"/> で確保する（<see cref="Dispose"/> で確実に解放される）。
+        /// </summary>
         public PonytailSolver(
             in HairProfile profile,
             in SolverConfig config,
@@ -49,8 +55,6 @@ namespace Babinski.Physics.Solver
             Allocator allocator = Allocator.Persistent,
             SolverExecutionMode executionMode = SolverExecutionMode.BurstJob)
         {
-            // Unity Jobs / Burst IJob は Allocator.Temp の NativeArray を受け付けないため、
-            // PonytailSolver が所有し Dispose() で明示解放する State には Job 安全な Allocator.Persistent を使用する。
             _allocator = allocator == Allocator.Temp ? Allocator.Persistent : allocator;
             ExecutionMode = executionMode;
             Profile = profile.Sanitized();
@@ -223,16 +227,25 @@ namespace Babinski.Physics.Solver
         {
             EnsureNotDisposed();
             ValidateTieFramePair(tieFramePair);
-            ValidateCompliancesForBurstJob();
+            if (substepCount > 0 && dt > 0.0f && math.isfinite(dt))
+            {
+                ValidateCompliancesForBurstJob();
+            }
 
             // 呼び出し側が Allocator.Temp のカスタムオフセットを渡した場合でも Job 安全に実行できるよう、
             // State 所有の Job 安全な WorkingRodRootOffsets へ Zero-GC コピーする。
             NativeArray<float3> rootOffsets;
             if (tieFramePair.RodRootOffsets.IsCreated)
             {
-                for (int r = 0; r < State.RodCount; r++)
+                int copyCount = math.min(State.RodCount, tieFramePair.RodRootOffsets.Length);
+                for (int r = 0; r < copyCount; r++)
                 {
                     State.WorkingRodRootOffsets[r] = tieFramePair.RodRootOffsets[r];
+                }
+
+                for (int r = copyCount; r < State.RodCount; r++)
+                {
+                    State.WorkingRodRootOffsets[r] = State.DefaultRodRootOffsets[r];
                 }
 
                 rootOffsets = State.WorkingRodRootOffsets;

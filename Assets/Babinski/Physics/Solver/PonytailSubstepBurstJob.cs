@@ -223,11 +223,6 @@ namespace Babinski.Physics.Solver
             {
                 LambdaRootOrientation[i] = float3.zero;
             }
-
-            for (int i = 0; i < Stage2Input.MaxGrabPins; i++)
-            {
-                LambdaGrabPin[i] = 0.0f;
-            }
         }
 
         private void PrepareGrabPinsForSubstep()
@@ -301,6 +296,11 @@ namespace Babinski.Physics.Solver
                     if (hasDrag)
                     {
                         float3 windVel = WindField.SampleVelocity(pos, substepTimeOffset);
+                        if (!math.all(math.isfinite(windVel)))
+                        {
+                            windVel = float3.zero;
+                        }
+
                         float3 relVel = vel - windVel;
                         float3 tangent = ComputePrevNodeTangent(r, i);
 
