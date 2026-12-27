@@ -208,6 +208,8 @@ namespace Babinski.Unity.Editor
         private static int _captureArmedFrame;
         private static bool _captureCompletedThisShot;
         private static bool _captureUsedFallback;
+        private static bool _syncRetryRequested;
+        private static bool _isRetryReadback;
         private static ShotSpec _activeShotSpec;
 
         private static RenderTexture _captureRt;
@@ -915,19 +917,24 @@ namespace Babinski.Unity.Editor
                 ReleaseCaptureResources();
                 _shotModeApplied = false;
                 _captureArmed = false;
+                _syncRetryRequested = false;
+                _isRetryReadback = false;
                 _currentShotIndex++;
                 return;
             }
 
             // 通常の Play Mode 描画ループでコールバックが発火しなかった場合のフォールバック
-            if (Time.frameCount >= _captureArmedFrame + RenderCallbackTimeoutFrames)
+            if (_syncRetryRequested || Time.frameCount >= _captureArmedFrame + RenderCallbackTimeoutFrames)
             {
+                _syncRetryRequested = false;
                 _captureUsedFallback = true;
+                _isRetryReadback = true;
                 _captureCamera.Render();
                 if (!_captureCompletedThisShot)
                 {
                     ReadRenderTextureAndSave(_captureCamera);
                 }
+                _isRetryReadback = false;
 
                 ReleaseCaptureResources();
                 _shotModeApplied = false;
@@ -1030,6 +1037,8 @@ namespace Babinski.Unity.Editor
             _captureCompletedThisShot = false;
             _captureArmed = true;
             _captureArmedFrame = Time.frameCount;
+            _syncRetryRequested = false;
+            _isRetryReadback = false;
 
             // URP の Alpha-to-Coverage（4x MSAA）と Linear 色空間 -> sRGB 出力の双方を厳密に合わせる
             RenderTextureDescriptor desc = new RenderTextureDescriptor(_options.Width, _options.Height, RenderTextureFormat.ARGB32, 24)
@@ -1084,6 +1093,11 @@ namespace Babinski.Unity.Editor
             Texture2D tex = null;
             try
             {
+                if (_captureRt.antiAliasing > 1)
+                {
+                    _captureRt.ResolveAntiAliasedSurface();
+                }
+
                 RenderTexture.active = _captureRt;
                 tex = new Texture2D(_captureRt.width, _captureRt.height, TextureFormat.RGBA32, mipChain: false);
                 tex.ReadPixels(new Rect(0.0f, 0.0f, _captureRt.width, _captureRt.height), 0, 0, recalculateMipMaps: false);
@@ -1091,6 +1105,12 @@ namespace Babinski.Unity.Editor
 
                 Color32[] pixels = tex.GetPixels32();
                 PixelAnalysisResult analysis = AnalyzeCapturedPixels(pixels);
+                if (analysis.IsFlatImage && !_isRetryReadback)
+                {
+                    _syncRetryRequested = true;
+                    return;
+                }
+
                 ValidateShotPixels(_activeShotSpec.ShotId, _activeShotSpec.IsSilhouette, analysis, out string warning);
 
                 byte[] pngBytes = tex.EncodeToPNG();
