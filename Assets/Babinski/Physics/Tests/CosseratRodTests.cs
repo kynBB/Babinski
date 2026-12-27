@@ -348,7 +348,7 @@ namespace Babinski.Physics.Tests
             }
 
             // カスタム根元オフセット指定時でも各ロッド第0粒子が厳密に一致すること
-            using var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
+            var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
             customOffsets[0] = new float3(0.01f, 0.005f, 0.0f);
             customOffsets[1] = new float3(-0.008f, 0.012f, 0.002f);
             customOffsets[2] = new float3(0.003f, -0.011f, -0.001f);
@@ -363,6 +363,7 @@ namespace Babinski.Physics.Tests
                 float3 expectedRoot = nextTie.TransformPoint(customOffsets[r]);
                 AssertFloat3Close(expectedRoot, solver.State.Positions[rootIdx], 1e-6f);
             }
+            customOffsets.Dispose();
         }
 
         [Test]
