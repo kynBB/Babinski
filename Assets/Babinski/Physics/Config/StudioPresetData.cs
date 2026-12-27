@@ -397,6 +397,7 @@ namespace Babinski.Physics.Config
         public const int CurrentSchemaVersion = 1;
         public const int MaxPresetNameLength = 128;
         public const int MaxDescriptionLength = 512;
+        public const int MaxTimestampLength = 64;
 
         public int SchemaVersion;
         public string PresetName;
@@ -446,7 +447,7 @@ namespace Babinski.Physics.Config
             p.SchemaVersion = CurrentSchemaVersion;
             p.PresetName = SanitizeText(p.PresetName, MaxPresetNameLength, "Default", allowEmpty: false);
             p.Description = SanitizeText(p.Description, MaxDescriptionLength, string.Empty, allowEmpty: true);
-            p.CreatedUtcIso8601 = SanitizeText(p.CreatedUtcIso8601, 64, string.Empty, allowEmpty: true);
+            p.CreatedUtcIso8601 = SanitizeText(p.CreatedUtcIso8601, MaxTimestampLength, string.Empty, allowEmpty: true);
             p.Physics = p.Physics.Sanitized();
             p.TiePlacement = p.TiePlacement.Sanitized();
             p.HairAppearance = p.HairAppearance.Sanitized();
@@ -602,6 +603,13 @@ namespace Babinski.Physics.Config
                 result.AddError(
                     "description",
                     $"Description length {preset.Description.Length} exceeds limit {StudioPreset.MaxDescriptionLength}.");
+            }
+
+            if (preset.CreatedUtcIso8601 != null && preset.CreatedUtcIso8601.Length > StudioPreset.MaxTimestampLength)
+            {
+                result.AddError(
+                    "createdUtcIso8601",
+                    $"CreatedUtcIso8601 length {preset.CreatedUtcIso8601.Length} exceeds limit {StudioPreset.MaxTimestampLength}.");
             }
 
             // 2. 物理パラメータ（SI 単位系レンジ）

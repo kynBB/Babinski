@@ -50,13 +50,14 @@ namespace Babinski.Physics.Config
                 return false;
             }
 
-            string rawName = presetNameOrFileName.Trim();
-            if (rawName.Length != presetNameOrFileName.Length && (presetNameOrFileName.EndsWith(" ", StringComparison.Ordinal) || presetNameOrFileName.EndsWith(".", StringComparison.Ordinal)))
+            if (presetNameOrFileName.EndsWith(" ", StringComparison.Ordinal) ||
+                presetNameOrFileName.EndsWith(".", StringComparison.Ordinal))
             {
                 error = "Preset file name must not end with trailing whitespace or dot.";
                 return false;
             }
 
+            string rawName = presetNameOrFileName.Trim();
             if (Path.IsPathRooted(rawName) ||
                 rawName.IndexOf('/') >= 0 ||
                 rawName.IndexOf('\\') >= 0 ||
@@ -74,12 +75,6 @@ namespace Babinski.Physics.Config
                     error = $"Preset file name contains invalid character at index {i}.";
                     return false;
                 }
-            }
-
-            if (rawName.EndsWith(".", StringComparison.Ordinal))
-            {
-                error = "Preset file name must not end with '.'.";
-                return false;
             }
 
             string ext = Path.GetExtension(rawName);
@@ -105,7 +100,10 @@ namespace Babinski.Physics.Config
                 return false;
             }
 
-            if (WindowsReservedNames.Contains(stem))
+            // Windows は "CON.foo.json" のような先頭ドット前トークンもデバイス予約名として扱うため先頭セグメントを検査する
+            int firstDot = stem.IndexOf('.');
+            string leadingToken = (firstDot >= 0 ? stem.Substring(0, firstDot) : stem).TrimEnd();
+            if (WindowsReservedNames.Contains(stem) || WindowsReservedNames.Contains(leadingToken))
             {
                 error = $"Preset file name '{stem}' is a reserved OS device name.";
                 return false;
