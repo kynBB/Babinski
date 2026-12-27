@@ -120,7 +120,8 @@ namespace Babinski.Unity.Editor
             Animator animator = root.GetComponentInChildren<Animator>();
             if (animator == null || !animator.isHuman)
             {
-                // Humanoid 未設定でも全高から cm/m 事故だけは即時警告する
+                // Humanoid 未設定でも全高から cm/m 事故だけは即時警告する。
+                // ただし Humanoid 検証未完了のため返却レポートは必ず IsValid = false とする。
                 CharacterScaleMetrics coarse = new CharacterScaleMetrics
                 {
                     HeightMeters = measuredHeight,
@@ -136,9 +137,19 @@ namespace Babinski.Unity.Editor
                     Debug.LogError($"[Babinski HS2 Validator] ({assetLabel}) {coarseReport.SummaryMessage}", root);
                 }
 
-                Debug.LogWarning(
-                    $"[Babinski HS2 Validator] '{assetLabel}' is not configured as a Humanoid Rig yet. Set Model Importer -> Rig -> Animation Type = Humanoid, then re-validate.",
-                    root);
+                coarseReport.IsValid = false;
+                if (coarseReport.ErrorKind == SiScaleErrorKind.None)
+                {
+                    coarseReport.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
+                }
+
+                string nonHumanoidNote =
+                    $"[Babinski HS2 Validator] '{assetLabel}' is not configured as a Humanoid Rig yet. Set Model Importer -> Rig -> Animation Type = Humanoid, then re-validate.";
+                coarseReport.SummaryMessage = string.IsNullOrEmpty(coarseReport.SummaryMessage)
+                    ? nonHumanoidNote
+                    : $"{coarseReport.SummaryMessage} | {nonHumanoidNote}";
+
+                Debug.LogWarning(nonHumanoidNote, root);
                 return coarseReport;
             }
 

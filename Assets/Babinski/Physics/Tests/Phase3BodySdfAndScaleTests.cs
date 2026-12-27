@@ -69,7 +69,7 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(SiScaleErrorKind.MillimeterScaleDetected, mmReport.ErrorKind);
             Assert.AreEqual(0.001f, mmReport.SuggestedScaleFactor, 1e-6f);
 
-            // 4. 二重縮小事故（身長 0.0162 m = 0.01 倍）と一般過小値（0.04 m）の推奨補正係数が妥当であること
+            // 4. 二重縮小事故（0.0135〜0.0195 m 厳密レンジ）とレンジ外過小値の推奨補正係数が常に正常域 [1.35, 1.95] へ収束すること
             CharacterScaleMetrics tinyMistake = new CharacterScaleMetrics
             {
                 HeightMeters = 0.0162f,
@@ -84,12 +84,33 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(SiScaleErrorKind.TooSmall, tinyReport.ErrorKind);
             Assert.AreEqual(100.0f, tinyReport.SuggestedScaleFactor, 1e-3f);
 
-            CharacterScaleMetrics generalSmall = tinyMistake;
-            generalSmall.HeightMeters = 0.04f;
-            SiUnitValidationReport generalSmallReport = SiUnitScaleGuard.Validate(generalSmall);
-            Assert.IsFalse(generalSmallReport.IsValid);
-            Assert.AreEqual(SiScaleErrorKind.TooSmall, generalSmallReport.ErrorKind);
-            Assert.AreEqual(1.62f / 0.04f, generalSmallReport.SuggestedScaleFactor, 1e-2f);
+            // 二重縮小レンジ両端（0.0135 m / 0.0195 m）では 100 倍補正で厳密に [1.35, 1.95] m へ収まること
+            float[] doubleDownscaleEdges = { SiUnitScaleGuard.MinHeightMeters * 0.01f, SiUnitScaleGuard.MaxHeightMeters * 0.01f };
+            for (int i = 0; i < doubleDownscaleEdges.Length; i++)
+            {
+                CharacterScaleMetrics edge = tinyMistake;
+                edge.HeightMeters = doubleDownscaleEdges[i];
+                SiUnitValidationReport edgeReport = SiUnitScaleGuard.Validate(edge);
+                Assert.IsFalse(edgeReport.IsValid);
+                Assert.AreEqual(SiScaleErrorKind.TooSmall, edgeReport.ErrorKind);
+                Assert.AreEqual(100.0f, edgeReport.SuggestedScaleFactor, 1e-3f);
+                float corrected = edge.HeightMeters * edgeReport.SuggestedScaleFactor;
+                Assert.That(corrected, Is.InRange(SiUnitScaleGuard.MinHeightMeters - 1e-4f, SiUnitScaleGuard.MaxHeightMeters + 1e-4f));
+            }
+
+            // 二重縮小レンジのすぐ外側（0.011 m / 0.022 m / 0.04 m）は 100 倍で誤誘導せず 1.62 / height を返すこと
+            float[] nonDoubleDownscaleSmall = { 0.0110f, 0.0220f, 0.0400f };
+            for (int i = 0; i < nonDoubleDownscaleSmall.Length; i++)
+            {
+                CharacterScaleMetrics generalSmall = tinyMistake;
+                generalSmall.HeightMeters = nonDoubleDownscaleSmall[i];
+                SiUnitValidationReport generalSmallReport = SiUnitScaleGuard.Validate(generalSmall);
+                Assert.IsFalse(generalSmallReport.IsValid);
+                Assert.AreEqual(SiScaleErrorKind.TooSmall, generalSmallReport.ErrorKind);
+                Assert.AreEqual(1.62f / generalSmall.HeightMeters, generalSmallReport.SuggestedScaleFactor, 1e-2f);
+                float corrected = generalSmall.HeightMeters * generalSmallReport.SuggestedScaleFactor;
+                Assert.That(corrected, Is.InRange(SiUnitScaleGuard.MinHeightMeters, SiUnitScaleGuard.MaxHeightMeters));
+            }
 
             // 5. 結び目〜毛先長レンジ外（インポート基準 0.25 - 0.55 m 外）を検知
             CharacterScaleMetrics shortTail = valid.WithMeasuredPonytailLength(0.18f);
@@ -453,7 +474,7 @@ namespace Babinski.Physics.Tests
 
             Assert.Greater(minElev35, minElev10 + 15.0f, $"Raising MinElevationDegrees from 10 to 35 must raise sample floor (min10={minElev10:F2}, min35={minElev35:F2}).");
 
-            // 4. 解析フォールバックサンプラが全領域（生え際・頭頂・側頭・後頭）をカバーし幾何整合かつ決定論的であることを確認
+            // 4. 解析フォールバックサンプラが全領域（生え際・頭頂・側頭・後頭）をカバーし幾何整合（上半球・頭頂は上向き法線）かつ決定論的であることを確認
             ScalpSamplePoint[] synthetic = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(fit.HeadLocalCenter, fit.HeadRadii, 64);
             ScalpSamplePoint[] syntheticRepeat = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(fit.HeadLocalCenter, fit.HeadRadii, 64);
             Assert.AreEqual(64, synthetic.Length);
@@ -464,6 +485,7 @@ namespace Babinski.Physics.Tests
             bool hasLeft = false;
             bool hasRight = false;
             bool hasOcciput = false;
+            int upperHemisphereCount = 0;
 
             for (int i = 0; i < synthetic.Length; i++)
             {
@@ -473,6 +495,17 @@ namespace Babinski.Physics.Tests
                 Assert.Greater(math.dot(s.LocalNormal, s.LocalPosition - fit.HeadLocalCenter), 0.0f);
                 float rNorm = math.length((s.LocalPosition - fit.HeadLocalCenter) / fit.HeadRadii);
                 Assert.That(rNorm, Is.InRange(0.98f, 1.02f));
+
+                if (s.LocalPosition.y > fit.HeadLocalCenter.y + 1e-4f)
+                {
+                    upperHemisphereCount++;
+                    Assert.Greater(s.LocalNormal.y, 0.0f, $"Upper-hemisphere synthetic scalp sample {i} must have upward normal.");
+                }
+
+                if (s.Region == ScalpRegion.Crown)
+                {
+                    Assert.Greater(s.LocalNormal.y, 0.5f, $"Crown synthetic scalp sample {i} must point strongly upward.");
+                }
 
                 switch (s.Region)
                 {
@@ -484,6 +517,7 @@ namespace Babinski.Physics.Tests
                 }
             }
 
+            Assert.Greater(upperHemisphereCount, 0, "Synthetic scalp samples should include upper-hemisphere points.");
             Assert.IsTrue(hasHairline, "Synthetic scalp samples should cover hairline.");
             Assert.IsTrue(hasCrown, "Synthetic scalp samples should cover crown.");
             Assert.IsTrue(hasLeft && hasRight, "Synthetic scalp samples should cover both left and right sides.");

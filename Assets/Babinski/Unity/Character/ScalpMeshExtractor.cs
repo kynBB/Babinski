@@ -205,9 +205,20 @@ namespace Babinski.Unity.Character
             }
 
             Transform headBone = ResolveHeadBone();
-            Matrix4x4 meshToHead = headBone != null && meshTransform != null
-                ? headBone.worldToLocalMatrix * meshTransform.localToWorldMatrix
-                : Matrix4x4.identity;
+            Matrix4x4 meshToHead;
+            if (headBone != null && meshTransform != null)
+            {
+                meshToHead = headBone.worldToLocalMatrix * meshTransform.localToWorldMatrix;
+            }
+            else
+            {
+                meshToHead = Matrix4x4.identity;
+                string reason = headBone == null ? "head bone is unresolved" : "mesh Transform is null";
+                _lastExtractionError =
+                    $"[Babinski ScalpMeshExtractor] Cannot convert mesh '{mesh.name}' into head-bone local space because {reason}. Falling back to identity transform; assign Hs2CharacterRigBinding or HeadBoneOverride.";
+                Debug.LogWarning(_lastExtractionError, this);
+            }
+
             Matrix4x4 normalMatrix = meshToHead.inverse.transpose;
 
             Vector3[] rawVerts = mesh.vertices;

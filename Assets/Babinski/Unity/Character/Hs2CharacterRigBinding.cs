@@ -17,7 +17,23 @@ namespace Babinski.Unity.Character
     [DefaultExecutionOrder(150)]
     public sealed class Hs2CharacterRigBinding : MonoBehaviour
     {
-        private static readonly string[] LegacyHairNameTokens =
+        private static readonly string[] LegacyHairExcludedTokens =
+        {
+            "babinski",
+            "eyelash",
+            "eyebrow",
+            "mayuge",
+            "matsuge",
+            "beard",
+            "mustache",
+            "body_hair",
+            "arm_hair",
+            "leg_hair",
+            "pubic_hair",
+            "underhair"
+        };
+
+        private static readonly string[] LegacyHairBoundaryTokens =
         {
             "o_hair",
             "ct_hair",
@@ -111,16 +127,16 @@ namespace Babinski.Unity.Character
         public int DetectedLegacyHairRendererCount => _detectedLegacyHairRendererCount;
         public Renderer[] BodyRenderers => _bodyRenderers;
 
-        public Transform HipsBone => _hips;
-        public Transform SpineBone => _spine;
-        public Transform ChestBone => _chest;
-        public Transform UpperChestBone => _upperChest;
-        public Transform NeckBone => _neck;
-        public Transform HeadBone => _head;
-        public Transform LeftShoulderBone => _leftShoulder;
-        public Transform RightShoulderBone => _rightShoulder;
-        public Transform LeftUpperArmBone => _leftUpperArm;
-        public Transform RightUpperArmBone => _rightUpperArm;
+        public Transform HipsBone => _hasResolvedBones ? _hips : null;
+        public Transform SpineBone => _hasResolvedBones ? _spine : null;
+        public Transform ChestBone => _hasResolvedBones ? _chest : null;
+        public Transform UpperChestBone => _hasResolvedBones ? _upperChest : null;
+        public Transform NeckBone => _hasResolvedBones ? _neck : null;
+        public Transform HeadBone => _hasResolvedBones ? _head : null;
+        public Transform LeftShoulderBone => _hasResolvedBones ? _leftShoulder : null;
+        public Transform RightShoulderBone => _hasResolvedBones ? _rightShoulder : null;
+        public Transform LeftUpperArmBone => _hasResolvedBones ? _leftUpperArm : null;
+        public Transform RightUpperArmBone => _hasResolvedBones ? _rightUpperArm : null;
 
         public BodySdfFitProfile FitProfile => _cachedFitProfile;
 
@@ -169,6 +185,7 @@ namespace Babinski.Unity.Character
         public bool BindAndValidate()
         {
             SyncFitProfileFromInspector();
+            ClearCachedBoneReferences();
             _hasResolvedBones = false;
             _isBound = false;
             _detectedLegacyHairRendererCount = 0;
@@ -209,6 +226,7 @@ namespace Babinski.Unity.Character
             if (_hips == null || _spine == null || _chest == null || _neck == null || _head == null ||
                 _leftUpperArm == null || _rightUpperArm == null)
             {
+                ClearCachedBoneReferences();
                 _lastScaleReport = new SiUnitValidationReport
                 {
                     IsValid = false,
@@ -239,9 +257,10 @@ namespace Babinski.Unity.Character
                 return false;
             }
 
+            // AutoFit 後の最新状態に基づいて毛先長実測または素体単独検証を再評価し、レポート整合性を保つ
             SiUnitValidationReport report = TryMeasurePonytailLengthMeters(out float measuredPonytailLength)
                 ? ValidateSiScale(measuredPonytailLength)
-                : bodyReport;
+                : ValidateBodyScaleOnly();
 
             if (!report.IsValid)
             {
@@ -394,6 +413,11 @@ namespace Babinski.Unity.Character
                     IsValid = false,
                     IsBodyScaleValid = false,
                     PonytailLengthMeasured = _lastScaleReport.PonytailLengthMeasured,
+                    PonytailLengthOk = _lastScaleReport.PonytailLengthOk,
+                    HeightOk = _lastScaleReport.HeightOk,
+                    HeadToShoulderOk = _lastScaleReport.HeadToShoulderOk,
+                    ShoulderWidthOk = _lastScaleReport.ShoulderWidthOk,
+                    HeadHeightOk = _lastScaleReport.HeadHeightOk,
                     ErrorKind = fitResult.ErrorKind,
                     SuggestedScaleFactor = fitResult.ErrorKind == SiScaleErrorKind.CentimeterScaleDetected
                         ? 0.01f
@@ -488,7 +512,7 @@ namespace Babinski.Unity.Character
         }
 
         /// <summary>
-        /// レンダラ名が HS2 固有の元髪メッシュらしいかを判定する（汎用名・Babinski 管理名は除外）。
+        /// レンダラ名が HS2 固有の元髪メッシュらしいかを境界一致で判定する（非頭皮部位・汎用誤一致・Babinski 管理名は除外）。
         /// </summary>
         public static bool IsLikelyLegacyHairName(string objectName)
         {
@@ -498,24 +522,28 @@ namespace Babinski.Unity.Character
             }
 
             string lower = objectName.ToLowerInvariant();
-            if (lower.Contains("babinski") ||
-                lower.Contains("eyelash") ||
-                lower.Contains("eyebrow") ||
-                lower.Contains("mayuge") ||
-                lower.Contains("matsuge"))
+            for (int i = 0; i < LegacyHairExcludedTokens.Length; i++)
             {
-                return false;
+                if (lower.Contains(LegacyHairExcludedTokens[i]))
+                {
+                    return false;
+                }
             }
 
-            for (int i = 0; i < LegacyHairNameTokens.Length; i++)
+            if (lower == "hair")
             {
-                if (lower.Contains(LegacyHairNameTokens[i]))
+                return true;
+            }
+
+            for (int i = 0; i < LegacyHairBoundaryTokens.Length; i++)
+            {
+                if (MatchesTokenAtBoundary(lower, LegacyHairBoundaryTokens[i]))
                 {
                     return true;
                 }
             }
 
-            return lower == "hair" || lower.StartsWith("hair_") || lower.EndsWith("_hair");
+            return MatchesTokenAtBoundary(lower, "hair_");
         }
 
         /// <summary>
@@ -534,6 +562,57 @@ namespace Babinski.Unity.Character
             }
 
             return IsLikelyLegacyHairName(renderer.name);
+        }
+
+        private static bool MatchesTokenAtBoundary(string lowerText, string token)
+        {
+            int searchStart = 0;
+            while (searchStart <= lowerText.Length - token.Length)
+            {
+                int idx = lowerText.IndexOf(token, searchStart, StringComparison.Ordinal);
+                if (idx < 0)
+                {
+                    return false;
+                }
+
+                bool leftOk = idx == 0 || IsTokenSeparator(lowerText[idx - 1]);
+                int endIdx = idx + token.Length;
+                bool rightOk = token[token.Length - 1] == '_' ||
+                               endIdx == lowerText.Length ||
+                               IsTokenSeparator(lowerText[endIdx]) ||
+                               char.IsDigit(lowerText[endIdx]);
+
+                if (leftOk && rightOk)
+                {
+                    return true;
+                }
+
+                searchStart = idx + 1;
+            }
+
+            return false;
+        }
+
+        private static bool IsTokenSeparator(char c)
+        {
+            return c == '_' || c == '-' || c == '.' || c == ' ' || c == '/';
+        }
+
+        private void ClearCachedBoneReferences()
+        {
+            _hips = null;
+            _spine = null;
+            _chest = null;
+            _upperChest = null;
+            _neck = null;
+            _head = null;
+            _leftShoulder = null;
+            _rightShoulder = null;
+            _leftUpperArm = null;
+            _rightUpperArm = null;
+            _leftLowerArm = null;
+            _rightLowerArm = null;
+            _bodyRenderers = Array.Empty<Renderer>();
         }
 
         private static bool HasBabinskiManagedComponent(GameObject target)
