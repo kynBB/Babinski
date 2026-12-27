@@ -76,34 +76,41 @@ namespace Babinski.Unity.Tests
 
             // ベース髪領域とポニーテール領域が重複せず、実シードバッファの regionFlag / GuideId 契約と一致すること
             using NativeArray<StrandSeedGpu> seeds = new NativeArray<StrandSeedGpu>(totalCapacity, Allocator.Temp);
-            using NativeArray<float3> rootOffsets = new NativeArray<float3>(rodCount, Allocator.Temp);
-            for (int r = 0; r < rodCount; r++)
+            NativeArray<float3> rootOffsets = new NativeArray<float3>(rodCount, Allocator.Temp);
+            try
             {
-                float angle = (r / (float)rodCount) * (2.0f * math.PI);
-                rootOffsets[r] = new float3(math.cos(angle) * 0.008f, math.sin(angle) * 0.008f, 0.0f);
-            }
-
-            StrandSeedGenerator.GenerateScalpBaseSeeds(seeds, 0, allocatedBaseStrands, rodCount, scalpSamples);
-            StrandSeedGenerator.GeneratePonytailSeedsSlice(seeds, allocatedBaseStrands, maxPonytailStrands, rodCount, rootOffsets);
-
-            if (layout.BaseHairDispatchCount > 0)
-            {
-                int baseEnd = layout.BaseHairDispatchOffset + layout.BaseHairDispatchCount;
-                Assert.LessOrEqual(baseEnd, layout.PonytailDispatchOffset, "Base hair dispatch range must not overlap ponytail range.");
-
-                for (int i = layout.BaseHairDispatchOffset; i < baseEnd; i++)
+                for (int r = 0; r < rodCount; r++)
                 {
-                    Assert.AreEqual(StrandSeedGpu.RegionScalpBase, seeds[i].RegionFlag, $"Expected scalp base seed at index {i}.");
-                    Assert.GreaterOrEqual(seeds[i].PrimaryGuideId, (uint)rodCount);
-                    Assert.Less(seeds[i].PrimaryGuideId, (uint)(rodCount + scalpSamples.Length));
+                    float angle = (r / (float)rodCount) * (2.0f * math.PI);
+                    rootOffsets[r] = new float3(math.cos(angle) * 0.008f, math.sin(angle) * 0.008f, 0.0f);
+                }
+
+                StrandSeedGenerator.GenerateScalpBaseSeeds(seeds, 0, allocatedBaseStrands, rodCount, scalpSamples);
+                StrandSeedGenerator.GeneratePonytailSeedsSlice(seeds, allocatedBaseStrands, maxPonytailStrands, rodCount, rootOffsets);
+
+                if (layout.BaseHairDispatchCount > 0)
+                {
+                    int baseEnd = layout.BaseHairDispatchOffset + layout.BaseHairDispatchCount;
+                    Assert.LessOrEqual(baseEnd, layout.PonytailDispatchOffset, "Base hair dispatch range must not overlap ponytail range.");
+
+                    for (int i = layout.BaseHairDispatchOffset; i < baseEnd; i++)
+                    {
+                        Assert.AreEqual(StrandSeedGpu.RegionScalpBase, seeds[i].RegionFlag, $"Expected scalp base seed at index {i}.");
+                        Assert.GreaterOrEqual(seeds[i].PrimaryGuideId, (uint)rodCount);
+                        Assert.Less(seeds[i].PrimaryGuideId, (uint)(rodCount + scalpSamples.Length));
+                    }
+                }
+
+                int ponytailEnd = layout.PonytailDispatchOffset + layout.PonytailDispatchCount;
+                for (int i = layout.PonytailDispatchOffset; i < ponytailEnd; i++)
+                {
+                    Assert.AreEqual(StrandSeedGpu.RegionPonytail, seeds[i].RegionFlag, $"Expected ponytail seed at index {i}.");
+                    Assert.Less(seeds[i].PrimaryGuideId, (uint)rodCount);
                 }
             }
-
-            int ponytailEnd = layout.PonytailDispatchOffset + layout.PonytailDispatchCount;
-            for (int i = layout.PonytailDispatchOffset; i < ponytailEnd; i++)
+            finally
             {
-                Assert.AreEqual(StrandSeedGpu.RegionPonytail, seeds[i].RegionFlag, $"Expected ponytail seed at index {i}.");
-                Assert.Less(seeds[i].PrimaryGuideId, (uint)rodCount);
+                rootOffsets.Dispose();
             }
         }
 
