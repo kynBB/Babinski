@@ -1005,6 +1005,13 @@ namespace Babinski.Unity.Editor
                 hideFlags = HideFlags.HideAndDontSave
             };
             _captureHook = hookGo.AddComponent<BabinskiCliCaptureHook>();
+            if (_captureHook == null)
+            {
+                UnityEngine.Object.DestroyImmediate(hookGo);
+                throw new InvalidOperationException(
+                    "Failed to attach BabinskiCliCaptureHook to capture GameObject. Ensure BabinskiCliCaptureHook resides in a runtime assembly outside Editor folders.");
+            }
+
             _captureHook.SetCallback(OnHookLateUpdate);
         }
 

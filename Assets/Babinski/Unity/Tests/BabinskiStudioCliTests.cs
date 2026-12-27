@@ -198,6 +198,37 @@ namespace Babinski.Unity.Tests
         }
 
         [Test]
+        public void BabinskiCliCaptureHook_CanBeAttachedAsRuntimeComponent()
+        {
+            Assert.AreEqual(
+                "Babinski.Unity",
+                typeof(BabinskiCliCaptureHook).Assembly.GetName().Name,
+                "BabinskiCliCaptureHook must live in the runtime Babinski.Unity assembly so AddComponent succeeds in Play Mode.");
+
+            DefaultExecutionOrder orderAttr = (DefaultExecutionOrder)Attribute.GetCustomAttribute(
+                typeof(BabinskiCliCaptureHook),
+                typeof(DefaultExecutionOrder));
+            Assert.IsNotNull(orderAttr, "BabinskiCliCaptureHook must declare [DefaultExecutionOrder(1000)].");
+            Assert.AreEqual(1000, orderAttr.order);
+
+            GameObject go = new GameObject("BabinskiHookAttachCheck")
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            try
+            {
+                BabinskiCliCaptureHook hook = go.AddComponent<BabinskiCliCaptureHook>();
+                Assert.IsNotNull(hook, "AddComponent<BabinskiCliCaptureHook>() must succeed (must not be an Editor-only script).");
+                hook.SetCallback(() => { });
+                hook.ClearCallback();
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
         public void CaptureCameraToTexture2D_ValidatesArguments()
         {
             Assert.Throws<ArgumentNullException>(() =>
