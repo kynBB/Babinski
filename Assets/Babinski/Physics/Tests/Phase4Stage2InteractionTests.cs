@@ -200,7 +200,7 @@ namespace Babinski.Physics.Tests
             using var solver = new PonytailSolver(hairProfile, solverConfig, tie, Allocator.Temp);
             const float frameDt = 1.0f / 60.0f;
 
-            // 1. 重力下で背中側（-Z）へ十分に自然垂下・静定させる（初期スイングによる指球空振りを防ぐ）
+            // 1. 重力下で背中側（-Z）へ十分静定させてから指掃引を開始する（未静定スイング中の空振り防止）
             for (int f = 0; f < 90; f++)
             {
                 solver.StepFrame(frameDt, stationaryTie, bodyRig, WindField.Calm, Stage2Input.Empty);
@@ -209,19 +209,12 @@ namespace Babinski.Physics.Tests
             int lowerMidNode = (hairProfile.SegmentsPerRod * 2) / 3;
             float3 centroidBefore = ComputeNodeCentroid(solver.State, lowerMidNode);
 
-            // 2. 指プリセット球体（r=2.2cm）を最左ロッド外表面へ外接配置し、現在の毛束 (Y, Z) に追従しながら
-            //    -X 側から +X 側へ横へ押して進行方向（+X）へ確実に押し動かせることを検証
+            // 2. 指プリセット球体（r=2.2cm）で毛束中腹の現在 Y-Z 深度を追従しつつ -X 側から +X 側へ押し分け、
+            //    実際に進行方向（+X）へ変位することを検証する
             DynamicSphereMotionConfig fingerCfg = DynamicSphereMotionConfig.Finger;
             DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
-            float leftSurfaceX = float.PositiveInfinity;
-            for (int r = 0; r < solver.State.RodCount; r++)
-            {
-                int idx = solver.State.GetNodeIndex(r, lowerMidNode);
-                leftSurfaceX = math.min(leftSurfaceX, solver.State.Positions[idx].x - solver.State.CollisionRadii[idx]);
-            }
-
-            float fingerStartX = leftSurfaceX - fingerCfg.RadiusMeters;
-            float fingerEndX = centroidBefore.x + 0.045f;
+            float fingerStartX = centroidBefore.x - 0.060f;
+            float fingerEndX = centroidBefore.x + 0.025f;
             float3 fingerStart = new float3(fingerStartX, centroidBefore.y, centroidBefore.z);
             DynamicSphereDriver.Begin(ref sphereState, fingerStart, fingerCfg, bodyRig);
 
@@ -229,10 +222,9 @@ namespace Babinski.Physics.Tests
             float maxLengthError = 0.0f;
             float fingerMaxStepAllowed = fingerCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
 
-            const int fingerSweepFrames = 20;
-            for (int f = 1; f <= fingerSweepFrames; f++)
+            for (int f = 1; f <= 20; f++)
             {
-                float u = f / (float)fingerSweepFrames;
+                float u = f / 20.0f;
                 float3 liveCentroid = ComputeNodeCentroid(solver.State, lowerMidNode);
                 float3 desired = new float3(math.lerp(fingerStartX, fingerEndX, u), liveCentroid.y, liveCentroid.z);
                 DynamicSphereInput sphereInput = DynamicSphereDriver.Step(ref sphereState, desired, frameDt, fingerCfg, bodyRig);

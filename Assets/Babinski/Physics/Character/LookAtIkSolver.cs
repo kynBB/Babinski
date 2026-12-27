@@ -237,7 +237,7 @@ namespace Babinski.Physics.Character
             float targetHeadYaw = math.clamp(clampedHeadNeckYaw - targetNeckYaw, -cfg.MaxHeadYawDegrees, cfg.MaxHeadYawDegrees);
             float targetHeadPitch = math.clamp(clampedHeadNeckPitch - targetNeckPitch, -cfg.MaxHeadPitchUpDegrees, cfg.MaxHeadPitchDownDegrees);
 
-            // 頭がリミットに達した残余角は首へ再配分し、合計可動域（MaxNeck + MaxHead）へ確実に到達させる
+            // 頭がリミットに達した残余角も首へ再配分し、首＋頭の合算可動域（maxHeadNeck）を完全に使い切る
             targetNeckYaw = math.clamp(clampedHeadNeckYaw - targetHeadYaw, -cfg.MaxNeckYawDegrees, cfg.MaxNeckYawDegrees);
             targetNeckPitch = math.clamp(clampedHeadNeckPitch - targetHeadPitch, -cfg.MaxNeckPitchUpDegrees, cfg.MaxNeckPitchDownDegrees);
 
