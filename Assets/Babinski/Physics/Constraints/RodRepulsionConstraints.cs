@@ -21,8 +21,9 @@ namespace Babinski.Physics.Constraints
         /// 全ガイドロッド間のソフト反発および毛束間クーロン摩擦を射影する。
         /// 単一ペア接触（contactCount == 1）では指定 relaxation とコンプライアンスを厳密保持し、
         /// 16〜24 本束の多重接触時は最大接触多重度で反発係数をソフト化して爆発を防ぐ。
+        /// 重なりがゼロの場合は Pass 2 を早期スキップし、実際に位置更新があった場合のみ true を返す。
         /// </summary>
-        public static void Project(
+        public static bool Project(
             PonytailState state,
             in HairProfile profile,
             in SolverConfig config,
@@ -31,38 +32,17 @@ namespace Babinski.Physics.Constraints
         {
             if (state.RodCount < 2 || state.MaxCollisionRadius <= 0.0f)
             {
-                return;
+                return false;
             }
 
-            float cellSize = math.max(MinCellSize, 2.0f * state.MaxCollisionRadius);
-            float invCellSize = 1.0f / cellSize;
-
-            // 空間ハッシュヘッドと接触多重度カウンタを初期化（Zero-GC）
-            for (int b = 0; b < PonytailState.SpatialHashBucketCount; b++)
-            {
-                state.SpatialHashHeads[b] = -1;
-            }
-
+            PopulateSpatialHash(state);
             for (int i = 0; i < state.TotalNodeCount; i++)
             {
                 state.SpatialHashContactCounts[i] = 0;
             }
 
-            // 固定粒子（InvMass == 0）を含む全粒子を空間ハッシュへ登録し、自由粒子と他ロッド固定粒子間の反発を成立させる
-            for (int r = 0; r < state.RodCount; r++)
-            {
-                for (int i = 0; i < state.NodesPerRod; i++)
-                {
-                    int nodeIdx = state.GetNodeIndex(r, i);
-                    int3 cell = (int3)math.floor(state.Positions[nodeIdx] * invCellSize);
-                    state.SpatialHashCellCoords[nodeIdx] = cell;
-                    int bucket = HashCell(cell);
-                    state.SpatialHashNext[nodeIdx] = state.SpatialHashHeads[bucket];
-                    state.SpatialHashHeads[bucket] = nodeIdx;
-                }
-            }
-
             int nodesPerRod = state.NodesPerRod;
+            bool anyOverlap = false;
 
             // Pass 1: 各粒子の同時オーバーラップ多重度をカウント（多本数密集時の過大押し出し・連鎖爆発を防止）
             for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
@@ -101,6 +81,7 @@ namespace Babinski.Physics.Constraints
                                             {
                                                 state.SpatialHashContactCounts[idxA]++;
                                                 state.SpatialHashContactCounts[idxB]++;
+                                                anyOverlap = true;
                                             }
                                         }
                                     }
@@ -113,9 +94,15 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
+            if (!anyOverlap)
+            {
+                return false;
+            }
+
             float alphaTilde = math.max(0.0f, config.RodRepulsionCompliance) / (dt * dt);
             float muHair = math.max(0.0f, config.HairFriction) * profile.EffectiveHairCohesionScale;
             float baseRelax = math.clamp(relaxation, 0.05f, 1.0f);
+            bool anyMoved = false;
 
             // Pass 2: 接触多重度で正規化したソフト反発と運動量保存クーロン摩擦を射影
             for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
@@ -151,7 +138,10 @@ namespace Babinski.Physics.Constraints
                                     {
                                         int contactMult = math.max(1, math.max(countA, state.SpatialHashContactCounts[idxB]));
                                         float effectiveRelax = baseRelax / contactMult;
-                                        ResolveNodePair(state, idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, effectiveRelax);
+                                        if (ResolveNodePair(state, idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, effectiveRelax))
+                                        {
+                                            anyMoved = true;
+                                        }
                                     }
 
                                     idxB = nextB;
@@ -161,9 +151,177 @@ namespace Babinski.Physics.Constraints
                     }
                 }
             }
+
+            return anyMoved;
         }
 
-        private static void ResolveNodePair(
+        /// <summary>
+        /// 指定した許容重なり率 maxAllowedOverlapRatio = (minDist - dist) / minDist を超える
+        /// ロッド間重なりが（minLocalNodeIndex 以降の自由節点に）存在するかを空間ハッシュで高速判定する。
+        /// </summary>
+        public static bool HasExcessiveOverlap(
+            PonytailState state,
+            float maxAllowedOverlapRatio,
+            int minLocalNodeIndex = 2)
+        {
+            if (state.RodCount < 2 || state.MaxCollisionRadius <= 0.0f)
+            {
+                return false;
+            }
+
+            PopulateSpatialHash(state);
+            int nodesPerRod = state.NodesPerRod;
+            int startNode = math.clamp(minLocalNodeIndex, 1, nodesPerRod);
+            float allowedDistFactor = math.max(0.0f, 1.0f - math.clamp(maxAllowedOverlapRatio, 0.0f, 1.0f));
+            float allowedDistFactorSq = allowedDistFactor * allowedDistFactor;
+
+            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            {
+                for (int i = startNode; i < nodesPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(rodA, i);
+                    float wA = state.InvMasses[idxA];
+                    float rA = state.CollisionRadii[idxA];
+                    float3 xA = state.Positions[idxA];
+                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
+                                int bucket = HashCell(neighborCell);
+                                int idxB = state.SpatialHashHeads[bucket];
+
+                                while (idxB >= 0)
+                                {
+                                    int nextB = state.SpatialHashNext[idxB];
+                                    int rodB = idxB / nodesPerRod;
+                                    int localB = idxB - rodB * nodesPerRod;
+
+                                    if (rodB > rodA &&
+                                        localB >= startNode &&
+                                        math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                    {
+                                        float wSum = wA + state.InvMasses[idxB];
+                                        float minDist = rA + state.CollisionRadii[idxB];
+                                        if (wSum > 0.0f && minDist > 0.0f)
+                                        {
+                                            float distSq = math.lengthsq(state.Positions[idxB] - xA);
+                                            if (distSq < (minDist * minDist) * allowedDistFactorSq)
+                                            {
+                                                return true;
+                                            }
+                                        }
+                                    }
+
+                                    idxB = nextB;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// minLocalNodeIndex 以降の異ロッド粒子ペアにおける最大相対重なり率 (minDist - dist) / minDist を計測する。
+        /// </summary>
+        public static float ComputeMaxPairwiseOverlapRatio(PonytailState state, int minLocalNodeIndex = 1)
+        {
+            if (state.RodCount < 2 || state.MaxCollisionRadius <= 0.0f)
+            {
+                return 0.0f;
+            }
+
+            PopulateSpatialHash(state);
+            int nodesPerRod = state.NodesPerRod;
+            int startNode = math.clamp(minLocalNodeIndex, 1, nodesPerRod);
+            float maxRatio = 0.0f;
+
+            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            {
+                for (int i = startNode; i < nodesPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(rodA, i);
+                    float wA = state.InvMasses[idxA];
+                    float rA = state.CollisionRadii[idxA];
+                    float3 xA = state.Positions[idxA];
+                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
+                                int bucket = HashCell(neighborCell);
+                                int idxB = state.SpatialHashHeads[bucket];
+
+                                while (idxB >= 0)
+                                {
+                                    int nextB = state.SpatialHashNext[idxB];
+                                    int rodB = idxB / nodesPerRod;
+                                    int localB = idxB - rodB * nodesPerRod;
+
+                                    if (rodB > rodA &&
+                                        localB >= startNode &&
+                                        math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                    {
+                                        float wSum = wA + state.InvMasses[idxB];
+                                        float minDist = rA + state.CollisionRadii[idxB];
+                                        if (wSum > 0.0f && minDist > 0.0f)
+                                        {
+                                            float distSq = math.lengthsq(state.Positions[idxB] - xA);
+                                            if (distSq < minDist * minDist)
+                                            {
+                                                float ratio = (minDist - math.sqrt(distSq)) / minDist;
+                                                maxRatio = math.max(maxRatio, ratio);
+                                            }
+                                        }
+                                    }
+
+                                    idxB = nextB;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return maxRatio;
+        }
+
+        private static void PopulateSpatialHash(PonytailState state)
+        {
+            float cellSize = math.max(MinCellSize, 2.0f * state.MaxCollisionRadius);
+            float invCellSize = 1.0f / cellSize;
+
+            for (int b = 0; b < PonytailState.SpatialHashBucketCount; b++)
+            {
+                state.SpatialHashHeads[b] = -1;
+            }
+
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int i = 0; i < state.NodesPerRod; i++)
+                {
+                    int nodeIdx = state.GetNodeIndex(r, i);
+                    int3 cell = (int3)math.floor(state.Positions[nodeIdx] * invCellSize);
+                    state.SpatialHashCellCoords[nodeIdx] = cell;
+                    int bucket = HashCell(cell);
+                    state.SpatialHashNext[nodeIdx] = state.SpatialHashHeads[bucket];
+                    state.SpatialHashHeads[bucket] = nodeIdx;
+                }
+            }
+        }
+
+        private static bool ResolveNodePair(
             PonytailState state,
             int idxA,
             int idxB,
@@ -178,13 +336,13 @@ namespace Babinski.Physics.Constraints
             float wSum = wA + wB;
             if (wSum <= 0.0f)
             {
-                return;
+                return false;
             }
 
             float minDist = state.CollisionRadii[idxA] + state.CollisionRadii[idxB];
             if (minDist <= 0.0f)
             {
-                return;
+                return false;
             }
 
             float3 xA = state.Positions[idxA];
@@ -194,7 +352,7 @@ namespace Babinski.Physics.Constraints
 
             if (distSq >= minDist * minDist)
             {
-                return;
+                return false;
             }
 
             float dist;
@@ -216,7 +374,7 @@ namespace Babinski.Physics.Constraints
             float denom = wSum + alphaTilde;
             if (denom <= 1.0e-20f)
             {
-                return;
+                return false;
             }
 
             // ソフト体積保存反発（XPBD × 接触多重度ヤコビ正規化）
@@ -257,6 +415,8 @@ namespace Babinski.Physics.Constraints
             {
                 state.Positions[idxB] = xB;
             }
+
+            return true;
         }
 
         private static int HashCell(int3 cell)

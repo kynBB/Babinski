@@ -4,13 +4,14 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Collision
 {
     /// <summary>
-    /// 解析ボディ SDF の評価結果（符号付き距離・滑らかな外向き単位法線・ボディ表面のサブステップ変位）。
+    /// 解析ボディ SDF の評価結果（符号付き距離・滑らかな外向き単位法線・ボディ表面のサブステップ変位・支配的プリミティブ ID）。
     /// </summary>
     public struct SdfSample
     {
         public float Distance;
         public float3 Normal;
         public float3 BodyDisplacement;
+        public int DominantPrimitiveIndex;
     }
 
     /// <summary>
@@ -53,6 +54,36 @@ namespace Babinski.Physics.Collision
                 default:
                     return float.PositiveInfinity;
             }
+        }
+
+        /// <summary>
+        /// 単一プリミティブの滑らかな外向き単位法線を四面体中心差分で評価する。
+        /// 複数プリミティブ継ぎ目・コーナーでの接触面別 sticky 再適用時の法線整合検証に使用する。
+        /// </summary>
+        public static float3 EvaluatePrimitiveNormal(
+            SdfPrimitiveType type,
+            in SdfPrimitivePose pose,
+            float3 worldPos)
+        {
+            if (type == SdfPrimitiveType.None)
+            {
+                return float3.zero;
+            }
+
+            const float e = GradientEpsilon;
+            float3 k1 = new float3(1.0f, -1.0f, -1.0f);
+            float3 k2 = new float3(-1.0f, -1.0f, 1.0f);
+            float3 k3 = new float3(-1.0f, 1.0f, -1.0f);
+            float3 k4 = new float3(1.0f, 1.0f, 1.0f);
+
+            float3 grad =
+                k1 * EvaluatePrimitiveDistance(type, pose, worldPos + k1 * e) +
+                k2 * EvaluatePrimitiveDistance(type, pose, worldPos + k2 * e) +
+                k3 * EvaluatePrimitiveDistance(type, pose, worldPos + k3 * e) +
+                k4 * EvaluatePrimitiveDistance(type, pose, worldPos + k4 * e);
+
+            float3 fallback = math.normalizesafe(worldPos - pose.Position, new float3(0.0f, 1.0f, 0.0f));
+            return math.normalizesafe(grad, fallback);
         }
 
         /// <summary>
@@ -139,7 +170,8 @@ namespace Babinski.Physics.Collision
                 {
                     Distance = float.PositiveInfinity,
                     Normal = new float3(0.0f, 1.0f, 0.0f),
-                    BodyDisplacement = float3.zero
+                    BodyDisplacement = float3.zero,
+                    DominantPrimitiveIndex = -1
                 };
             }
 
@@ -148,6 +180,7 @@ namespace Babinski.Physics.Collision
             float3 bodyDispAcc = float3.zero;
             float3 dominantCenter = worldPos;
             float bestRawDist = float.PositiveInfinity;
+            int dominantPrimitiveIndex = -1;
 
             for (int i = 0; i < count; i++)
             {
@@ -164,13 +197,23 @@ namespace Babinski.Physics.Collision
                 {
                     bestRawDist = d;
                     dominantCenter = currPose.Position;
+                    dominantPrimitiveIndex = i;
                 }
 
-                // 該当プリミティブに剛体追従した点が prevTau -> currTau 間で動いた変位を算出
+                // 該当プリミティブに剛体追従した点が prevTau -> currTau 間で動いた変位を算出。
+                // 静止または純粋並進プリミティブではクォータニオン往復の float32 丸め誤差（大半径曲面での微小偽ドリフト）を避け厳密変位を返す。
                 SdfPrimitivePose prevPose = prim.Evaluate(prevTau);
-                float3 localAtCurr = math.mul(math.conjugate(currPose.Rotation), worldPos - currPose.Position);
-                float3 worldAtPrev = prevPose.Position + math.mul(prevPose.Rotation, localAtCurr);
-                float3 primDisp = worldPos - worldAtPrev;
+                float3 primDisp;
+                if (math.all(prevPose.Rotation.value == currPose.Rotation.value))
+                {
+                    primDisp = currPose.Position - prevPose.Position;
+                }
+                else
+                {
+                    float3 relCurr = worldPos - currPose.Position;
+                    quaternion deltaRot = math.mul(prevPose.Rotation, math.conjugate(currPose.Rotation));
+                    primDisp = (currPose.Position - prevPose.Position) + (relCurr - math.mul(deltaRot, relCurr));
+                }
 
                 dAcc = PolynomialSmoothMin(dAcc, d, k, out float weightSecond);
                 bodyDispAcc = math.lerp(bodyDispAcc, primDisp, weightSecond);
@@ -182,7 +225,8 @@ namespace Babinski.Physics.Collision
                 {
                     Distance = float.PositiveInfinity,
                     Normal = new float3(0.0f, 1.0f, 0.0f),
-                    BodyDisplacement = float3.zero
+                    BodyDisplacement = float3.zero,
+                    DominantPrimitiveIndex = -1
                 };
             }
 
@@ -206,7 +250,8 @@ namespace Babinski.Physics.Collision
             {
                 Distance = dAcc,
                 Normal = normal,
-                BodyDisplacement = bodyDispAcc
+                BodyDisplacement = bodyDispAcc,
+                DominantPrimitiveIndex = dominantPrimitiveIndex
             };
         }
 

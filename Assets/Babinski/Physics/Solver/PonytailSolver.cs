@@ -17,6 +17,11 @@ namespace Babinski.Physics.Solver
         private const float StepCountEpsilon = 1.0e-5f;
         private const float StrictPolishRodTriggerRelError = 0.0045f;
         private const float StrictPolishSegmentTriggerRelError = 0.050f;
+        private const float FinalSdfViolationToleranceMeters = 5.0e-4f;
+        private const float FinalMidpointSdfViolationToleranceMeters = 1.0e-3f;
+        private const float FinalDynamicSphereViolationToleranceMeters = 5.0e-4f;
+        private const float FinalRepulsionMaxOverlapRatio = 0.45f;
+        private const int MaxFinalCoexistencePasses = 4;
 
         private readonly Allocator _allocator;
 
@@ -268,44 +273,104 @@ namespace Babinski.Physics.Solver
                 BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
             }
 
-            // Step 4.5: 反復収束後も大せん断・急旋回・衝突押し出しで許容伸縮誤差を超えているロッドのみ
-            // 厳格非伸縮ポリッシュ（SDF 非貫通ガード付き）を適用し、位置更新が発生した場合は
-            // 後続で反発・動的球・ボディ SDF（中点射影＋摩擦含む）を再検証する（最大 3 パスで両制約を同時収束）。
-            const int maxFinalPolishPasses = 3;
-            for (int pass = 0; pass < maxFinalPolishPasses; pass++)
+            // Step 4.5: 最終状態共存保証ループ（非伸縮・ボディ SDF 非貫通・動的球非貫通・ロッド間反発）
+            // 各パスの先頭で全制約の違反量を検証し、全制約が満たされたことを確認した上で初めて抜ける。
+            // 最後の BodySdfCollision.Project 後にも必ず次パスまたはループ後検証で長さ・反発・SDF を再検証し、
+            // 実際に位置更新が生じた場合のみ後段制約を再射影する（通常収束時はガード条件で 0 パス即終了）。
+            bool hasBodySdf = bodySdfRigPair.PrimitiveCount > 0;
+            bool hasDynamicSpheres = stage2Input.DynamicSphereCount > 0;
+            bool hasRodRepulsion = State.RodCount >= 2 && State.MaxCollisionRadius > 0.0f;
+            bool convergedClean = false;
+
+            for (int pass = 0; pass < MaxFinalCoexistencePasses; pass++)
             {
-                bool anyStrictPolished = false;
+                bool needLength = AnyRodExceedsLengthTolerance(
+                    State,
+                    StrictPolishRodTriggerRelError,
+                    StrictPolishSegmentTriggerRelError);
+
+                bool needSdf = hasBodySdf &&
+                    (pass > 0 || Config.EnableSegmentMidpointSdfProjection) &&
+                    HasBodySdfViolation(State, bodySdfRigPair, Config, currTau);
+
+                bool needSphere = hasDynamicSpheres &&
+                    HasDynamicSphereViolation(State, stage2Input, currTau);
+
+                bool needRepulsion = hasRodRepulsion &&
+                    (pass > 0 || hasBodySdf || hasDynamicSpheres) &&
+                    RodRepulsionConstraints.HasExcessiveOverlap(State, FinalRepulsionMaxOverlapRatio, minLocalNodeIndex: 2);
+
+                if (!needLength && !needSdf && !needSphere && !needRepulsion)
+                {
+                    convergedClean = true;
+                    break;
+                }
+
+                bool anyMoved = false;
+
+                if (needLength)
+                {
+                    for (int r = 0; r < State.RodCount; r++)
+                    {
+                        if (ExceedsRodLengthTolerance(State, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
+                        {
+                            anyMoved |= CosseratRodConstraints.ProjectDistanceStrictRootToTip(
+                                State,
+                                r,
+                                bodySdfRigPair,
+                                Config,
+                                prevTau,
+                                currTau);
+                        }
+                    }
+                }
+
+                if ((anyMoved || needRepulsion) && hasRodRepulsion)
+                {
+                    float repRelax = needRepulsion ? 0.25f : 0.10f;
+                    anyMoved |= RodRepulsionConstraints.Project(State, Profile, Config, dt, repRelax);
+                }
+
+                if ((anyMoved || needSphere) && hasDynamicSpheres)
+                {
+                    Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
+                    anyMoved = true;
+                }
+
+                if ((anyMoved || needSdf) && hasBodySdf)
+                {
+                    BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
+                    anyMoved = true;
+                }
+
+                if (!anyMoved)
+                {
+                    convergedClean = true;
+                    break;
+                }
+            }
+
+            // ループ上限に達した場合の最終検証・収束ガード:
+            // 直前の BodySdfCollision.Project がセグメント長を再び崩していれば、SDF 非貫通ガード付きの
+            // 球面厳格距離射影で両制約（非伸縮＋非貫通）を最終状態として確実に両立させる。
+            if (!convergedClean)
+            {
+                bool lengthStillViolated = false;
                 for (int r = 0; r < State.RodCount; r++)
                 {
                     if (ExceedsRodLengthTolerance(State, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
                     {
-                        CosseratRodConstraints.ProjectDistanceStrictRootToTip(
+                        lengthStillViolated |= CosseratRodConstraints.ProjectDistanceStrictRootToTip(
                             State,
                             r,
                             bodySdfRigPair,
                             Config,
                             prevTau,
                             currTau);
-                        anyStrictPolished = true;
                     }
                 }
 
-                if (!anyStrictPolished)
-                {
-                    break;
-                }
-
-                if (State.RodCount >= 2 && State.MaxCollisionRadius > 0.0f)
-                {
-                    RodRepulsionConstraints.Project(State, Profile, Config, dt, 0.05f);
-                }
-
-                if (stage2Input.DynamicSphereCount > 0)
-                {
-                    Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
-                }
-
-                if (bodySdfRigPair.PrimitiveCount > 0)
+                if (lengthStillViolated && hasBodySdf && HasBodySdfViolation(State, bodySdfRigPair, Config, currTau))
                 {
                     BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
                 }
@@ -350,6 +415,117 @@ namespace Babinski.Physics.Solver
                     $"TieFramePair.RodRootOffsets length ({tieFramePair.RodRootOffsets.Length}) must be at least RodCount ({State.RodCount}).",
                     nameof(tieFramePair));
             }
+        }
+
+        private static bool AnyRodExceedsLengthTolerance(
+            PonytailState state,
+            float maxTotalRelError,
+            float maxSegmentRelError)
+        {
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                if (ExceedsRodLengthTolerance(state, r, maxTotalRelError, maxSegmentRelError))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasBodySdfViolation(
+            PonytailState state,
+            in BodySdfRigPair rigPair,
+            in SolverConfig config,
+            float currTau)
+        {
+            float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
+            bool checkMidpoints = config.EnableSegmentMidpointSdfProjection;
+
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int i = 1; i < state.NodesPerRod; i++)
+                {
+                    int nodeIdx = state.GetNodeIndex(r, i);
+                    if (state.InvMasses[nodeIdx] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float contactMargin = state.CollisionRadii[nodeIdx] + clearance;
+                    float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, state.Positions[nodeIdx]);
+                    if (math.isfinite(d) && (contactMargin - d) > FinalSdfViolationToleranceMeters)
+                    {
+                        return true;
+                    }
+                }
+
+                if (checkMidpoints)
+                {
+                    for (int i = 0; i < state.SegmentsPerRod; i++)
+                    {
+                        int idxA = state.GetNodeIndex(r, i);
+                        int idxB = idxA + 1;
+                        if (state.InvMasses[idxA] + state.InvMasses[idxB] <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        float3 mid = 0.5f * (state.Positions[idxA] + state.Positions[idxB]);
+                        float midMargin = 0.5f * (state.CollisionRadii[idxA] + state.CollisionRadii[idxB]) + clearance;
+                        float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
+                        if (math.isfinite(dMid) && (midMargin - dMid) > FinalMidpointSdfViolationToleranceMeters)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasDynamicSphereViolation(
+            PonytailState state,
+            in Stage2Input stage2Input,
+            float currTau)
+        {
+            int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
+            for (int s = 0; s < count; s++)
+            {
+                DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
+                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
+                {
+                    continue;
+                }
+
+                float3 center = sphere.EvaluateCenter(currTau);
+                if (!math.all(math.isfinite(center)))
+                {
+                    continue;
+                }
+
+                for (int r = 0; r < state.RodCount; r++)
+                {
+                    for (int i = 1; i < state.NodesPerRod; i++)
+                    {
+                        int idx = state.GetNodeIndex(r, i);
+                        if (state.InvMasses[idx] <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        float allowedMinDist = math.max(0.0f, sphere.Radius + state.CollisionRadii[idx] - FinalDynamicSphereViolationToleranceMeters);
+                        float distSq = math.lengthsq(state.Positions[idx] - center);
+                        if (distSq < allowedMinDist * allowedMinDist)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
         }
 
         private static bool ExceedsRodLengthTolerance(

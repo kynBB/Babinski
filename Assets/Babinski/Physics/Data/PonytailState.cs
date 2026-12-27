@@ -6,12 +6,66 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Data
 {
     /// <summary>
+    /// ボディ SDF 接触摩擦スロットの接触経路種別。
+    /// </summary>
+    public enum BodyContactKind : byte
+    {
+        None = 0,
+        Node = 1,
+        Midpoint = 2
+    }
+
+    /// <summary>
+    /// 1粒子が同一サブステップ内で接触する個別のボディ SDF 接触面（プリミティブ＋接触経路＋法線）ごとの
+    /// 累積垂直押し出し量および既適用クーロン摩擦補正ベクトル（Zero-GC / Burst 互換固定スロット要素）。
+    /// </summary>
+    public struct BodyContactFrictionSlot
+    {
+        /// <summary>支配的 SDF プリミティブ ID（未使用スロットは -1）。</summary>
+        public int PrimitiveIndex;
+
+        /// <summary>中点接触時のローカルセグメント番号（粒子単体接触では -1）。</summary>
+        public int SubKey;
+
+        /// <summary>接触経路種別（Node / Midpoint）。</summary>
+        public BodyContactKind ContactKind;
+
+        /// <summary>現在の Project パス内で接触が維持・更新されたか（消滅解放の判定用）。</summary>
+        public byte ActiveInCurrentPass;
+
+        /// <summary>この接触面に対するサブステップ内累積垂直押し出し量 [m]。</summary>
+        public float AccumulatedPushout;
+
+        /// <summary>この接触面が粒子位置へ既適用した累積接線摩擦補正ベクトル [m]。</summary>
+        public float3 AccumulatedFrictionApplied;
+
+        /// <summary>保存時に正規化済みの接触外向き単位法線。</summary>
+        public float3 Normal;
+
+        /// <summary>接触点におけるボディ表面のサブステップ変位 [m]。</summary>
+        public float3 BodyDisplacement;
+
+        public static BodyContactFrictionSlot Empty => new BodyContactFrictionSlot
+        {
+            PrimitiveIndex = -1,
+            SubKey = -1,
+            ContactKind = BodyContactKind.None,
+            ActiveInCurrentPass = 0,
+            AccumulatedPushout = 0.0f,
+            AccumulatedFrictionApplied = float3.zero,
+            Normal = float3.zero,
+            BodyDisplacement = float3.zero
+        };
+    }
+
+    /// <summary>
     /// Burst / Zero-GC 前提の SoA（Structure of Arrays）シミュレーション状態コンテナ。
     /// Allocator.Persistent で一度だけ確保し、再利用・明示 Dispose を行う。
     /// </summary>
     public sealed class PonytailState : IDisposable
     {
         public const int SpatialHashBucketCount = 1024;
+        public const int MaxBodyContactSlotsPerNode = 4;
 
         private const float StiffnessZeroThreshold = 1.0e-12f;
         private const float MinInertia = 1.0e-10f;
@@ -56,11 +110,10 @@ namespace Babinski.Physics.Data
         public NativeArray<float3> LambdaRootOrientation;
         public NativeArray<float> LambdaGrabPin;
 
-        // ボディ SDF サブステップ内累積垂直押し出し・摩擦補正履歴（長さ: TotalNodeCount、毎サブステップ 0 クリア）
-        public NativeArray<float> BodyAccumulatedPushout;
-        public NativeArray<float3> BodyAccumulatedFrictionApplied;
-        public NativeArray<float3> BodyLastContactNormal;
-        public NativeArray<float3> BodyLastContactDisplacement;
+        // ボディ SDF サブステップ内接触面別累積垂直押し出し・摩擦補正履歴
+        // （長さ: TotalNodeCount * MaxBodyContactSlotsPerNode および TotalNodeCount、毎サブステップ 0 クリア）
+        public NativeArray<BodyContactFrictionSlot> BodyContactSlots;
+        public NativeArray<int> BodyContactSlotCounts;
 
         // Stage 2 掴みピン監視テレメトリ（長さ: Stage2Input.MaxGrabPins）
         public NativeArray<float> GrabPinTensionsNewtons;
@@ -104,10 +157,16 @@ namespace Babinski.Physics.Data
             LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
             LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
-            BodyAccumulatedPushout = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            BodyAccumulatedFrictionApplied = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            BodyLastContactNormal = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            BodyLastContactDisplacement = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            BodyContactSlots = new NativeArray<BodyContactFrictionSlot>(
+                TotalNodeCount * MaxBodyContactSlotsPerNode,
+                allocator,
+                NativeArrayOptions.ClearMemory);
+            BodyContactSlotCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+            for (int i = 0; i < BodyContactSlots.Length; i++)
+            {
+                BodyContactSlots[i] = BodyContactFrictionSlot.Empty;
+            }
 
             GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
             GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
@@ -133,6 +192,43 @@ namespace Babinski.Physics.Data
         public int GetSegmentIndex(int rodIndex, int localSegmentIndex)
         {
             return rodIndex * SegmentsPerRod + localSegmentIndex;
+        }
+
+        public int GetBodyContactSlotIndex(int nodeIdx, int slotOffset)
+        {
+            return nodeIdx * MaxBodyContactSlotsPerNode + slotOffset;
+        }
+
+        /// <summary>
+        /// 指定ノードが現在のサブステップ内で保持している全アクティブ接触スロットの累積押し出し量合計を返す。
+        /// </summary>
+        public float GetTotalBodyAccumulatedPushout(int nodeIdx)
+        {
+            int count = BodyContactSlotCounts[nodeIdx];
+            int baseIdx = nodeIdx * MaxBodyContactSlotsPerNode;
+            float sum = 0.0f;
+            for (int s = 0; s < count; s++)
+            {
+                sum += BodyContactSlots[baseIdx + s].AccumulatedPushout;
+            }
+
+            return sum;
+        }
+
+        /// <summary>
+        /// 指定ノードが現在のサブステップ内で保持している全アクティブ接触スロットの既適用摩擦補正ベクトル合計を返す。
+        /// </summary>
+        public float3 GetTotalBodyAccumulatedFriction(int nodeIdx)
+        {
+            int count = BodyContactSlotCounts[nodeIdx];
+            int baseIdx = nodeIdx * MaxBodyContactSlotsPerNode;
+            float3 sum = float3.zero;
+            for (int s = 0; s < count; s++)
+            {
+                sum += BodyContactSlots[baseIdx + s].AccumulatedFrictionApplied;
+            }
+
+            return sum;
         }
 
         /// <summary>
@@ -319,10 +415,19 @@ namespace Babinski.Physics.Data
 
             for (int i = 0; i < TotalNodeCount; i++)
             {
-                BodyAccumulatedPushout[i] = 0.0f;
-                BodyAccumulatedFrictionApplied[i] = float3.zero;
-                BodyLastContactNormal[i] = float3.zero;
-                BodyLastContactDisplacement[i] = float3.zero;
+                int activeCount = BodyContactSlotCounts[i];
+                if (activeCount > 0)
+                {
+                    int baseIdx = i * MaxBodyContactSlotsPerNode;
+                    int clearLimit = math.min(activeCount, MaxBodyContactSlotsPerNode);
+                    for (int s = 0; s < clearLimit; s++)
+                    {
+                        BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
+                    }
+
+                    BodyContactSlotCounts[i] = 0;
+                }
+
                 SpatialHashContactCounts[i] = 0;
             }
         }
@@ -367,10 +472,8 @@ namespace Babinski.Physics.Data
             if (LambdaRootOrientation.IsCreated) LambdaRootOrientation.Dispose();
             if (LambdaGrabPin.IsCreated) LambdaGrabPin.Dispose();
 
-            if (BodyAccumulatedPushout.IsCreated) BodyAccumulatedPushout.Dispose();
-            if (BodyAccumulatedFrictionApplied.IsCreated) BodyAccumulatedFrictionApplied.Dispose();
-            if (BodyLastContactNormal.IsCreated) BodyLastContactNormal.Dispose();
-            if (BodyLastContactDisplacement.IsCreated) BodyLastContactDisplacement.Dispose();
+            if (BodyContactSlots.IsCreated) BodyContactSlots.Dispose();
+            if (BodyContactSlotCounts.IsCreated) BodyContactSlotCounts.Dispose();
 
             if (GrabPinTensionsNewtons.IsCreated) GrabPinTensionsNewtons.Dispose();
             if (GrabPinSlipped.IsCreated) GrabPinSlipped.Dispose();
