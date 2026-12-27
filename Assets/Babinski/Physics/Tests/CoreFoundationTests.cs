@@ -423,6 +423,16 @@ namespace Babinski.Physics.Tests
             SolverConfig sanitizedInfConfig = infGravityConfig.Sanitized();
             AssertFloat3Close(SolverConfig.Default.Gravity, sanitizedInfConfig.Gravity, 1e-6f);
             Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, sanitizedInfConfig.RootOrientationCompliance, 1e-9f);
+
+            SolverConfig negInfRootConfig = SolverConfig.Default;
+            negInfRootConfig.RootOrientationCompliance = float.NegativeInfinity;
+            SolverConfig sanitizedNegInfConfig = negInfRootConfig.Sanitized();
+            Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, sanitizedNegInfConfig.RootOrientationCompliance, 1e-9f);
+
+            SolverConfig freePivotConfig = SolverConfig.Default;
+            freePivotConfig.RootOrientationCompliance = float.PositiveInfinity;
+            SolverConfig sanitizedFreePivotConfig = freePivotConfig.Sanitized();
+            Assert.IsTrue(float.IsPositiveInfinity(sanitizedFreePivotConfig.RootOrientationCompliance));
         }
 
         [Test]
