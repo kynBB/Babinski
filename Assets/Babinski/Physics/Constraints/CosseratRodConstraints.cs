@@ -1,3 +1,4 @@
+using System;
 using Babinski.Physics.Data;
 using Babinski.Physics.Solver;
 using Unity.Mathematics;
@@ -80,6 +81,8 @@ namespace Babinski.Physics.Constraints
         /// <summary>
         /// Bend-Twist 制約を Root-to-Tip 順で射影する。
         /// 指数剛性勾配コンプライアンスと XPBD 制約内粘性減衰（gamma = beta_bt / dt）を適用する。
+        /// 制約無効化は <see cref="float.PositiveInfinity"/> のみとし、NaN / -Infinity は無言スキップせず例外で顕在化させる。
+        /// 有限の負コンプライアンスは符号反転発散を防ぐため 0 へ安全クランプする。
         /// </summary>
         public static void ProjectBendTwistRootToTip(
             PonytailState state,
@@ -100,8 +103,19 @@ namespace Babinski.Physics.Constraints
 
                 float alphaBend = state.BendCompliances[segA];
                 float alphaTwist = state.TwistCompliances[segA];
-                bool hasBend = math.isfinite(alphaBend);
-                bool hasTwist = math.isfinite(alphaTwist);
+
+                if (math.isnan(alphaBend) || float.IsNegativeInfinity(alphaBend))
+                {
+                    throw new ArgumentException("Bend compliance must not be NaN or NegativeInfinity.", nameof(state));
+                }
+
+                if (math.isnan(alphaTwist) || float.IsNegativeInfinity(alphaTwist))
+                {
+                    throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.", nameof(state));
+                }
+
+                bool hasBend = !float.IsPositiveInfinity(alphaBend);
+                bool hasTwist = !float.IsPositiveInfinity(alphaTwist);
 
                 if (!hasBend && !hasTwist)
                 {
@@ -131,7 +145,8 @@ namespace Babinski.Physics.Constraints
 
                 if (hasBend)
                 {
-                    float alphaTildeBend = alphaBend * invDtSq;
+                    float safeAlphaBend = math.max(0.0f, alphaBend);
+                    float alphaTildeBend = safeAlphaBend * invDtSq;
                     float denomBend = effectiveW + alphaTildeBend;
                     if (denomBend > DenomEpsilon)
                     {
@@ -142,7 +157,8 @@ namespace Babinski.Physics.Constraints
 
                 if (hasTwist)
                 {
-                    float alphaTildeTwist = alphaTwist * invDtSq;
+                    float safeAlphaTwist = math.max(0.0f, alphaTwist);
+                    float alphaTildeTwist = safeAlphaTwist * invDtSq;
                     float denomTwist = effectiveW + alphaTildeTwist;
                     if (denomTwist > DenomEpsilon)
                     {
@@ -172,7 +188,8 @@ namespace Babinski.Physics.Constraints
 
         /// <summary>
         /// 根元固定端（Clamped Cantilever）：曲げ剛性と独立に、第0セグメント姿勢を極小コンプライアンスで TieFrame へ拘束する。
-        /// コンプライアンスに非有限値（<see cref="float.PositiveInfinity"/> 等）が明示指定された場合のみ拘束を無効化する。
+        /// 拘束無効化は <see cref="float.PositiveInfinity"/> が明示指定された場合のみとし、
+        /// NaN / -Infinity は例外を送出、有限の負値は符号反転発散を防ぐため 0 へ安全クランプする。
         /// </summary>
         public static void ProjectRootOrientation(
             PonytailState state,
@@ -183,7 +200,12 @@ namespace Babinski.Physics.Constraints
             float dampingBeta,
             float dt)
         {
-            if (!math.isfinite(compliance))
+            if (math.isnan(compliance) || float.IsNegativeInfinity(compliance))
+            {
+                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(compliance));
+            }
+
+            if (float.IsPositiveInfinity(compliance))
             {
                 return;
             }
@@ -195,8 +217,9 @@ namespace Babinski.Physics.Constraints
                 return;
             }
 
+            float safeCompliance = math.max(0.0f, compliance);
             float invDt = 1.0f / dt;
-            float alphaTilde = compliance * invDt * invDt;
+            float alphaTilde = safeCompliance * invDt * invDt;
             float gamma = math.max(0.0f, dampingBeta) * invDt;
             float denom = (1.0f + gamma) * wQ + alphaTilde;
             if (denom <= DenomEpsilon)

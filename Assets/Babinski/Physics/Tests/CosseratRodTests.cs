@@ -1,4 +1,6 @@
+using System;
 using Babinski.Physics.Config;
+using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Babinski.Physics.Solver;
 using NUnit.Framework;
@@ -391,6 +393,109 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(0.0f, state.Velocities[idx2].x, 1e-6f);
             Assert.AreEqual(0.0f, state.Velocities[idx2].y, 1e-6f);
             Assert.AreEqual(expectedVz, state.Velocities[idx2].z, 1e-6f);
+        }
+
+        [Test]
+        public void CosseratRodConstraints_NaNOrNegativeInfinityComplianceThrowsInsteadOfSilentDisable()
+        {
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 4;
+            float dt = SolverConfig.Default.FixedSubstepDt;
+
+            using var state = new PonytailState(profile, Allocator.Temp);
+            int seg0 = state.GetSegmentIndex(0, 0);
+
+            // BendCompliances の NaN / -Infinity は無言スキップせず例外送出
+            state.BendCompliances[seg0] = float.NaN;
+            Assert.Throws<ArgumentException>(() => CosseratRodConstraints.ProjectBendTwistRootToTip(state, 0, dt, 0.0f));
+
+            state.BendCompliances[seg0] = float.NegativeInfinity;
+            Assert.Throws<ArgumentException>(() => CosseratRodConstraints.ProjectBendTwistRootToTip(state, 0, dt, 0.0f));
+
+            // TwistCompliances の NaN / -Infinity も同様に例外送出
+            state.ApplyProfileParameters(profile);
+            state.TwistCompliances[seg0] = float.NaN;
+            Assert.Throws<ArgumentException>(() => CosseratRodConstraints.ProjectBendTwistRootToTip(state, 0, dt, 0.0f));
+
+            state.TwistCompliances[seg0] = float.NegativeInfinity;
+            Assert.Throws<ArgumentException>(() => CosseratRodConstraints.ProjectBendTwistRootToTip(state, 0, dt, 0.0f));
+
+            // PositiveInfinity のみ例外なしで制約無効化
+            state.BendCompliances[seg0] = float.PositiveInfinity;
+            state.TwistCompliances[seg0] = float.PositiveInfinity;
+            Assert.DoesNotThrow(() => CosseratRodConstraints.ProjectBendTwistRootToTip(state, 0, dt, 0.0f));
+
+            // ProjectRootOrientation でも NaN / -Infinity は例外送出、+Infinity のみ無効化
+            Assert.Throws<ArgumentException>(() =>
+                CosseratRodConstraints.ProjectRootOrientation(state, 0, quaternion.identity, quaternion.identity, float.NaN, 0.0f, dt));
+            Assert.Throws<ArgumentException>(() =>
+                CosseratRodConstraints.ProjectRootOrientation(state, 0, quaternion.identity, quaternion.identity, float.NegativeInfinity, 0.0f, dt));
+            Assert.DoesNotThrow(() =>
+                CosseratRodConstraints.ProjectRootOrientation(state, 0, quaternion.identity, quaternion.identity, float.PositiveInfinity, 0.0f, dt));
+        }
+
+        [Test]
+        public void CosseratRodConstraints_NegativeFiniteComplianceClampsSafelyWithoutSignFlipOrDivergence()
+        {
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 4;
+            float dt = SolverConfig.Default.FixedSubstepDt;
+
+            // 1. ProjectBendTwistRootToTip に有限の負コンプライアンスが混入しても符号反転・発散せず目標姿勢側へ収束すること
+            using (var bendState = new PonytailState(profile, Allocator.Temp))
+            {
+                int seg0 = bendState.GetSegmentIndex(0, 0);
+                int seg1 = bendState.GetSegmentIndex(0, 1);
+                bendState.Orientations[seg0] = quaternion.identity;
+                bendState.PrevOrientations[seg0] = quaternion.identity;
+                bendState.Orientations[seg1] = quaternion.RotateX(math.radians(30.0f));
+                bendState.PrevOrientations[seg1] = bendState.Orientations[seg1];
+                bendState.BendCompliances[seg0] = -1.0e-2f;
+                bendState.TwistCompliances[seg0] = -1.0e-2f;
+
+                float initialErr = math.length(CosseratMath.ComputeDarbouxError(
+                    bendState.Orientations[seg0], bendState.Orientations[seg1], bendState.SegmentLength, float3.zero));
+
+                CosseratRodConstraints.ProjectBendTwistRootToTip(bendState, 0, dt, 0.0f);
+                AssertAllFinite(bendState);
+
+                float afterErr = math.length(CosseratMath.ComputeDarbouxError(
+                    bendState.Orientations[seg0], bendState.Orientations[seg1], bendState.SegmentLength, float3.zero));
+                Assert.Less(afterErr, initialErr, "Negative finite bend/twist compliance must clamp to 0 and reduce error instead of flipping sign.");
+            }
+
+            // 2. ProjectRootOrientation に有限の負コンプライアンスが渡されても 0 へ安全クランプされ TieFrame 側へ収束すること
+            using (var rootState = new PonytailState(profile, Allocator.Temp))
+            {
+                int seg0 = rootState.GetSegmentIndex(0, 0);
+                quaternion tilted = quaternion.RotateX(math.radians(25.0f));
+                rootState.Orientations[seg0] = tilted;
+                rootState.PrevOrientations[seg0] = tilted;
+
+                float initialDot = math.abs(math.dot(rootState.Orientations[seg0].value, quaternion.identity.value));
+                CosseratRodConstraints.ProjectRootOrientation(
+                    rootState,
+                    0,
+                    quaternion.identity,
+                    quaternion.identity,
+                    compliance: -1.0e-2f,
+                    dampingBeta: 0.0f,
+                    dt: dt);
+                AssertAllFinite(rootState);
+
+                float afterDot = math.abs(math.dot(rootState.Orientations[seg0].value, quaternion.identity.value));
+                Assert.Greater(afterDot, initialDot, "Negative finite root compliance must clamp to 0 and pull segment 0 toward TieFrame without sign flip.");
+            }
+        }
+
+        [Test]
+        public void PhysicsKpiMeasurer_RejectsMultiRodProfileWithoutSingleRodConversion()
+        {
+            HairProfile bundle = HairProfile.Default; // RodCount = 16
+            Assert.Throws<ArgumentException>(() =>
+                PhysicsKpiMeasurer.MeasureStandardPonytailKpis(bundle, SolverConfig.Default));
         }
 
         private static TieFrame MakeHeadOrbitalTie(float yawRadians, float headRadius)
