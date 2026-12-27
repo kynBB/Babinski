@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Babinski.Physics.Data;
 using Unity.Mathematics;
 
@@ -12,6 +13,8 @@ namespace Babinski.Physics.Diagnostics
         public float Min;
         public float Max;
         public float HalfAmplitude;
+        public float PositiveHalfAmplitude;
+        public float NegativeHalfAmplitude;
         public float PeakAbs;
         public float EstimatedPeriodSeconds;
         public int RisingCrossingCount;
@@ -203,8 +206,8 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 初期ピーク振幅から包絡線（以降の最大絶対振幅）が targetRatio（既定 10%）以下に
-        /// 収束するまでの減衰時間 [s] を算出する。期間内に減衰しきらない場合は PositiveInfinity を返す。
+        /// 初期ピーク振幅からピーク包絡線が targetRatio（既定 10%）以下へ交差するまでの減衰時間 [s] を
+        /// 半周期ごとのピーク包絡線抽出＋線形補間で算出する。期間内に減衰しきらない場合は PositiveInfinity を返す。
         /// </summary>
         public static float EstimateDecayTimeToRatioSeconds(
             float[] signal,
@@ -212,16 +215,22 @@ namespace Babinski.Physics.Diagnostics
             float targetRatio = 0.10f,
             float equilibriumValue = 0.0f)
         {
-            if (signal == null || signal.Length < 2 || sampleDt <= 0.0f)
+            if (signal == null || signal.Length < 2 || sampleDt <= 0.0f || !math.isfinite(sampleDt))
             {
                 return float.NaN;
             }
 
             float initialPeak = 0.0f;
+            int initialPeakIndex = 0;
             int initialWindow = math.min(signal.Length, math.max(1, (int)math.ceil(0.25f / sampleDt)));
             for (int i = 0; i < initialWindow; i++)
             {
-                initialPeak = math.max(initialPeak, math.abs(signal[i] - equilibriumValue));
+                float a = math.abs(signal[i] - equilibriumValue);
+                if (a > initialPeak)
+                {
+                    initialPeak = a;
+                    initialPeakIndex = i;
+                }
             }
 
             if (initialPeak <= 1.0e-7f)
@@ -231,51 +240,141 @@ namespace Babinski.Physics.Diagnostics
 
             float threshold = initialPeak * math.clamp(targetRatio, 1.0e-4f, 0.99f);
 
-            // 末尾から逆走査して「最後にくしきい値を超えた時刻」を厳密に特定する
-            int lastAboveIndex = -1;
-            for (int i = signal.Length - 1; i >= 0; i--)
+            // 同符号の半周期（ローブ）ごとに最大絶対振幅のピーク (t, peakAmp) を抽出し、ピーク包絡線を構築する
+            var peakTimes = new List<double>();
+            var peakAmps = new List<float>();
+
+            int currentSign = 0;
+            float lobeBestAmp = -1.0f;
+            int lobeBestIdx = initialPeakIndex;
+
+            for (int i = initialPeakIndex; i < signal.Length; i++)
             {
-                if (math.abs(signal[i] - equilibriumValue) > threshold)
+                float y = signal[i] - equilibriumValue;
+                float a = math.abs(y);
+                int sign = y > 0.0f ? 1 : (y < 0.0f ? -1 : 0);
+                if (sign == 0)
                 {
-                    lastAboveIndex = i;
+                    continue;
+                }
+
+                if (currentSign == 0)
+                {
+                    currentSign = sign;
+                    lobeBestAmp = a;
+                    lobeBestIdx = i;
+                }
+                else if (sign == currentSign)
+                {
+                    if (a > lobeBestAmp)
+                    {
+                        lobeBestAmp = a;
+                        lobeBestIdx = i;
+                    }
+                }
+                else
+                {
+                    peakTimes.Add(lobeBestIdx * (double)sampleDt);
+                    peakAmps.Add(lobeBestAmp);
+                    currentSign = sign;
+                    lobeBestAmp = a;
+                    lobeBestIdx = i;
+                }
+            }
+
+            if (currentSign != 0)
+            {
+                peakTimes.Add(lobeBestIdx * (double)sampleDt);
+                peakAmps.Add(lobeBestAmp);
+            }
+
+            // ゼロ交差を持たない単調減衰波形（ローブ数 < 2）はサンプル間の線形補間へフォールバックする
+            if (peakAmps.Count < 2)
+            {
+                int lastAboveIndex = -1;
+                for (int i = signal.Length - 1; i >= 0; i--)
+                {
+                    if (math.abs(signal[i] - equilibriumValue) > threshold)
+                    {
+                        lastAboveIndex = i;
+                        break;
+                    }
+                }
+
+                if (lastAboveIndex < 0)
+                {
+                    return 0.0f;
+                }
+
+                if (lastAboveIndex >= signal.Length - 1)
+                {
+                    return float.PositiveInfinity;
+                }
+
+                float a0 = math.abs(signal[lastAboveIndex] - equilibriumValue);
+                float a1 = math.abs(signal[lastAboveIndex + 1] - equilibriumValue);
+                float denom = a0 - a1;
+                double frac = denom > 1.0e-12f ? (double)(a0 - threshold) / denom : 0.0;
+                return (float)((lastAboveIndex + frac) * sampleDt);
+            }
+
+            // 末尾から逆走査して「最後に閾値を超えたピーク」と「次の閾値以下ピーク」の間で線形補間する
+            int lastAbovePeak = -1;
+            for (int k = peakAmps.Count - 1; k >= 0; k--)
+            {
+                if (peakAmps[k] > threshold)
+                {
+                    lastAbovePeak = k;
                     break;
                 }
             }
 
-            if (lastAboveIndex < 0)
+            if (lastAbovePeak < 0)
             {
                 return 0.0f;
             }
 
-            if (lastAboveIndex >= signal.Length - 1)
+            if (lastAbovePeak >= peakAmps.Count - 1)
             {
                 return float.PositiveInfinity;
             }
 
-            return (lastAboveIndex + 1) * sampleDt;
+            double t0 = peakTimes[lastAbovePeak];
+            double t1 = peakTimes[lastAbovePeak + 1];
+            float p0 = peakAmps[lastAbovePeak];
+            float p1 = peakAmps[lastAbovePeak + 1];
+            float peakDenom = p0 - p1;
+            double peakFrac = peakDenom > 1.0e-12f ? (double)(p0 - threshold) / peakDenom : 0.0;
+            return (float)(t0 + peakFrac * (t1 - t0));
         }
 
         /// <summary>
         /// 根元入力波形から毛先応答波形への立ち上がり伝播遅延 [s] を算出する。
-        /// それぞれのピーク振幅の thresholdFraction（既定 15%）を初めて超えた時刻の差（線形補間付き）を返す。
+        /// 各波形の平衡値（未指定時は初期サンプル値）を差し引いたうえで、ピーク振幅の
+        /// thresholdFraction（既定 15%）を初めて超えた時刻の差（線形補間付き）を返す。
         /// </summary>
         public static float EstimateOnsetPropagationDelaySeconds(
             float[] rootSignal,
             float[] tipSignal,
             float sampleDt,
-            float thresholdFraction = 0.15f)
+            float thresholdFraction = 0.15f,
+            float rootEquilibrium = float.NaN,
+            float tipEquilibrium = float.NaN)
         {
             if (rootSignal == null || tipSignal == null || rootSignal.Length != tipSignal.Length || rootSignal.Length < 2 || sampleDt <= 0.0f)
             {
                 return float.NaN;
             }
 
+            float rootBaseline = math.isfinite(rootEquilibrium) ? rootEquilibrium : rootSignal[0];
+            float tipBaseline = math.isfinite(tipEquilibrium) ? tipEquilibrium : tipSignal[0];
+
             float rootPeak = 0.0f;
             float tipPeak = 0.0f;
             for (int i = 0; i < rootSignal.Length; i++)
             {
-                rootPeak = math.max(rootPeak, math.abs(rootSignal[i]));
-                tipPeak = math.max(tipPeak, math.abs(tipSignal[i]));
+                rootPeak = math.max(rootPeak, math.abs(rootSignal[i] - rootBaseline));
+                tipPeak = math.max(tipPeak, math.abs(tipSignal[i] - tipBaseline));
             }
 
             if (rootPeak <= 1.0e-7f || tipPeak <= 1.0e-7f)
@@ -286,8 +385,8 @@ namespace Babinski.Physics.Diagnostics
             float rootThreshold = rootPeak * math.clamp(thresholdFraction, 0.01f, 0.95f);
             float tipThreshold = tipPeak * math.clamp(thresholdFraction, 0.01f, 0.95f);
 
-            double tRoot = FindFirstMagnitudeCrossingTime(rootSignal, sampleDt, rootThreshold);
-            double tTip = FindFirstMagnitudeCrossingTime(tipSignal, sampleDt, tipThreshold);
+            double tRoot = FindFirstMagnitudeCrossingTime(rootSignal, rootBaseline, sampleDt, rootThreshold);
+            double tTip = FindFirstMagnitudeCrossingTime(tipSignal, tipBaseline, sampleDt, tipThreshold);
 
             if (double.IsNaN(tRoot) || double.IsNaN(tTip))
             {
@@ -298,7 +397,7 @@ namespace Babinski.Physics.Diagnostics
         }
 
         /// <summary>
-        /// 根元波形と毛先波形の相互相関最大ピークから伝播遅延 [s] を推定する。
+        /// 根元波形と毛先波形の平均除去・正規化相互相関の最大ピークから伝播遅延 [s] を推定する。
         /// </summary>
         public static float EstimateCrossCorrelationLagSeconds(
             float[] rootSignal,
@@ -319,31 +418,61 @@ namespace Babinski.Physics.Diagnostics
 
             for (int lag = 0; lag <= maxLagSamples; lag++)
             {
-                double dot = 0.0;
                 int count = n - lag;
-                for (int i = 0; i < count; i++)
+                if (count < 2)
                 {
-                    dot += (double)rootSignal[i] * tipSignal[i + lag];
+                    break;
                 }
 
-                if (dot > bestCorr)
+                double meanRoot = 0.0;
+                double meanTip = 0.0;
+                for (int i = 0; i < count; i++)
                 {
-                    bestCorr = dot;
+                    meanRoot += rootSignal[i];
+                    meanTip += tipSignal[i + lag];
+                }
+
+                meanRoot /= count;
+                meanTip /= count;
+
+                double dot = 0.0;
+                double normRootSq = 0.0;
+                double normTipSq = 0.0;
+                for (int i = 0; i < count; i++)
+                {
+                    double dr = rootSignal[i] - meanRoot;
+                    double dtVal = tipSignal[i + lag] - meanTip;
+                    dot += dr * dtVal;
+                    normRootSq += dr * dr;
+                    normTipSq += dtVal * dtVal;
+                }
+
+                double denom = Math.Sqrt(normRootSq * normTipSq);
+                if (denom <= 1.0e-12)
+                {
+                    continue;
+                }
+
+                double corr = dot / denom;
+                if (corr > bestCorr)
+                {
+                    bestCorr = corr;
                     bestLag = lag;
                 }
             }
 
-            return bestLag * sampleDt;
+            return double.IsNegativeInfinity(bestCorr) ? float.NaN : bestLag * sampleDt;
         }
 
         /// <summary>
-        /// 定常区間（steadyStartIndex 以降）の左右スイング統計量と推定周期を集計する。
+        /// 定常区間（steadyStartIndex 以降）の左右スイング統計量（左右別の片振幅を含む）と推定周期を集計する。
         /// </summary>
         public static LateralSwingStats MeasureSteadyStateLateralSwing(
             float[] lateralSignal,
             float sampleDt,
             int steadyStartIndex,
-            float minPeriodSeconds = 0.25f)
+            float minPeriodSeconds = 0.25f,
+            float equilibriumValue = 0.0f)
         {
             if (lateralSignal == null || lateralSignal.Length < 3 || sampleDt <= 0.0f)
             {
@@ -360,8 +489,11 @@ namespace Babinski.Physics.Diagnostics
                 float v = lateralSignal[i];
                 minVal = math.min(minVal, v);
                 maxVal = math.max(maxVal, v);
-                peakAbs = math.max(peakAbs, math.abs(v));
+                peakAbs = math.max(peakAbs, math.abs(v - equilibriumValue));
             }
+
+            float positiveHalfAmp = math.max(0.0f, maxVal - equilibriumValue);
+            float negativeHalfAmp = math.max(0.0f, equilibriumValue - minVal);
 
             float center = 0.5f * (minVal + maxVal);
             double firstCrossing = -1.0;
@@ -400,23 +532,25 @@ namespace Babinski.Physics.Diagnostics
                 Min = minVal,
                 Max = maxVal,
                 HalfAmplitude = 0.5f * (maxVal - minVal),
+                PositiveHalfAmplitude = positiveHalfAmp,
+                NegativeHalfAmplitude = negativeHalfAmp,
                 PeakAbs = peakAbs,
                 EstimatedPeriodSeconds = period,
                 RisingCrossingCount = risingCount
             };
         }
 
-        private static double FindFirstMagnitudeCrossingTime(float[] signal, float sampleDt, float threshold)
+        private static double FindFirstMagnitudeCrossingTime(float[] signal, float baseline, float sampleDt, float threshold)
         {
-            if (math.abs(signal[0]) >= threshold)
+            if (math.abs(signal[0] - baseline) >= threshold)
             {
                 return 0.0;
             }
 
             for (int i = 0; i < signal.Length - 1; i++)
             {
-                float a0 = math.abs(signal[i]);
-                float a1 = math.abs(signal[i + 1]);
+                float a0 = math.abs(signal[i] - baseline);
+                float a1 = math.abs(signal[i + 1] - baseline);
                 if (a0 < threshold && a1 >= threshold)
                 {
                     float denom = a1 - a0;
