@@ -29,7 +29,10 @@ namespace Babinski.Unity.UI
         private const int SliderSlotWindSpeed = 7;
         private const int SliderSlotTurbulence = 8;
         private const int SliderSlotTurbFreq = 9;
-        private const int SliderSlotCount = 10;
+        private const int SliderSlotBodyStaticFriction = 10;
+        private const int SliderSlotBodyDynamicFriction = 11;
+        private const int SliderSlotBodySmoothMinK = 12;
+        private const int SliderSlotCount = 13;
 
         private const string PeriodSettlingText = "Est. Period T1: -- (settling / static)";
         private const string PlaybackPausedText = "Playback: PAUSED  [Space/N/R/B/K/H]";
@@ -78,7 +81,7 @@ namespace Babinski.Unity.UI
         [SerializeField] private bool _showControls = true;
         [SerializeField] private bool _showKpiHud = true;
 
-        private Rect _kpiRect = new Rect(12.0f, 12.0f, 305.0f, 224.0f);
+        private Rect _kpiRect = new Rect(12.0f, 12.0f, 305.0f, 244.0f);
         private Rect _controlRect = new Rect(0.0f, 12.0f, 340.0f, 720.0f);
         private Rect _showHudToggleRect = new Rect(0.0f, 12.0f, 122.0f, 26.0f);
         private Vector2 _scrollPos;
@@ -99,6 +102,9 @@ namespace Babinski.Unity.UI
         private GUIContent _kpiPeriodContent;
         private GUIContent _kpiStateFiniteOkContent;
         private GUIContent _kpiStateNonFiniteContent;
+        private GUIContent _kpiRigDummyContent;
+        private GUIContent _kpiRigHs2OkContent;
+        private GUIContent _kpiRigHs2BlockedContent;
         private GUIContent _kpiPlaybackContent;
 
         private bool _kpiInitialized;
@@ -248,6 +254,9 @@ namespace Babinski.Unity.UI
                 _kpiPeriodContent = new GUIContent(PeriodSettlingText);
                 _kpiStateFiniteOkContent = new GUIContent("State: FINITE OK");
                 _kpiStateNonFiniteContent = new GUIContent("State: NON-FINITE DETECTED!");
+                _kpiRigDummyContent = new GUIContent("Rig: Dummy Upper Body SDF");
+                _kpiRigHs2OkContent = new GUIContent("Rig: HS2 Humanoid (SI OK)");
+                _kpiRigHs2BlockedContent = new GUIContent("Rig: HS2 Humanoid (SI BLOCKED)");
                 _kpiPlaybackContent = new GUIContent(PlaybackPausedText);
 
                 for (int i = 0; i < SliderSlotCount; i++)
@@ -357,6 +366,19 @@ namespace Babinski.Unity.UI
             GUILayout.Label(kpi.IsAllFinite ? _kpiStateFiniteOkContent : _kpiStateNonFiniteContent);
             GUI.color = prevColor;
 
+            GUIContent rigContent;
+            if (_runner.CharacterRigBinding != null)
+            {
+                rigContent = _runner.CharacterRigBinding.IsScaleValid
+                    ? _kpiRigHs2OkContent
+                    : _kpiRigHs2BlockedContent;
+            }
+            else
+            {
+                rigContent = _kpiRigDummyContent;
+            }
+
+            GUILayout.Label(rigContent);
             GUILayout.Label(_kpiPlaybackContent);
 
             GUILayout.EndArea();
@@ -519,7 +541,7 @@ namespace Babinski.Unity.UI
             DrawWindEnvironmentSection(richLabel, isRepaint);
             GUILayout.Space(8.0f);
 
-            DrawMotionPresetSection(richLabel);
+            DrawMotionPresetSection(richLabel, isRepaint);
             GUILayout.Space(8.0f);
 
             DrawVisualizationSection(richLabel);
@@ -673,7 +695,7 @@ namespace Babinski.Unity.UI
             }
 
             // 5. 結び目位置（ハイポニー〜ローポニー）
-            if (_runner.MotionDriver != null)
+            if (_runner.MotionDriver != null || _runner.IsUsingCharacterRig)
             {
                 _runner.TieElevationDegrees = DrawLabeledSlider(
                     SliderSlotTieHeight,
@@ -742,15 +764,23 @@ namespace Babinski.Unity.UI
             GUILayout.EndHorizontal();
         }
 
-        private void DrawMotionPresetSection(GUIStyle richLabel)
+        private void DrawMotionPresetSection(GUIStyle richLabel, bool isRepaint)
         {
-            if (_runner.MotionDriver == null)
+            if (_runner.MotionDriver == null && !_runner.IsUsingCharacterRig)
             {
                 return;
             }
 
-            GUILayout.Label("<b>4. Standard Motion Presets</b>", richLabel);
-            MotionPreset active = _runner.MotionDriver.Preset;
+            GUILayout.Label("<b>4. Standard Motion & LookAt IK</b>", richLabel);
+
+            if (_runner.LookAtIkController != null)
+            {
+                _runner.LookAtIkController.LookAtEnabled = GUILayout.Toggle(
+                    _runner.LookAtIkController.LookAtEnabled,
+                    "Mouse LookAt IK (Eye -> Head -> Neck)");
+            }
+
+            MotionPreset active = _runner.ActiveMotionPreset;
             for (int i = 0; i < MotionPresets.Length; i++)
             {
                 MotionPreset preset = MotionPresets[i];
@@ -771,6 +801,39 @@ namespace Babinski.Unity.UI
 
                 GUI.color = prev;
             }
+
+            GUILayout.Space(4.0f);
+            GUILayout.Label("<i>Shoulder / Body Collision Tuning</i>", richLabel);
+            _runner.BodyStaticFriction = DrawLabeledSlider(
+                SliderSlotBodyStaticFriction,
+                "Static mu_s",
+                _runner.BodyStaticFriction,
+                0.0f,
+                1.0f,
+                2,
+                "",
+                isRepaint);
+            _runner.BodyDynamicFriction = DrawLabeledSlider(
+                SliderSlotBodyDynamicFriction,
+                "Dynamic mu_d",
+                _runner.BodyDynamicFriction,
+                0.0f,
+                _runner.BodyStaticFriction,
+                2,
+                "",
+                isRepaint);
+            _runner.BodySmoothMinK = DrawLabeledSlider(
+                SliderSlotBodySmoothMinK,
+                "Smooth-Min k",
+                _runner.BodySmoothMinK,
+                0.0f,
+                0.06f,
+                3,
+                " m",
+                isRepaint);
+            _runner.EnableSegmentMidpointSdfProjection = GUILayout.Toggle(
+                _runner.EnableSegmentMidpointSdfProjection,
+                "Segment Midpoint Anti-Clip");
         }
 
         private void DrawVisualizationSection(GUIStyle richLabel)
@@ -870,7 +933,7 @@ namespace Babinski.Unity.UI
         {
             ref SliderLabelCache cache = ref _sliderCaches[slotIndex];
             bool finite = math.isfinite(value);
-            float scale = decimals == 0 ? 1.0f : (decimals == 1 ? 10.0f : 100.0f);
+            float scale = decimals == 0 ? 1.0f : (decimals == 1 ? 10.0f : (decimals == 2 ? 100.0f : 1000.0f));
             int quantized = finite ? (int)math.round(math.clamp(value, -1.0e6f, 1.0e6f) * scale) : 0;
 
             if (!cache.Initialized || (isRepaint && (cache.LastFinite != finite || cache.LastQuantized != quantized)))

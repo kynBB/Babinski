@@ -75,10 +75,80 @@ namespace Babinski.Physics.Collision
 
             float muStatic = config.BodyStaticFriction;
             float muDynamic = config.BodyDynamicFriction;
+            float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
+            bool projectMidpoints = config.EnableSegmentMidpointSdfProjection;
 
             for (int r = 0; r < state.RodCount; r++)
             {
-                // 第0粒子は TieFrame 固定端（InvMass == 0）のため自由粒子 1..NodesPerRod-1 のみ対象
+                // 1. セグメント中点の事前押し出し（鎖骨・肩の曲面稜線への弦食い込み防止、任意有効）
+                if (projectMidpoints)
+                {
+                    for (int i = 0; i < state.SegmentsPerRod; i++)
+                    {
+                        int idxA = state.GetNodeIndex(r, i);
+                        int idxB = idxA + 1;
+                        float wA = state.InvMasses[idxA];
+                        float wB = state.InvMasses[idxB];
+                        float wSum = wA + wB;
+                        if (wSum <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        float3 xA = state.Positions[idxA];
+                        float3 xB = state.Positions[idxB];
+                        float3 mid = 0.5f * (xA + xB);
+                        float midMargin = 0.5f * (state.CollisionRadii[idxA] + state.CollisionRadii[idxB]) + clearance;
+
+                        float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
+                        if (midMargin - dMid <= 0.0f || !math.isfinite(dMid))
+                        {
+                            continue;
+                        }
+
+                        SdfSample midSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, mid);
+                        float midPen = midMargin - midSample.Distance;
+                        if (midPen <= 0.0f || !math.isfinite(midPen))
+                        {
+                            continue;
+                        }
+
+                        float shareA = wA / wSum;
+                        float shareB = wB / wSum;
+
+                        // 中点 m = 0.5*(xA + xB) を midPen だけ法線方向へ押し出すため、
+                        // XPBD 勾配 (0.5*n, 0.5*n) に従い各端点の押し出し量を 2 * midPen * share とする。
+                        if (wA > 0.0f)
+                        {
+                            float pushA = 2.0f * midPen * shareA;
+                            float3 pushedA = xA + midSample.Normal * pushA;
+                            state.Positions[idxA] = ApplyCoulombFriction(
+                                pushedA,
+                                state.PrevPositions[idxA],
+                                midSample.BodyDisplacement,
+                                midSample.Normal,
+                                pushA,
+                                muStatic,
+                                muDynamic);
+                        }
+
+                        if (wB > 0.0f)
+                        {
+                            float pushB = 2.0f * midPen * shareB;
+                            float3 pushedB = xB + midSample.Normal * pushB;
+                            state.Positions[idxB] = ApplyCoulombFriction(
+                                pushedB,
+                                state.PrevPositions[idxB],
+                                midSample.BodyDisplacement,
+                                midSample.Normal,
+                                pushB,
+                                muStatic,
+                                muDynamic);
+                        }
+                    }
+                }
+
+                // 2. 第0粒子は TieFrame 固定端（InvMass == 0）のため自由粒子 1..NodesPerRod-1 へ厳格押し出し＋相対クーロン摩擦
                 for (int i = 1; i < state.NodesPerRod; i++)
                 {
                     int nodeIdx = state.GetNodeIndex(r, i);
@@ -88,7 +158,7 @@ namespace Babinski.Physics.Collision
                     }
 
                     float3 x = state.Positions[nodeIdx];
-                    float contactMargin = state.CollisionRadii[nodeIdx];
+                    float contactMargin = state.CollisionRadii[nodeIdx] + clearance;
 
                     // 非接触粒子はスカラー距離のみで早期棄却（勾配・ボディ変位評価を省略）
                     float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, x);

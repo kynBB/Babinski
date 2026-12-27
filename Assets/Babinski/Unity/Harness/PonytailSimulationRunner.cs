@@ -50,6 +50,8 @@ namespace Babinski.Unity.Harness
         [Header("References")]
         [SerializeField] private StandardMotionDriver _motionDriver;
         [SerializeField] private Hs2CharacterRigBinding _characterRigBinding;
+        [SerializeField] private HumanoidStandardMotionDriver _humanoidMotionDriver;
+        [SerializeField] private HumanoidLookAtIkController _lookAtIkController;
         [SerializeField] private Transform _externalTieTransform;
 
         [Header("Topology (Rebuilt on Reset)")]
@@ -72,6 +74,16 @@ namespace Babinski.Unity.Harness
         [Header("Collision & Wind")]
         [FormerlySerializedAs("_enableBodySdf")]
         [SerializeField] private bool _enableBodySdfCollision = true;
+        [SerializeField] private bool _applyHs2ShoulderTuningOnRigBind = true;
+        // 仕様既定値（design_spec_v2 §3.3: mu_s = 0.45, mu_d = 0.30, clearance = 0.0, midpoint = false）を維持。
+        // Hs2ShoulderTuned（0.48 / 0.28）は _applyHs2ShoulderTuningOnRigBind 等の明示条件でのみ適用する。
+        [Range(0.0f, 1.2f)]
+        [SerializeField] private float _bodyStaticFriction = 0.45f;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _bodyDynamicFriction = 0.30f;
+        [Range(0.0f, 0.01f)]
+        [SerializeField] private float _bodySurfaceClearanceMeters = 0.0f;
+        [SerializeField] private bool _enableSegmentMidpointSdfProjection = false;
         [Range(0.0f, 12.0f)]
         [SerializeField] private float _windSpeedMetersPerSec = 0.0f;
         [Range(-180.0f, 180.0f)]
@@ -122,7 +134,29 @@ namespace Babinski.Unity.Harness
         public PonytailState State => _solver != null && !_solver.IsDisposed ? _solver.State : null;
         public StandardMotionDriver MotionDriver => _motionDriver;
         public Hs2CharacterRigBinding CharacterRigBinding => _characterRigBinding;
+        public HumanoidStandardMotionDriver HumanoidMotionDriver => _humanoidMotionDriver;
+        public HumanoidLookAtIkController LookAtIkController => _lookAtIkController;
         public bool IsUsingCharacterRig => _characterRigBinding != null && _characterRigBinding.IsReadyForSimulation;
+        private bool HasActiveHumanoidMotionDriver =>
+            _humanoidMotionDriver != null &&
+            _humanoidMotionDriver.enabled &&
+            (IsUsingCharacterRig || _humanoidMotionDriver.HasBoundRig);
+        private bool HasActiveLookAtIkController =>
+            _lookAtIkController != null &&
+            _lookAtIkController.enabled &&
+            (IsUsingCharacterRig || _lookAtIkController.HasBoundRig);
+        public MotionPreset ActiveMotionPreset
+        {
+            get
+            {
+                if (HasActiveHumanoidMotionDriver)
+                {
+                    return _humanoidMotionDriver.Preset;
+                }
+
+                return _motionDriver != null ? _motionDriver.Preset : MotionPreset.Idle;
+            }
+        }
         public MotionFrameSample CurrentMotionSample => _currMotionSample;
         public BodySdfRigPair LastBodySdfRigPair => _lastBodySdfRigPair;
         public float LastBodySdfEvalTau => _lastBodySdfEvalTau;
@@ -204,6 +238,105 @@ namespace Babinski.Unity.Harness
         {
             get => _enableBodySdfCollision;
             set => _enableBodySdfCollision = value;
+        }
+
+        public float BodyStaticFriction
+        {
+            get => _bodyStaticFriction;
+            set
+            {
+                float clamped = math.clamp(value, 0.0f, 1.2f);
+                if (math.abs(clamped - _bodyStaticFriction) > 1e-4f)
+                {
+                    _bodyStaticFriction = clamped;
+                    _bodyDynamicFriction = math.min(_bodyDynamicFriction, _bodyStaticFriction);
+                    ApplyRuntimeSolverConfig();
+                }
+            }
+        }
+
+        public float BodyDynamicFriction
+        {
+            get => _bodyDynamicFriction;
+            set
+            {
+                float clamped = math.clamp(value, 0.0f, _bodyStaticFriction);
+                if (math.abs(clamped - _bodyDynamicFriction) > 1e-4f)
+                {
+                    _bodyDynamicFriction = clamped;
+                    ApplyRuntimeSolverConfig();
+                }
+            }
+        }
+
+        public float BodySurfaceClearanceMeters
+        {
+            get => _bodySurfaceClearanceMeters;
+            set
+            {
+                float clamped = math.clamp(value, 0.0f, 0.01f);
+                if (math.abs(clamped - _bodySurfaceClearanceMeters) > 1e-5f)
+                {
+                    _bodySurfaceClearanceMeters = clamped;
+                    ApplyRuntimeSolverConfig();
+                }
+            }
+        }
+
+        public bool EnableSegmentMidpointSdfProjection
+        {
+            get => _enableSegmentMidpointSdfProjection;
+            set
+            {
+                if (_enableSegmentMidpointSdfProjection != value)
+                {
+                    _enableSegmentMidpointSdfProjection = value;
+                    ApplyRuntimeSolverConfig();
+                }
+            }
+        }
+
+        public float BodySmoothMinK
+        {
+            get
+            {
+                if (_characterRigBinding != null && _characterRigBinding.HasResolvedBones)
+                {
+                    return _characterRigBinding.SmoothMinK;
+                }
+
+                return _motionDriver != null ? _motionDriver.SmoothMinK : 0.03f;
+            }
+            set
+            {
+                float clamped = math.clamp(value, 0.0f, 0.08f);
+                bool changed = math.abs(clamped - BodySmoothMinK) > 1e-5f;
+                if (_characterRigBinding != null)
+                {
+                    _characterRigBinding.SmoothMinK = clamped;
+                }
+
+                if (_motionDriver != null)
+                {
+                    _motionDriver.SmoothMinK = clamped;
+                }
+
+                if (changed)
+                {
+                    ApplyRuntimeSolverConfig();
+                }
+            }
+        }
+
+        public void ApplyHs2ShoulderCollisionTuning()
+        {
+            BodyCollisionTuningProfile tuned = BodyCollisionTuningProfile.Hs2ShoulderTuned;
+            _bodyStaticFriction = tuned.BodyStaticFriction;
+            _bodyDynamicFriction = tuned.BodyDynamicFriction;
+            _bodySurfaceClearanceMeters = tuned.BodySurfaceClearanceMeters;
+            _enableSegmentMidpointSdfProjection = tuned.EnableSegmentMidpointSdfProjection;
+            BodySmoothMinK = tuned.SmoothMinK;
+            ApplyRuntimeSolverConfig();
         }
 
         public float WindSpeedMetersPerSec
@@ -301,6 +434,22 @@ namespace Babinski.Unity.Harness
             _loggedScaleGuardBlock = false;
             _wasBlockedByScaleGuard = false;
             _hasInitializedPose = false;
+            if (_applyHs2ShoulderTuningOnRigBind && binding != null && (binding.IsReadyForSimulation || binding.IsBodyScaleValid))
+            {
+                ApplyHs2ShoulderCollisionTuning();
+            }
+        }
+
+        public void SetHumanoidControllers(
+            HumanoidStandardMotionDriver humanoidMotionDriver,
+            HumanoidLookAtIkController lookAtIkController)
+        {
+            _humanoidMotionDriver = humanoidMotionDriver;
+            _lookAtIkController = lookAtIkController;
+            if (_lookAtIkController != null)
+            {
+                _lookAtIkController.SetSimulationRunner(this);
+            }
         }
 
         /// <summary>
@@ -332,12 +481,16 @@ namespace Babinski.Unity.Harness
 
         public void SelectMotionPreset(MotionPreset preset, bool resetSimulation = true)
         {
-            if (_motionDriver == null)
+            if (_motionDriver != null)
             {
-                return;
+                _motionDriver.Preset = preset;
             }
 
-            _motionDriver.Preset = preset;
+            if (HasActiveHumanoidMotionDriver)
+            {
+                _humanoidMotionDriver.Preset = preset;
+            }
+
             if (resetSimulation)
             {
                 ResetSimulation(applyFigureEightPerturbation: preset == MotionPreset.FigureEightJogging);
@@ -379,6 +532,17 @@ namespace Babinski.Unity.Harness
             _historyCount = 0;
             _historySampleAccumulator = 0.0f;
 
+            if (HasActiveHumanoidMotionDriver)
+            {
+                _humanoidMotionDriver.ResetToRestPose();
+                _humanoidMotionDriver.EvaluateAndApplyBeforePhysics(0.0f, forceApply: true);
+            }
+
+            if (HasActiveLookAtIkController)
+            {
+                _lookAtIkController.ResetLookAt();
+            }
+
             _currMotionSample = EvaluateCurrentPose(0.0f, captureFreshBonePose: true);
             _prevMotionSample = _currMotionSample;
             if (_hasBonePoseSnapshot)
@@ -389,6 +553,7 @@ namespace Babinski.Unity.Harness
             _lastBodySdfRigPair = BuildVisualBodySdfRigPair(_prevMotionSample, _currMotionSample);
             _lastBodySdfEvalTau = 1.0f;
 
+            _solver.UpdateConfig(BuildSolverConfig());
             _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
             _solver.Reset(_currMotionSample.TieFrame);
             // 定常風パラメータはリセット後も保持し、実状態と一致する WindField を反映する（無風化は ClearWind を使用）
@@ -409,7 +574,7 @@ namespace Babinski.Unity.Harness
 
             // 8の字パラメトリック共振プリセット開始時は重力静定後の 1mm 微小横摂動を予約する
             _pendingFigureEightPerturbation = applyFigureEightPerturbation ||
-                                              (_motionDriver != null && _motionDriver.Preset == MotionPreset.FigureEightJogging);
+                                              ActiveMotionPreset == MotionPreset.FigureEightJogging;
 
             UpdateKpiSnapshot(0.0f, 0);
         }
@@ -426,6 +591,28 @@ namespace Babinski.Unity.Harness
                 _characterRigBinding = GetComponent<Hs2CharacterRigBinding>();
             }
 
+            if (_humanoidMotionDriver == null)
+            {
+                _humanoidMotionDriver = GetComponent<HumanoidStandardMotionDriver>();
+            }
+
+            if (_lookAtIkController == null)
+            {
+                _lookAtIkController = GetComponent<HumanoidLookAtIkController>();
+            }
+
+            if (_lookAtIkController != null)
+            {
+                _lookAtIkController.SetSimulationRunner(this);
+            }
+
+            if (_applyHs2ShoulderTuningOnRigBind &&
+                _characterRigBinding != null &&
+                (_characterRigBinding.IsReadyForSimulation || _characterRigBinding.IsBodyScaleValid))
+            {
+                ApplyHs2ShoulderCollisionTuning();
+            }
+
             EnsureSolverCreated();
         }
 
@@ -439,9 +626,14 @@ namespace Babinski.Unity.Harness
 
         private void OnValidate()
         {
+            _bodyStaticFriction = math.clamp(_bodyStaticFriction, 0.0f, 1.2f);
+            _bodyDynamicFriction = math.clamp(_bodyDynamicFriction, 0.0f, _bodyStaticFriction);
+            _bodySurfaceClearanceMeters = math.clamp(_bodySurfaceClearanceMeters, 0.0f, 0.01f);
+
             if (Application.isPlaying)
             {
                 ApplyRuntimeProfile();
+                ApplyRuntimeSolverConfig();
             }
         }
 
@@ -486,6 +678,7 @@ namespace Babinski.Unity.Harness
             if (_isPaused && !runSingleSubstep && !runSingleFrame)
             {
                 // 一時停止中でも結び目高さ・風スライダー変更が静止画／KPI HUD に反映されるように可視化用 SDF と風状態を更新
+                PrepareHumanoidPoseBeforePhysics(_motionTime, 0.0f);
                 _currMotionSample = EvaluateCurrentPose(_motionTime, captureFreshBonePose: true);
                 if (_hasBonePoseSnapshot)
                 {
@@ -538,6 +731,9 @@ namespace Babinski.Unity.Harness
                 _gustRemainingSeconds = math.max(0.0f, _gustRemainingSeconds - simDt);
             }
 
+            // 1 フレーム遅延ゼロ保証:
+            // Animator -> HumanoidStandardMotion -> HumanoidLookAtIK -> TieFrame / BodySDF 取得 -> Physics Substeps
+            PrepareHumanoidPoseBeforePhysics(candidateMotionTime, simDt);
             MotionFrameSample candidateSample = EvaluateCurrentPose(candidateMotionTime, captureFreshBonePose: true);
             TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, candidateSample.TieFrame);
             BodySdfRigPair visualBodySdf = BuildVisualBodySdfRigPair(_prevMotionSample, candidateSample);
@@ -629,7 +825,7 @@ namespace Babinski.Unity.Harness
             if (_solver == null || _solver.IsDisposed)
             {
                 HairProfile profile = BuildHairProfile();
-                SolverConfig config = SolverConfig.Default;
+                SolverConfig config = BuildSolverConfig();
                 MotionFrameSample initial = EvaluateInitialPoseForBootstrap();
 
                 _solver = new PonytailSolver(profile, config, initial.TieFrame, Allocator.Persistent);
@@ -768,6 +964,40 @@ namespace Babinski.Unity.Harness
         private static bool IsPonytailLengthInSiRange(float value)
         {
             return math.isfinite(value) && value >= MinLengthMeters && value <= MaxLengthMeters;
+        }
+
+        private void ApplyRuntimeSolverConfig()
+        {
+            if (_solver == null || _solver.IsDisposed)
+            {
+                return;
+            }
+
+            _solver.UpdateConfig(BuildSolverConfig());
+        }
+
+        private SolverConfig BuildSolverConfig()
+        {
+            SolverConfig config = SolverConfig.Default;
+            config.BodyStaticFriction = _bodyStaticFriction;
+            config.BodyDynamicFriction = math.min(_bodyDynamicFriction, _bodyStaticFriction);
+            config.SmoothMinK = BodySmoothMinK;
+            config.BodySurfaceClearanceMeters = _bodySurfaceClearanceMeters;
+            config.EnableSegmentMidpointSdfProjection = _enableSegmentMidpointSdfProjection;
+            return config.Sanitized();
+        }
+
+        private void PrepareHumanoidPoseBeforePhysics(float simTime, float ikDeltaTime)
+        {
+            if (HasActiveHumanoidMotionDriver)
+            {
+                _humanoidMotionDriver.EvaluateAndApplyBeforePhysics(simTime, forceApply: true);
+            }
+
+            if (HasActiveLookAtIkController)
+            {
+                _lookAtIkController.EvaluateAndApplyBeforePhysics(ikDeltaTime, forceApply: true);
+            }
         }
 
         private HairProfile BuildHairProfile()
