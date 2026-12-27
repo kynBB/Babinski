@@ -9,7 +9,7 @@ namespace Babinski.Physics.Config
     /// <see cref="StudioPreset"/> JSON ファイルの安全な保存・読込・一覧取得ユーティリティ（Pure C# / UnityEngine 非依存）。
     /// - ディレクトリ閉じ込め（<see cref="ResolveSafePresetPath"/>）によるパストラバーサル・Windows 予約名・非 .json 拡張子拒否。
     /// - UTF-8 (BOM なし) 一時ファイル書込→原子的置換による途中破損防止。
-    /// - 読込サイズ上限（1 MiB）チェック。
+    /// - 読込サイズ上限（1 MiB）チェック（ストリーム実読込で TOCTOU 対策）。
     /// </summary>
     public static class StudioPresetFileStore
     {
@@ -285,7 +285,7 @@ namespace Babinski.Physics.Config
         }
 
         /// <summary>
-        /// 指定 .json ファイルからプリセットを読み込み・検証・復元する。
+        /// 指定 .json ファイルからプリセットを読み込み・検証・復元する（ストリーム実読込で上限バイト数を厳守）。
         /// </summary>
         public static bool TryLoadFromFile(
             string filePath,
@@ -328,14 +328,26 @@ namespace Babinski.Physics.Config
             string json;
             try
             {
-                FileInfo info = new FileInfo(fullPath);
-                if (info.Length > MaxPresetFileBytes)
+                using FileStream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using MemoryStream buffer = new MemoryStream();
+                byte[] chunk = new byte[8192];
+                long totalRead = 0;
+                int read;
+                while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
                 {
-                    validation.AddError("io", $"Preset file size ({info.Length} bytes) exceeds maximum allowed ({MaxPresetFileBytes} bytes).");
-                    return false;
+                    totalRead += read;
+                    if (totalRead > MaxPresetFileBytes)
+                    {
+                        validation.AddError("io", $"Preset file size exceeds maximum allowed ({MaxPresetFileBytes} bytes).");
+                        return false;
+                    }
+
+                    buffer.Write(chunk, 0, read);
                 }
 
-                json = File.ReadAllText(fullPath, Utf8NoBom);
+                byte[] bytes = buffer.ToArray();
+                int offset = (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ? 3 : 0;
+                json = Utf8NoBom.GetString(bytes, offset, bytes.Length - offset);
             }
             catch (Exception ex)
             {
@@ -347,7 +359,7 @@ namespace Babinski.Physics.Config
         }
 
         /// <summary>
-        /// 指定ディレクトリ直下のプリセット .json ファイルパスを決定論的昇順で列挙する。
+        /// 指定ディレクトリ直下のプリセット .json ファイルパスを決定論的昇順（OrdinalIgnoreCase + Ordinal タイブレーク）で列挙する。
         /// </summary>
         public static string[] ListPresetFiles(string directory)
         {
@@ -357,7 +369,11 @@ namespace Babinski.Physics.Config
             }
 
             string[] files = Directory.GetFiles(directory, "*" + PresetExtension, SearchOption.TopDirectoryOnly);
-            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            Array.Sort(files, (a, b) =>
+            {
+                int ci = StringComparer.OrdinalIgnoreCase.Compare(a, b);
+                return ci != 0 ? ci : StringComparer.Ordinal.Compare(a, b);
+            });
             return files;
         }
     }

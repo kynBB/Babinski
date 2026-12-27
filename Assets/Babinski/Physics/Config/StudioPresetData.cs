@@ -44,6 +44,14 @@ namespace Babinski.Physics.Config
                 math.isfinite(A) ? math.clamp(A, 0.0f, 1.0f) : math.clamp(fallback.A, 0.0f, 1.0f));
         }
 
+        public string ToHexRgb()
+        {
+            byte r = ToByte(R);
+            byte g = ToByte(G);
+            byte b = ToByte(B);
+            return string.Format(CultureInfo.InvariantCulture, "#{0:X2}{1:X2}{2:X2}", r, g, b);
+        }
+
         public string ToHexRgba()
         {
             byte r = ToByte(R);
@@ -54,7 +62,7 @@ namespace Babinski.Physics.Config
         }
 
         /// <summary>
-        /// #RRGGBB または #RRGGBBAA（先頭 # 任意）をパースする。
+        /// #RRGGBB または #RRGGBBAA（先頭 # 任意、内部空白不可）を厳格パースする。
         /// </summary>
         public static bool TryParseHex(string hex, out PresetColorRgba color)
         {
@@ -120,11 +128,23 @@ namespace Babinski.Physics.Config
 
         private static bool TryParseHexByte(string text, int startIndex, out byte value)
         {
-            return byte.TryParse(
-                text.Substring(startIndex, 2),
-                NumberStyles.HexNumber,
-                CultureInfo.InvariantCulture,
-                out value);
+            value = 0;
+            if (!TryHexDigit(text[startIndex], out int hi) || !TryHexDigit(text[startIndex + 1], out int lo))
+            {
+                return false;
+            }
+
+            value = (byte)((hi << 4) | lo);
+            return true;
+        }
+
+        private static bool TryHexDigit(char c, out int digit)
+        {
+            if (c >= '0' && c <= '9') { digit = c - '0'; return true; }
+            if (c >= 'a' && c <= 'f') { digit = c - 'a' + 10; return true; }
+            if (c >= 'A' && c <= 'F') { digit = c - 'A' + 10; return true; }
+            digit = 0;
+            return false;
         }
     }
 
@@ -255,6 +275,8 @@ namespace Babinski.Physics.Config
 
         /// <summary>
         /// 稼働中の <see cref="HairProfile"/>・<see cref="SolverConfig"/>・毛量からプリセットを生成する。
+        /// 基準長換算後の質量が [MinTotalMassKg, MaxTotalMassKg] を超える境界ケースでは、
+        /// 往復等価性を保つため自動的に <see cref="ScaleMassWithLength"/> を false にして実質量を保持する。
         /// </summary>
         public static StudioPhysicsPreset FromProfiles(
             in HairProfile hair,
@@ -265,15 +287,27 @@ namespace Babinski.Physics.Config
             HairProfile cleanHair = hair.Sanitized();
             SolverConfig cleanSolver = solver.Sanitized();
             float clampedLength = math.clamp(cleanHair.LengthMeters, MinLengthMeters, MaxLengthMeters);
-            float baseMass = scaleMassWithLength
-                ? (cleanHair.TotalMassKg * (ReferenceLengthMeters / clampedLength))
-                : cleanHair.TotalMassKg;
+            bool effectiveScale = scaleMassWithLength;
+            float baseMass = cleanHair.TotalMassKg;
+
+            if (effectiveScale)
+            {
+                float candidateBase = cleanHair.TotalMassKg * (ReferenceLengthMeters / clampedLength);
+                if (!math.isfinite(candidateBase) || candidateBase < MinTotalMassKg || candidateBase > MaxTotalMassKg)
+                {
+                    effectiveScale = false;
+                }
+                else
+                {
+                    baseMass = candidateBase;
+                }
+            }
 
             return new StudioPhysicsPreset
             {
                 LengthMeters = clampedLength,
                 TotalMassKg = baseMass,
-                ScaleMassWithLength = scaleMassWithLength,
+                ScaleMassWithLength = effectiveScale,
                 StiffnessScale = cleanHair.StiffnessScale,
                 Wetness = cleanHair.Wetness,
                 ActiveStrandCount = activeStrandCount,
@@ -467,6 +501,22 @@ namespace Babinski.Physics.Config
             {
                 char ch = raw[i];
                 if (ch < 0x20 && ch != '\t')
+                {
+                    continue;
+                }
+
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (i + 1 < raw.Length && char.IsLowSurrogate(raw[i + 1]) && sb.Length + 1 < maxLength)
+                    {
+                        sb.Append(ch);
+                        sb.Append(raw[++i]);
+                    }
+
+                    continue;
+                }
+
+                if (char.IsLowSurrogate(ch))
                 {
                     continue;
                 }
