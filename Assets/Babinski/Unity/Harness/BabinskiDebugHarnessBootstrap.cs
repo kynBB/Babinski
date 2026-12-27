@@ -110,7 +110,7 @@ namespace Babinski.Unity.Harness
                 lookAtIk.Configure(rigBinding, humanoidMotion, targetCam, hud, orbitCamera, runner);
             }
 
-            stage2.Configure(runner, rigBinding, humanoidMotion, lookAtIk, orbitCamera, mainCam, hud);
+            stage2.Configure(runner, rigBinding, humanoidMotion, lookAtIk, orbitCamera, targetCam, hud);
             hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer, stage2);
         }
 

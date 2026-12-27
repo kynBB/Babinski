@@ -140,6 +140,7 @@ namespace Babinski.Unity.Harness
             {
                 BodyRootPosition = bodyPos,
                 BodyRootRotation = bodyRot,
+                HeadLocalRotation = headLocalRot,
                 TieFrame = new TieFrame(worldTiePos, worldTieRot)
             };
         }
