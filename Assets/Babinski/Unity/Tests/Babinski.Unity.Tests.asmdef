@@ -4,6 +4,7 @@
     "references": [
         "Babinski.Physics",
         "Babinski.Unity",
+        "Babinski.Unity.Editor",
         "Unity.Mathematics",
         "Unity.Collections",
         "UnityEngine.TestRunner",
