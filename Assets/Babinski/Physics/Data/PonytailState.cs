@@ -65,8 +65,9 @@ namespace Babinski.Physics.Data
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
 
-        // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
+        // 結び目ローカルの既定根元オフセット配列および Burst IJob 渡し用作業コピー（長さ: RodCount）
         public NativeArray<float3> DefaultRodRootOffsets;
+        public NativeArray<float3> WorkingRodRootOffsets;
 
         public PonytailState(in HairProfile rawProfile, Allocator allocator = Allocator.Persistent)
         {
@@ -105,6 +106,7 @@ namespace Babinski.Physics.Data
             SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
 
             DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+            WorkingRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
 
             IsCreated = true;
 
@@ -244,7 +246,7 @@ namespace Babinski.Physics.Data
         {
             EnsureCreated();
 
-            quaternion rot = math.normalizesafe(tieFrame.Rotation);
+            quaternion rot = math.normalizesafe(tieFrame.Rotation, quaternion.identity);
             float3 dir = math.mul(rot, new float3(0.0f, 0.0f, 1.0f));
             bool useCustomOffsets = customRootOffsets.IsCreated;
             if (useCustomOffsets && customRootOffsets.Length < RodCount)
@@ -353,6 +355,7 @@ namespace Babinski.Physics.Data
             if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
+            if (WorkingRodRootOffsets.IsCreated) WorkingRodRootOffsets.Dispose();
 
             IsCreated = false;
         }

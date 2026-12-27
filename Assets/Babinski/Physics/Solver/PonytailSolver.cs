@@ -4,6 +4,7 @@ using Babinski.Physics.Config;
 using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Unity.Collections;
+using Unity.Jobs;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Solver
@@ -11,6 +12,8 @@ namespace Babinski.Physics.Solver
     /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
     /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
+    /// 既定で <see cref="SolverExecutionMode.BurstJob"/>（<see cref="PonytailSubstepBurstJob"/>）を使用し、
+    /// 数値等価性監査向けに既存の <see cref="SolverExecutionMode.Managed"/> 経路も切替可能に保持する。
     /// </summary>
     public sealed class PonytailSolver : IDisposable
     {
@@ -21,6 +24,9 @@ namespace Babinski.Physics.Solver
         public PonytailState State { get; private set; }
         public HairProfile Profile { get; private set; }
         public SolverConfig Config { get; private set; }
+
+        /// <summary>サブステップの実行バックエンド（既定: BurstCompile 対応 IJob）。</summary>
+        public SolverExecutionMode ExecutionMode { get; set; }
 
         /// <summary>固定サブステップ用の時間アキュムレータ [s]。</summary>
         public float TimeAccumulator { get; private set; }
@@ -40,9 +46,13 @@ namespace Babinski.Physics.Solver
             in HairProfile profile,
             in SolverConfig config,
             in TieFrame initialTieFrame,
-            Allocator allocator = Allocator.Persistent)
+            Allocator allocator = Allocator.Persistent,
+            SolverExecutionMode executionMode = SolverExecutionMode.BurstJob)
         {
-            _allocator = allocator;
+            // Unity Jobs / Burst IJob は Allocator.Temp の NativeArray を受け付けないため、
+            // PonytailSolver が所有し Dispose() で明示解放する State には Job 安全な Allocator.Persistent を使用する。
+            _allocator = allocator == Allocator.Temp ? Allocator.Persistent : allocator;
+            ExecutionMode = executionMode;
             Profile = profile.Sanitized();
             Config = config.Sanitized();
             State = new PonytailState(Profile, _allocator);
@@ -169,6 +179,27 @@ namespace Babinski.Physics.Solver
 
             LastSubstepCount = substepCount;
 
+            if (ExecutionMode == SolverExecutionMode.BurstJob)
+            {
+                PonytailSubstepBurstJob job = CreateSubstepBurstJob(
+                    substepCount,
+                    dt,
+                    tieFramePair,
+                    bodySdfRigPair,
+                    windField,
+                    stage2Input);
+
+                job.Run();
+
+                LastEvaluatedTieFrame = tieFramePair.Evaluate(1.0f);
+                for (int k = 0; k < substepCount; k++)
+                {
+                    TotalSimulatedTime += dt;
+                }
+
+                return;
+            }
+
             for (int k = 1; k <= substepCount; k++)
             {
                 float prevTau = (float)(k - 1) / substepCount;
@@ -176,6 +207,90 @@ namespace Babinski.Physics.Solver
                 float substepTimeOffset = (k - 1) * dt;
                 StepSingleSubstep(dt, prevTau, currTau, substepTimeOffset, tieFramePair, bodySdfRigPair, windField, stage2Input);
             }
+        }
+
+        /// <summary>
+        /// 現在の State・Profile・Config とフレーム入力から、Run() / Schedule() 双方で実行可能な
+        /// BurstCompile 対応 <see cref="PonytailSubstepBurstJob"/> を構築する（Zero-GC）。
+        /// </summary>
+        public PonytailSubstepBurstJob CreateSubstepBurstJob(
+            int substepCount,
+            float dt,
+            in TieFramePair tieFramePair,
+            in BodySdfRigPair bodySdfRigPair,
+            in WindField windField,
+            in Stage2Input stage2Input)
+        {
+            EnsureNotDisposed();
+            ValidateTieFramePair(tieFramePair);
+            ValidateCompliancesForBurstJob();
+
+            // 呼び出し側が Allocator.Temp のカスタムオフセットを渡した場合でも Job 安全に実行できるよう、
+            // State 所有の Job 安全な WorkingRodRootOffsets へ Zero-GC コピーする。
+            NativeArray<float3> rootOffsets;
+            if (tieFramePair.RodRootOffsets.IsCreated)
+            {
+                for (int r = 0; r < State.RodCount; r++)
+                {
+                    State.WorkingRodRootOffsets[r] = tieFramePair.RodRootOffsets[r];
+                }
+
+                rootOffsets = State.WorkingRodRootOffsets;
+            }
+            else
+            {
+                rootOffsets = State.DefaultRodRootOffsets;
+            }
+
+            return new PonytailSubstepBurstJob
+            {
+                RodCount = State.RodCount,
+                SegmentsPerRod = State.SegmentsPerRod,
+                NodesPerRod = State.NodesPerRod,
+                TotalNodeCount = State.TotalNodeCount,
+                TotalSegmentCount = State.TotalSegmentCount,
+                SegmentLength = State.SegmentLength,
+                MaxCollisionRadius = State.MaxCollisionRadius,
+                SubstepCount = substepCount,
+                Dt = dt,
+
+                Profile = Profile,
+                Config = Config,
+                TiePrevPosition = tieFramePair.PrevPosition,
+                TieCurrPosition = tieFramePair.CurrPosition,
+                TiePrevRotation = tieFramePair.PrevRotation,
+                TieCurrRotation = tieFramePair.CurrRotation,
+                BodySdfRigPair = bodySdfRigPair,
+                WindField = windField,
+                Stage2Input = stage2Input,
+
+                Positions = State.Positions,
+                PrevPositions = State.PrevPositions,
+                Velocities = State.Velocities,
+                InvMasses = State.InvMasses,
+                CollisionRadii = State.CollisionRadii,
+
+                Orientations = State.Orientations,
+                PrevOrientations = State.PrevOrientations,
+                AngularVelocities = State.AngularVelocities,
+                RestDarboux = State.RestDarboux,
+                InvInertias = State.InvInertias,
+                BendCompliances = State.BendCompliances,
+                TwistCompliances = State.TwistCompliances,
+
+                LambdaStretchShear = State.LambdaStretchShear,
+                LambdaBendTwist = State.LambdaBendTwist,
+                LambdaRootOrientation = State.LambdaRootOrientation,
+                LambdaGrabPin = State.LambdaGrabPin,
+                GrabPinTensionsNewtons = State.GrabPinTensionsNewtons,
+                GrabPinSlipped = State.GrabPinSlipped,
+
+                SpatialHashHeads = State.SpatialHashHeads,
+                SpatialHashNext = State.SpatialHashNext,
+                SpatialHashCellCoords = State.SpatialHashCellCoords,
+
+                RodRootOffsets = rootOffsets
+            };
         }
 
         private void StepSingleSubstep(
@@ -234,7 +349,7 @@ namespace Babinski.Physics.Solver
 
             // Step 4: XPBD 制約射影ループ
             // 掴みピン・ロッド間反発を先に解決し、Stretch-Shear (Root-to-Tip) で厳格非伸縮性を保った上で
-            // 最終段のボディ SDF / 動的インタラクション球衝突で貫通ゼロとクーロン摩擦を確定させる。
+            // 最終段の動的インタラクション球・ボディ SDF 衝突で貫通ゼロとクーロン摩擦を確定させる。
             int iterations = Config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
 
@@ -301,6 +416,39 @@ namespace Babinski.Physics.Solver
                 throw new ArgumentException(
                     $"TieFramePair.RodRootOffsets length ({tieFramePair.RodRootOffsets.Length}) must be at least RodCount ({State.RodCount}).",
                     nameof(tieFramePair));
+            }
+        }
+
+        /// <summary>
+        /// Burst IJob 内部に例外送出を持ち込まずに、CosseratRodConstraints（PR #35）と同一の
+        /// NaN / NegativeInfinity コンプライアンス契約を事前検証する（Zero-GC）。
+        /// </summary>
+        private void ValidateCompliancesForBurstJob()
+        {
+            if (math.isnan(Config.RootOrientationCompliance) || float.IsNegativeInfinity(Config.RootOrientationCompliance))
+            {
+                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.");
+            }
+
+            int jointCount = State.SegmentsPerRod - 1;
+            for (int r = 0; r < State.RodCount; r++)
+            {
+                for (int j = 0; j < jointCount; j++)
+                {
+                    int segA = State.GetSegmentIndex(r, j);
+                    float alphaBend = State.BendCompliances[segA];
+                    float alphaTwist = State.TwistCompliances[segA];
+
+                    if (math.isnan(alphaBend) || float.IsNegativeInfinity(alphaBend))
+                    {
+                        throw new ArgumentException("Bend compliance must not be NaN or NegativeInfinity.");
+                    }
+
+                    if (math.isnan(alphaTwist) || float.IsNegativeInfinity(alphaTwist))
+                    {
+                        throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.");
+                    }
+                }
             }
         }
 

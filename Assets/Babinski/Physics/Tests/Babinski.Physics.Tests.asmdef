@@ -5,6 +5,7 @@
         "Babinski.Physics",
         "Unity.Mathematics",
         "Unity.Collections",
+        "Unity.Burst",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

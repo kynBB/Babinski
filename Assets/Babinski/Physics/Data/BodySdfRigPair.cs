@@ -120,6 +120,29 @@ namespace Babinski.Physics.Data
             }
         }
 
+        /// <summary>
+        /// BurstCompile 互換の非例外・非ボクシング取得ヘルパー（範囲外時は Type == None の default を返す）。
+        /// </summary>
+        internal BodySdfPrimitivePair GetPrimitiveOrDefault(int index)
+        {
+            switch (index)
+            {
+                case 0: return _p0;
+                case 1: return _p1;
+                case 2: return _p2;
+                case 3: return _p3;
+                case 4: return _p4;
+                case 5: return _p5;
+                case 6: return _p6;
+                case 7: return _p7;
+                case 8: return _p8;
+                case 9: return _p9;
+                case 10: return _p10;
+                case 11: return _p11;
+                default: return default;
+            }
+        }
+
         public void SetPrimitive(int index, in BodySdfPrimitivePair value)
         {
             switch (index)

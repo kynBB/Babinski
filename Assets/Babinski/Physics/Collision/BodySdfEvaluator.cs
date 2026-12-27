@@ -97,7 +97,7 @@ namespace Babinski.Physics.Collision
         }
 
         /// <summary>
-        /// 時刻進行度 tau における合成 SDF の符号付き距離のみを高速評価する（非貫通点の早期棄却用）。
+        /// 時刻進行度 tau における合成 SDF の符号付き距離のみを高速評価する（非貫通点の早期棄却用・Burst 互換）。
         /// </summary>
         public static float EvaluateDistance(in BodySdfRigPair rig, float tau, float3 worldPos)
         {
@@ -112,7 +112,7 @@ namespace Babinski.Physics.Collision
 
             for (int i = 0; i < count; i++)
             {
-                BodySdfPrimitivePair prim = rig.GetPrimitive(i);
+                BodySdfPrimitivePair prim = rig.GetPrimitiveOrDefault(i);
                 if (prim.Type == SdfPrimitiveType.None)
                 {
                     continue;
@@ -128,7 +128,7 @@ namespace Babinski.Physics.Collision
 
         /// <summary>
         /// 合成 SDF の距離・滑らかな外向き単位法線（四面体中心差分）・
-        /// Smooth-Min 勾配重み付きボディ表面変位（prevTau -> currTau）を評価する。
+        /// Smooth-Min 勾配重み付きボディ表面変位（prevTau -> currTau）を評価する（Burst 互換）。
         /// </summary>
         public static SdfSample Evaluate(in BodySdfRigPair rig, float prevTau, float currTau, float3 worldPos)
         {
@@ -151,7 +151,7 @@ namespace Babinski.Physics.Collision
 
             for (int i = 0; i < count; i++)
             {
-                BodySdfPrimitivePair prim = rig.GetPrimitive(i);
+                BodySdfPrimitivePair prim = rig.GetPrimitiveOrDefault(i);
                 if (prim.Type == SdfPrimitiveType.None)
                 {
                     continue;

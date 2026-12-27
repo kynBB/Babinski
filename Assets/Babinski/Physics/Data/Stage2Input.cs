@@ -80,6 +80,21 @@ namespace Babinski.Physics.Data
             }
         }
 
+        /// <summary>
+        /// BurstCompile 互換の非例外・非ボクシング取得ヘルパー（範囲外時は Active == false の default を返す）。
+        /// </summary>
+        internal GrabPinInput GetGrabPinOrDefault(int index)
+        {
+            switch (index)
+            {
+                case 0: return _pin0;
+                case 1: return _pin1;
+                case 2: return _pin2;
+                case 3: return _pin3;
+                default: return default;
+            }
+        }
+
         public void SetGrabPin(int index, in GrabPinInput value)
         {
             switch (index)
@@ -106,6 +121,21 @@ namespace Babinski.Physics.Data
                 case 2: return _sphere2;
                 case 3: return _sphere3;
                 default: throw new ArgumentOutOfRangeException(nameof(index), index, "DynamicSphere index must be in [0, 3].");
+            }
+        }
+
+        /// <summary>
+        /// BurstCompile 互換の非例外・非ボクシング取得ヘルパー（範囲外時は Active == false の default を返す）。
+        /// </summary>
+        internal DynamicSphereInput GetDynamicSphereOrDefault(int index)
+        {
+            switch (index)
+            {
+                case 0: return _sphere0;
+                case 1: return _sphere1;
+                case 2: return _sphere2;
+                case 3: return _sphere3;
+                default: return default;
             }
         }
 
