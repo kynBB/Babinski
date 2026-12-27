@@ -147,6 +147,15 @@ namespace Babinski.Physics.Data
 
         public SdfPrimitivePose EvaluatePrimitive(int index, float tau)
         {
+            int activeCount = math.clamp(PrimitiveCount, 0, MaxPrimitives);
+            if (index < 0 || index >= activeCount)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(index),
+                    index,
+                    $"Primitive index must be in active range [0, {activeCount - 1}] (PrimitiveCount={PrimitiveCount}).");
+            }
+
             return GetPrimitive(index).Evaluate(tau);
         }
     }

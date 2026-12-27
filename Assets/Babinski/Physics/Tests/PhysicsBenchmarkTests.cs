@@ -222,7 +222,7 @@ namespace Babinski.Physics.Tests
                 solver.StepSubsteps(1, dt, pair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
                 tipLateralX[k] = solver.State.Positions[tipIdx].x - baseTie.Position.x;
 
-                if (k >= steadyStartIndex && (k & 15) == 0)
+                if (k >= steadyStartIndex)
                 {
                     Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State), $"Non-finite state during resonance at step {k}.");
                     maxSteadyLengthError = math.max(
@@ -239,6 +239,8 @@ namespace Babinski.Physics.Tests
                 stats.HalfAmplitude,
                 0.08f,
                 $"Parametric resonance steady lateral half-amplitude was {stats.HalfAmplitude * 100f:F2} cm (< 8 cm).");
+            Assert.Greater(stats.PositiveHalfAmplitude, 0.05f, "Steady swing must cross well into +X.");
+            Assert.Greater(stats.NegativeHalfAmplitude, 0.05f, "Steady swing must cross well into -X.");
             Assert.Greater(stats.Max, 0.05f, "Steady swing must cross well into +X.");
             Assert.Less(stats.Min, -0.05f, "Steady swing must cross well into -X.");
             Assert.IsTrue(math.isfinite(stats.EstimatedPeriodSeconds), "Failed to detect steady lateral period.");
@@ -268,20 +270,31 @@ namespace Babinski.Physics.Tests
             float estPeriod = PhysicsKpiMetrics.EstimateFundamentalPeriodSeconds(sine, dt, 0.0f, 0.20f);
             Assert.AreEqual(0.80f, estPeriod, 0.005f);
 
-            // 2. 既知減衰率（e^(-t / tau) が t = 2.3026 * tau で 10% になる波形、tau = 1.0 s → t_10 ≈ 2.30 s）
+            // 2. 既知減衰率（e^(-t / tau) が t = ln(10) * tau ≈ 2.3026 s で 10% になる波形、tau = 1.0 s）
             float[] damped = new float[n];
+            float[] dampedSlow = new float[n];
+            float[] pureExp = new float[n];
             for (int i = 0; i < n; i++)
             {
                 float t = i * dt;
-                damped[i] = math.exp(-t) * math.cos(2.0f * math.PI * 1.5f * t);
+                float env = math.exp(-t);
+                damped[i] = env * math.cos(2.0f * math.PI * 1.5f * t);
+                dampedSlow[i] = env * math.cos(2.0f * math.PI * 1.0f * t);
+                pureExp[i] = env;
             }
 
             float decay10 = PhysicsKpiMetrics.EstimateDecayTimeToRatioSeconds(damped, dt, 0.10f, 0.0f);
-            Assert.That(decay10, Is.InRange(1.8f, 2.5f));
+            float decay10Slow = PhysicsKpiMetrics.EstimateDecayTimeToRatioSeconds(dampedSlow, dt, 0.10f, 0.0f);
+            float decay10Exp = PhysicsKpiMetrics.EstimateDecayTimeToRatioSeconds(pureExp, dt, 0.10f, 0.0f);
+            Assert.AreEqual(2.3026f, decay10, 0.03f, $"Peak-envelope decay time mismatch: got {decay10:F4}s vs 2.3026s.");
+            Assert.AreEqual(2.3026f, decay10Slow, 0.03f, $"Peak-envelope decay time (1 Hz) mismatch: got {decay10Slow:F4}s vs 2.3026s.");
+            Assert.AreEqual(2.3026f, decay10Exp, 0.01f, $"Pure exponential decay time mismatch: got {decay10Exp:F4}s vs 2.3026s.");
 
-            // 3. 既知遅延 0.080 s のシフト済みガウスパルス
+            // 3. 既知遅延 0.080 s のシフト済みガウスパルス（非ゼロ初期オフセット付きでも正確に推定できること）
             float[] rootPulse = new float[500];
             float[] tipPulse = new float[500];
+            float[] rootOffsetPulse = new float[500];
+            float[] tipOffsetPulse = new float[500];
             for (int i = 0; i < 500; i++)
             {
                 float t = i * dt;
@@ -289,12 +302,31 @@ namespace Babinski.Physics.Tests
                 float uTip = (t - 0.18f) / 0.02f;
                 rootPulse[i] = math.exp(-0.5f * uRoot * uRoot);
                 tipPulse[i] = 0.7f * math.exp(-0.5f * uTip * uTip);
+                rootOffsetPulse[i] = 2.5f + rootPulse[i];
+                tipOffsetPulse[i] = -1.2f + tipPulse[i];
             }
 
             float onsetDelay = PhysicsKpiMetrics.EstimateOnsetPropagationDelaySeconds(rootPulse, tipPulse, dt, 0.20f);
             float xcorrDelay = PhysicsKpiMetrics.EstimateCrossCorrelationLagSeconds(rootPulse, tipPulse, dt, 0.30f);
+            float onsetDelayWithOffset = PhysicsKpiMetrics.EstimateOnsetPropagationDelaySeconds(rootOffsetPulse, tipOffsetPulse, dt, 0.20f);
+            float xcorrDelayWithOffset = PhysicsKpiMetrics.EstimateCrossCorrelationLagSeconds(rootOffsetPulse, tipOffsetPulse, dt, 0.30f);
             Assert.AreEqual(0.080f, onsetDelay, 0.004f);
             Assert.AreEqual(0.080f, xcorrDelay, 0.004f);
+            Assert.AreEqual(0.080f, onsetDelayWithOffset, 0.004f);
+            Assert.AreEqual(0.080f, xcorrDelayWithOffset, 0.004f);
+
+            // 4. 非対称な左右スイング波形に対して左右別の片振幅を正確に分離できること
+            float[] asymmetricSwing = new float[600];
+            for (int i = 0; i < asymmetricSwing.Length; i++)
+            {
+                float s = math.sin(2.0f * math.PI * (i * dt) / 0.60f);
+                asymmetricSwing[i] = s >= 0.0f ? 0.12f * s : 0.07f * s;
+            }
+
+            LateralSwingStats asymStats = PhysicsKpiMetrics.MeasureSteadyStateLateralSwing(asymmetricSwing, dt, 0, 0.20f);
+            Assert.AreEqual(0.12f, asymStats.PositiveHalfAmplitude, 1e-3f);
+            Assert.AreEqual(0.07f, asymStats.NegativeHalfAmplitude, 1e-3f);
+            Assert.AreEqual(0.095f, asymStats.HalfAmplitude, 1e-3f);
         }
 
         /// <summary>
@@ -308,7 +340,8 @@ namespace Babinski.Physics.Tests
 
             PonytailKpiReport report = PhysicsKpiMeasurer.MeasureStandardPonytailKpis(profile, config);
 
-            Assert.IsTrue(report.IsAllFinite, "Standard KPI measurement produced non-finite state.");
+            Assert.IsTrue(report.IsAllFinite, "Standard KPI measurement produced non-finite state or KPI.");
+            Assert.IsTrue(math.isfinite(report.MaxLengthErrorRatio), "MaxLengthErrorRatio must be finite.");
             Assert.Less(report.MaxLengthErrorRatio, 0.005f, $"KPI run length error was {report.MaxLengthErrorRatio:P3}.");
             Assert.IsTrue(math.isfinite(report.NaturalPeriodSeconds), "NaturalPeriodSeconds must be finite.");
             Assert.That(report.NaturalPeriodSeconds, Is.InRange(0.45f, 1.60f));
@@ -316,6 +349,57 @@ namespace Babinski.Physics.Tests
             Assert.Greater(report.DecayTimeTo10PercentSeconds, 0.20f);
             Assert.IsTrue(math.isfinite(report.OnsetPropagationDelaySeconds), "OnsetPropagationDelaySeconds must be finite.");
             Assert.That(report.OnsetPropagationDelaySeconds, Is.InRange(0.002f, 0.35f));
+            Assert.IsTrue(math.isfinite(report.CrossCorrelationDelaySeconds), "CrossCorrelationDelaySeconds must be finite.");
+        }
+
+        /// <summary>
+        /// 仕様書 §4.2 の実物レンジ KPI（固有周期 0.80-1.05 s、10% 減衰時間 2.0-3.5 s、伝播遅延 40-100 ms）を
+        /// 合格条件として強制するテスト。
+        /// </summary>
+        [Test]
+        public void PhysicsKpiMeasurer_StandardDefaultProfile_MeetsSpecSection42RealWorldKpiRanges()
+        {
+            HairProfile profile = PhysicsKpiMeasurer.CreateSingleRepresentativeRodProfile(HairProfile.Default);
+            SolverConfig config = SolverConfig.Default;
+
+            PonytailKpiReport report = PhysicsKpiMeasurer.MeasureStandardPonytailKpis(profile, config);
+
+            Assert.IsTrue(report.IsAllFinite, "Section 4.2 KPI run produced non-finite state or KPI.");
+            Assert.IsTrue(math.isfinite(report.MaxLengthErrorRatio), "MaxLengthErrorRatio must be finite.");
+            Assert.Less(report.MaxLengthErrorRatio, 0.005f, $"KPI run length error was {report.MaxLengthErrorRatio:P3}.");
+
+            Assert.IsTrue(math.isfinite(report.NaturalPeriodSeconds), "NaturalPeriodSeconds must be finite.");
+            Assert.That(
+                report.NaturalPeriodSeconds,
+                Is.InRange(0.80f, 1.05f),
+                $"Spec §4.2 natural period must be in [0.80, 1.05] s, got {report.NaturalPeriodSeconds:F4} s.");
+
+            Assert.IsTrue(math.isfinite(report.DecayTimeTo10PercentSeconds), "DecayTimeTo10PercentSeconds must be finite.");
+            Assert.That(
+                report.DecayTimeTo10PercentSeconds,
+                Is.InRange(2.0f, 3.5f),
+                $"Spec §4.2 10% decay time must be in [2.0, 3.5] s, got {report.DecayTimeTo10PercentSeconds:F4} s.");
+
+            Assert.IsTrue(math.isfinite(report.OnsetPropagationDelaySeconds), "OnsetPropagationDelaySeconds must be finite.");
+            Assert.That(
+                report.OnsetPropagationDelaySeconds,
+                Is.InRange(0.040f, 0.100f),
+                $"Spec §4.2 propagation delay must be in [0.040, 0.100] s, got {report.OnsetPropagationDelaySeconds * 1000f:F2} ms.");
+
+            Assert.IsTrue(math.isfinite(report.CrossCorrelationDelaySeconds), "CrossCorrelationDelaySeconds must be finite.");
+        }
+
+        [Test]
+        public void PhysicsKpiMeasurer_CreateSingleRepresentativeRodProfile_UsesSanitizedTotalMass()
+        {
+            HairProfile invalidBundle = HairProfile.Default;
+            invalidBundle.RodCount = 16;
+            invalidBundle.TotalMassKg = -5.0f;
+
+            HairProfile single = PhysicsKpiMeasurer.CreateSingleRepresentativeRodProfile(invalidBundle);
+            Assert.AreEqual(1, single.RodCount);
+            Assert.IsTrue(math.isfinite(single.TotalMassKg));
+            Assert.Greater(single.TotalMassKg, 0.0f);
         }
 
         private static float3[] SimulateTipTrajectory(

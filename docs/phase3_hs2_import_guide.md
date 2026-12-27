@@ -42,10 +42,12 @@
 - **頭〜肩の垂直スケール**: `0.14 – 0.34 m`
 - **肩幅（左右上腕付け根距離）**: `0.24 – 0.52 m`
 - **頭部高さ**: `0.16 – 0.28 m`
-- **ポニーテール結び目〜毛先長（インポート基準）**: `0.25 – 0.55 m`
-- **元髪メッシュ残存チェック**: `o_hair` / `ct_hair` / `hair_*` 等が残っている場合に警告
+- **ポニーテール結び目〜毛先長（実測検証レンジ）**: `0.25 – 0.55 m`
+  - **検証範囲の区別**: 髪抜き素体 FBX のインポート直後など、実測対象（毛先参照 Transform または稼働中 `PonytailSimulationRunner` のロッド状態）が存在しない構成では、素体寸法のみを検証し、毛先長は **未実測（`PonytailLengthUnmeasured` / 警告）** として扱う（固定期待値 `0.40 m` 等で「検証済み」とみなさない）。
+  - ランタイムで `PonytailSimulationRunner`（または毛先参照 Transform）が接続されると、実測された結び目〜毛先長に対して SI 検証が完了する。
+- **元髪メッシュ残存チェック**: HS2 固有の命名（`o_hair` / `ct_hair` / `p_cf_hair` / `cf_o_hair` / `hair_f` / `hair_b` 等）が残っている場合に警告・無効化する（Babinski 自身のコンポーネントを持つオブジェクトは除外）。
 
-ランタイムでも `Hs2CharacterRigBinding` が `SiUnitScaleGuard` を評価し、スケール不正時は `RejectSimulationOnScaleError = true` によりシミュレーション実行を即時停止・エラーログ出力する。
+ランタイムでも `Hs2CharacterRigBinding` と `PonytailSimulationRunner` が初期化・リセット・`LateUpdate` の共通経路で `SiUnitScaleGuard` を評価し、スケール未検証または不正時は `RejectSimulationOnScaleError = true` によりシミュレーションの初期化・実行を遮断しエラーログを出力する。
 
 ---
 
