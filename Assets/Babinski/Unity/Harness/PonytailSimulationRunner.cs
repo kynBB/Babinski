@@ -137,8 +137,7 @@ namespace Babinski.Unity.Harness
                     _characterRigBinding.RejectSimulationOnScaleError &&
                     !IsPonytailLengthInSiRange(value))
                 {
-                    // HS2 リグ接続時は設計レンジ外（0.25 - 0.55 m 外）や非有限値を黙ってクランプせず、SI ガード経由でエラー検知する
-                    _lengthMeters = value;
+                    // HS2 リグ接続時は設計レンジ外（0.25 - 0.55 m 外）や非有限値を黙ってクランプも保持もせず、直前の有効値を維持したまま SI ガード経由で検知のみ行う
                     if (_characterRigBinding.HasResolvedBones)
                     {
                         _characterRigBinding.ValidateSiScale(value);
