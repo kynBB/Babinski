@@ -28,6 +28,7 @@ namespace Babinski.Unity.Visualization
         [SerializeField] private bool _showBodySdf = true;
         [SerializeField] private bool _showTipTrails = true;
         [SerializeField] private bool _showTieFrame = false;
+        [SerializeField] private bool _showStage2Gizmos = true;
         [SerializeField] private bool _whiteBackgroundSilhouette = false;
         [SerializeField] private bool _manageCameraBackground = true;
 
@@ -76,6 +77,12 @@ namespace Babinski.Unity.Visualization
         {
             get => _showTieFrame;
             set => _showTieFrame = value;
+        }
+
+        public bool ShowStage2Gizmos
+        {
+            get => _showStage2Gizmos;
+            set => _showStage2Gizmos = value;
         }
 
         public bool ManageCameraBackground
@@ -341,6 +348,11 @@ namespace Babinski.Unity.Visualization
                 AppendTieFrameAxes(_runner.CurrentMotionSample.TieFrame);
             }
 
+            if (_showStage2Gizmos && !_whiteBackgroundSilhouette)
+            {
+                AppendStage2Gizmos(state, _runner.LastStage2Input);
+            }
+
             _lineMesh.Clear(keepVertexLayout: true);
             if (_vertices.Count == 0)
             {
@@ -437,6 +449,75 @@ namespace Babinski.Unity.Visualization
             AddLine(p, xEnd, new Color32(255, 60, 60, 255), new Color32(255, 60, 60, 255));
             AddLine(p, yEnd, new Color32(60, 255, 90, 255), new Color32(60, 255, 90, 255));
             AddLine(p, zEnd, new Color32(80, 160, 255, 255), new Color32(80, 160, 255, 255));
+        }
+
+        private void AppendStage2Gizmos(PonytailState state, in Stage2Input stage2Input)
+        {
+            // 1. 掴みピン制約のターゲットと張力ゲージ色付きテザー
+            int pinCount = math.clamp(stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
+            for (int p = 0; p < pinCount; p++)
+            {
+                GrabPinInput pin = stage2Input.GetGrabPin(p);
+                if (!pin.Active)
+                {
+                    continue;
+                }
+
+                if (pin.RodIndex < 0 || pin.RodIndex >= state.RodCount ||
+                    pin.NodeIndex <= 0 || pin.NodeIndex >= state.NodesPerRod)
+                {
+                    continue;
+                }
+
+                bool slipped = state.GrabPinSlipped[p] != 0;
+                float tension = state.GrabPinTensionsNewtons[p];
+                float ratio = pin.MaxTensionNewtons > 1e-4f
+                    ? math.saturate(tension / pin.MaxTensionNewtons)
+                    : 0.0f;
+
+                Color32 color;
+                if (slipped)
+                {
+                    color = new Color32(150, 150, 160, 140);
+                }
+                else if (ratio < 0.5f)
+                {
+                    color = Color32.Lerp(new Color32(80, 240, 140, 255), new Color32(255, 220, 75, 255), ratio * 2.0f);
+                }
+                else
+                {
+                    color = Color32.Lerp(new Color32(255, 220, 75, 255), new Color32(255, 70, 70, 255), (ratio - 0.5f) * 2.0f);
+                }
+
+                int nodeIdx = state.GetNodeIndex(pin.RodIndex, pin.NodeIndex);
+                Vector3 nodePos = ToVec3(state.Positions[nodeIdx]);
+                Vector3 targetPos = ToVec3(pin.TargetWorldPos);
+
+                AddLine(nodePos, targetPos, color, color);
+                AppendSmallCross(targetPos, 0.011f, color);
+            }
+
+            // 2. 撫でる・かき分ける動的インタラクション球のデバッグガイド（不可視コリジョンの確認用ワイヤ）
+            int sphereCount = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
+            Color32 sphereColor = new Color32(140, 225, 255, 165);
+            for (int s = 0; s < sphereCount; s++)
+            {
+                DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
+                if (!sphere.Active || sphere.Radius <= 0.0f)
+                {
+                    continue;
+                }
+
+                float3 r = new float3(sphere.Radius, sphere.Radius, sphere.Radius);
+                AppendWireEllipsoid(sphere.CurrCenter, quaternion.identity, r, sphereColor);
+            }
+        }
+
+        private void AppendSmallCross(Vector3 center, float halfSize, Color32 color)
+        {
+            AddLine(center + new Vector3(-halfSize, 0.0f, 0.0f), center + new Vector3(halfSize, 0.0f, 0.0f), color, color);
+            AddLine(center + new Vector3(0.0f, -halfSize, 0.0f), center + new Vector3(0.0f, halfSize, 0.0f), color, color);
+            AddLine(center + new Vector3(0.0f, 0.0f, -halfSize), center + new Vector3(0.0f, 0.0f, halfSize), color, color);
         }
 
         private void AppendBodySdf(in BodySdfRigPair rig, float evalTau, Color32 color)

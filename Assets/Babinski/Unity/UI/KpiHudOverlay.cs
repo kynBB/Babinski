@@ -1,6 +1,8 @@
 using System.Text;
 using Babinski.Physics.Data;
+using Babinski.Physics.Interaction;
 using Babinski.Unity.Harness;
+using Babinski.Unity.Interaction;
 using Babinski.Unity.Rendering;
 using Babinski.Unity.Visualization;
 using Unity.Mathematics;
@@ -32,7 +34,15 @@ namespace Babinski.Unity.UI
         private const int SliderSlotBodyStaticFriction = 10;
         private const int SliderSlotBodyDynamicFriction = 11;
         private const int SliderSlotBodySmoothMinK = 12;
-        private const int SliderSlotCount = 13;
+        private const int SliderSlotGrabSlipTension = 13;
+        private const int SliderSlotGrabPinchRods = 14;
+        private const int SliderSlotGrabCompliance = 15;
+        private const int SliderSlotStrokeRadius = 16;
+        private const int SliderSlotStrokeFriction = 17;
+        private const int SliderSlotStrokePlaneDepth = 18;
+        private const int SliderSlotHeadMaxAngularSpeed = 19;
+        private const int SliderSlotHeadMaxAngularAccel = 20;
+        private const int SliderSlotCount = 21;
 
         private const string PeriodSettlingText = "Est. Period T1: -- (settling / static)";
         private const string PlaybackPausedText = "Playback: PAUSED  [Space/N/R/B/K/H]";
@@ -63,11 +73,26 @@ namespace Babinski.Unity.UI
         private static readonly Color NonFiniteColor = new Color(1.0f, 0.35f, 0.35f);
         private static readonly Color SelectedSlowMoColor = new Color(0.65f, 0.9f, 1.0f);
         private static readonly Color SelectedPresetColor = new Color(0.65f, 1.0f, 0.75f);
+        private static readonly Color ActiveAmberColor = new Color(1.0f, 0.85f, 0.45f);
+        private static readonly Stage2InteractionMode[] InteractionModes =
+        {
+            Stage2InteractionMode.Observe,
+            Stage2InteractionMode.Grab,
+            Stage2InteractionMode.Stroke,
+            Stage2InteractionMode.HeadDrag
+        };
+        private static readonly string[] InteractionModeButtonLabels =
+        {
+            "観察 (1)",
+            "掴む (2)",
+            "撫でる (3)",
+            "頭を振る (4)"
+        };
 
         private struct SliderLabelCache
         {
             public GUIContent Content;
-            public int LastQuantized;
+            public long LastQuantized;
             public bool LastFinite;
             public bool Initialized;
         }
@@ -79,12 +104,13 @@ namespace Babinski.Unity.UI
         [SerializeField] private BabinskiHairRenderer _hairRenderer;
         [SerializeField] private ScalpBaseHairController _baseHairController;
         [SerializeField] private ProceduralHairTieRenderer _hairTieRenderer;
+        [SerializeField] private Stage2InteractionController _stage2Controller;
 
         [SerializeField] private bool _showControls = true;
         [SerializeField] private bool _showKpiHud = true;
 
-        private Rect _kpiRect = new Rect(12.0f, 12.0f, 305.0f, 244.0f);
-        private Rect _controlRect = new Rect(0.0f, 12.0f, 340.0f, 720.0f);
+        private Rect _kpiRect = new Rect(12.0f, 12.0f, 315.0f, 272.0f);
+        private Rect _controlRect = new Rect(0.0f, 12.0f, 348.0f, 740.0f);
         private Rect _showHudToggleRect = new Rect(0.0f, 12.0f, 122.0f, 26.0f);
         private Vector2 _scrollPos;
 
@@ -155,7 +181,8 @@ namespace Babinski.Unity.UI
             StrandExpandController strandExpand,
             BabinskiHairRenderer hairRenderer,
             ScalpBaseHairController baseHairController = null,
-            ProceduralHairTieRenderer hairTieRenderer = null)
+            ProceduralHairTieRenderer hairTieRenderer = null,
+            Stage2InteractionController stage2Controller = null)
         {
             _runner = runner;
             _visualizer = visualizer;
@@ -164,6 +191,7 @@ namespace Babinski.Unity.UI
             _hairRenderer = hairRenderer;
             if (baseHairController != null) _baseHairController = baseHairController;
             if (hairTieRenderer != null) _hairTieRenderer = hairTieRenderer;
+            if (stage2Controller != null) _stage2Controller = stage2Controller;
         }
 
         /// <summary>
@@ -216,6 +244,11 @@ namespace Babinski.Unity.UI
             if (_hairTieRenderer == null)
             {
                 _hairTieRenderer = GetComponent<ProceduralHairTieRenderer>();
+            }
+
+            if (_stage2Controller == null)
+            {
+                _stage2Controller = GetComponent<Stage2InteractionController>();
             }
         }
 
@@ -340,6 +373,38 @@ namespace Babinski.Unity.UI
                     SetUnifiedSilhouetteMode(!GetUnifiedSilhouetteMode());
                     e.Use();
                     break;
+
+                case KeyCode.Alpha1:
+                    if (_stage2Controller != null)
+                    {
+                        _stage2Controller.SetMode(Stage2InteractionMode.Observe);
+                        e.Use();
+                    }
+                    break;
+
+                case KeyCode.Alpha2:
+                    if (_stage2Controller != null)
+                    {
+                        _stage2Controller.SetMode(Stage2InteractionMode.Grab);
+                        e.Use();
+                    }
+                    break;
+
+                case KeyCode.Alpha3:
+                    if (_stage2Controller != null)
+                    {
+                        _stage2Controller.SetMode(Stage2InteractionMode.Stroke);
+                        e.Use();
+                    }
+                    break;
+
+                case KeyCode.Alpha4:
+                    if (_stage2Controller != null)
+                    {
+                        _stage2Controller.SetMode(Stage2InteractionMode.HeadDrag);
+                        e.Use();
+                    }
+                    break;
             }
         }
 
@@ -397,6 +462,38 @@ namespace Babinski.Unity.UI
             }
 
             GUILayout.Label(rigContent);
+
+            if (_stage2Controller != null)
+            {
+                Stage2TelemetrySnapshot t = _stage2Controller.Telemetry;
+                string modeName = Stage2InteractionController.GetModeDisplayName(t.Mode);
+                if (t.Mode == Stage2InteractionMode.Grab)
+                {
+                    string grabDetail = t.AllGrabPinsSlipped
+                        ? "SLIPPED!"
+                        : (t.IsGrabHolding
+                            ? $"HOLD {t.GrabHoldingCount}/{t.GrabSlotCount} ({t.PeakGrabTensionNewtons:F2}/{t.MaxGrabTensionNewtons:F1} N)"
+                            : "Ready");
+                    GUI.color = t.AllGrabPinsSlipped ? ErrorColor : (t.IsGrabHolding ? ActiveAmberColor : prevColor);
+                    GUILayout.Label($"Mode: {modeName}  [{grabDetail}]");
+                    GUI.color = prevColor;
+                }
+                else if (t.Mode == Stage2InteractionMode.HeadDrag)
+                {
+                    string clampTag = (t.HeadSpeedClamped || t.HeadAccelClamped) ? " CLAMP" : string.Empty;
+                    GUILayout.Label($"Mode: {modeName}  |w|={t.HeadAngularSpeedDegPerSec:F0} deg/s{clampTag}");
+                }
+                else if (t.Mode == Stage2InteractionMode.Stroke)
+                {
+                    string strokeState = t.IsStrokeActive ? "ACTIVE" : "Ready";
+                    GUILayout.Label($"Mode: {modeName}  r={t.StrokeRadiusMeters * 100.0f:F1}cm [{strokeState}]");
+                }
+                else
+                {
+                    GUILayout.Label($"Mode: {modeName}  [1/2/3/4]");
+                }
+            }
+
             GUILayout.Label(_kpiPlaybackContent);
 
             GUILayout.EndArea();
@@ -547,8 +644,11 @@ namespace Babinski.Unity.UI
         {
             GUIStyle richLabel = GetRichLabelStyle();
 
-            GUILayout.BeginArea(_controlRect, "Babinski Stage 1 Studio", GUI.skin.window);
+            GUILayout.BeginArea(_controlRect, "Babinski Stage 1+2 Studio", GUI.skin.window);
             _scrollPos = GUILayout.BeginScrollView(_scrollPos);
+
+            DrawInteractionModeSection(richLabel, isRepaint);
+            GUILayout.Space(8.0f);
 
             DrawPlaybackSection(richLabel, isRepaint);
             GUILayout.Space(8.0f);
@@ -575,6 +675,193 @@ namespace Babinski.Unity.UI
 
             GUILayout.EndScrollView();
             GUILayout.EndArea();
+        }
+
+        private void DrawInteractionModeSection(GUIStyle richLabel, bool isRepaint)
+        {
+            if (_stage2Controller == null)
+            {
+                return;
+            }
+
+            GUILayout.Label("<b>0. Stage 2 Interaction Mode (LMB / RMB Orbit)</b>", richLabel);
+            Stage2InteractionMode currentMode = _stage2Controller.Mode;
+
+            GUILayout.BeginHorizontal();
+            for (int i = 0; i < InteractionModes.Length; i++)
+            {
+                Stage2InteractionMode m = InteractionModes[i];
+                Color prev = GUI.color;
+                if (m == currentMode)
+                {
+                    GUI.color = m == Stage2InteractionMode.Observe ? SelectedSlowMoColor : ActiveAmberColor;
+                }
+
+                if (GUILayout.Button(InteractionModeButtonLabels[i]))
+                {
+                    _stage2Controller.SetMode(m);
+                }
+
+                GUI.color = prev;
+            }
+
+            GUILayout.EndHorizontal();
+
+            Stage2TelemetrySnapshot t = _stage2Controller.Telemetry;
+            if (currentMode == Stage2InteractionMode.Grab)
+            {
+                _stage2Controller.GrabMaxTensionNewtons = DrawLabeledSlider(
+                    SliderSlotGrabSlipTension,
+                    "Slip Tension",
+                    _stage2Controller.GrabMaxTensionNewtons,
+                    0.3f,
+                    5.0f,
+                    2,
+                    " N",
+                    isRepaint);
+                float pinCount = DrawLabeledSlider(
+                    SliderSlotGrabPinchRods,
+                    "Pinch Rods",
+                    _stage2Controller.GrabClusterPinCount,
+                    1.0f,
+                    Stage2Input.MaxGrabPins,
+                    0,
+                    "",
+                    isRepaint);
+                _stage2Controller.GrabClusterPinCount = (int)math.round(pinCount);
+                _stage2Controller.GrabCompliance = DrawLabeledSlider(
+                    SliderSlotGrabCompliance,
+                    "Grab Softness",
+                    _stage2Controller.GrabCompliance,
+                    0.0005f,
+                    0.02f,
+                    4,
+                    "",
+                    isRepaint);
+
+                Color prev = GUI.color;
+                if (t.AllGrabPinsSlipped)
+                {
+                    GUI.color = ErrorColor;
+                    GUILayout.Label($"Status: SLIPPED (Peak {t.PeakGrabTensionNewtons:F2} N) - Release LMB to re-grab");
+                }
+                else if (t.IsGrabHolding)
+                {
+                    GUI.color = SelectedPresetColor;
+                    GUILayout.Label($"Status: HOLDING {t.GrabHoldingCount}/{t.GrabSlotCount} rods  Tension: {t.PeakGrabTensionNewtons:F2} / {t.MaxGrabTensionNewtons:F2} N");
+                }
+                else
+                {
+                    GUILayout.Label("Status: LMB drag on ponytail to grab & pull");
+                }
+
+                GUI.color = prev;
+            }
+            else if (currentMode == Stage2InteractionMode.Stroke)
+            {
+                GUILayout.BeginHorizontal();
+                Color prev = GUI.color;
+                if (_stage2Controller.StrokeSizePreset == StrokeSphereSizePreset.Finger) GUI.color = SelectedPresetColor;
+                if (GUILayout.Button("指 / Finger (2.2cm)"))
+                {
+                    _stage2Controller.SetStrokeSizePreset(StrokeSphereSizePreset.Finger);
+                }
+
+                GUI.color = prev;
+                if (_stage2Controller.StrokeSizePreset == StrokeSphereSizePreset.Palm) GUI.color = SelectedPresetColor;
+                if (GUILayout.Button("手のひら / Palm (5.5cm)"))
+                {
+                    _stage2Controller.SetStrokeSizePreset(StrokeSphereSizePreset.Palm);
+                }
+
+                GUI.color = prev;
+                GUILayout.EndHorizontal();
+
+                _stage2Controller.StrokeRadiusMeters = DrawLabeledSlider(
+                    SliderSlotStrokeRadius,
+                    "Sphere Radius",
+                    _stage2Controller.StrokeRadiusMeters * 100.0f,
+                    1.5f,
+                    9.0f,
+                    1,
+                    " cm",
+                    isRepaint) * 0.01f;
+                _stage2Controller.StrokeFriction = DrawLabeledSlider(
+                    SliderSlotStrokeFriction,
+                    "Hand Friction",
+                    _stage2Controller.StrokeFriction,
+                    0.0f,
+                    0.85f,
+                    2,
+                    "",
+                    isRepaint);
+                _stage2Controller.StrokeDepthOffsetMeters = DrawLabeledSlider(
+                    SliderSlotStrokePlaneDepth,
+                    "Plane Depth",
+                    _stage2Controller.StrokeDepthOffsetMeters * 100.0f,
+                    -25.0f,
+                    25.0f,
+                    0,
+                    " cm",
+                    isRepaint) * 0.01f;
+                GUILayout.Label("LMB drag: push/part/carry over shoulder (Shift+Wheel: depth)");
+            }
+            else if (currentMode == Stage2InteractionMode.HeadDrag)
+            {
+                GUILayout.BeginHorizontal();
+                Color prev = GUI.color;
+                if (_stage2Controller.HeadDragControl == HeadDragControlMode.RotateYawPitch) GUI.color = SelectedPresetColor;
+                if (GUILayout.Button("Yaw / Pitch"))
+                {
+                    _stage2Controller.HeadDragControl = HeadDragControlMode.RotateYawPitch;
+                }
+
+                GUI.color = prev;
+                if (_stage2Controller.HeadDragControl == HeadDragControlMode.BobAndTilt) GUI.color = SelectedPresetColor;
+                if (GUILayout.Button("Bob / Tilt"))
+                {
+                    _stage2Controller.HeadDragControl = HeadDragControlMode.BobAndTilt;
+                }
+
+                GUI.color = prev;
+                if (GUILayout.Button("Center", GUILayout.Width(64.0f)))
+                {
+                    _stage2Controller.CenterHeadDrag(immediate: false);
+                }
+
+                GUILayout.EndHorizontal();
+
+                _stage2Controller.HeadAutoReturnOnRelease = GUILayout.Toggle(
+                    _stage2Controller.HeadAutoReturnOnRelease,
+                    "Auto-Return to Neutral on Release");
+                _stage2Controller.HeadMaxAngularSpeedDegPerSec = DrawLabeledSlider(
+                    SliderSlotHeadMaxAngularSpeed,
+                    "Max Ang Speed",
+                    _stage2Controller.HeadMaxAngularSpeedDegPerSec,
+                    180.0f,
+                    720.0f,
+                    0,
+                    " deg/s",
+                    isRepaint);
+                _stage2Controller.HeadMaxAngularAccelDegPerSecSq = DrawLabeledSlider(
+                    SliderSlotHeadMaxAngularAccel,
+                    "Max Ang Accel",
+                    _stage2Controller.HeadMaxAngularAccelDegPerSecSq,
+                    1200.0f,
+                    7500.0f,
+                    0,
+                    " deg/s2",
+                    isRepaint);
+
+                string clampNote = (t.HeadSpeedClamped || t.HeadAccelClamped) ? " [CLAMPED]" : string.Empty;
+                GUILayout.Label(
+                    $"Head: Y={t.HeadAnglesDeg.y:F0} P={t.HeadAnglesDeg.x:F0} R={t.HeadAnglesDeg.z:F0} deg  |w|={t.HeadAngularSpeedDegPerSec:F0}{clampNote}");
+                GUILayout.Label("Exclusive with LookAt IK & Motion Presets (Shift+Drag: Bob/Tilt)");
+            }
+            else
+            {
+                GUILayout.Label("Observe: LMB/RMB orbit camera, LookAt IK & presets active");
+            }
         }
 
         private void DrawPlaybackSection(GUIStyle richLabel, bool isRepaint)
@@ -793,9 +1080,20 @@ namespace Babinski.Unity.UI
 
             if (_runner.LookAtIkController != null)
             {
-                _runner.LookAtIkController.LookAtEnabled = GUILayout.Toggle(
-                    _runner.LookAtIkController.LookAtEnabled,
-                    "Mouse LookAt IK (Eye -> Head -> Neck)");
+                bool prevLookAt = _runner.LookAtIkController.LookAtEnabled;
+                bool suppressed = _runner.LookAtIkController.ExternalSuppression;
+                string lookAtLabel = suppressed
+                    ? "Mouse LookAt IK (Suppressed by Head Drag)"
+                    : "Mouse LookAt IK (Eye -> Head -> Neck)";
+                bool nextLookAt = GUILayout.Toggle(prevLookAt, lookAtLabel);
+                if (nextLookAt != prevLookAt)
+                {
+                    _runner.LookAtIkController.LookAtEnabled = nextLookAt;
+                    if (nextLookAt && _stage2Controller != null && _stage2Controller.Mode == Stage2InteractionMode.HeadDrag)
+                    {
+                        _stage2Controller.SetMode(Stage2InteractionMode.Observe);
+                    }
+                }
             }
 
             MotionPreset active = _runner.ActiveMotionPreset;
@@ -881,6 +1179,7 @@ namespace Babinski.Unity.UI
                 _visualizer.ShowBodySdf = GUILayout.Toggle(_visualizer.ShowBodySdf, "SDF Body Wireframe");
                 _visualizer.ShowTipTrails = GUILayout.Toggle(_visualizer.ShowTipTrails, "Tip Trails");
                 _visualizer.ShowTieFrame = GUILayout.Toggle(_visualizer.ShowTieFrame, "TieFrame Axes");
+                _visualizer.ShowStage2Gizmos = GUILayout.Toggle(_visualizer.ShowStage2Gizmos, "Stage 2 Interaction Guides");
             }
 
             _runner.EnableBodySdfCollision = GUILayout.Toggle(_runner.EnableBodySdfCollision, "Enable Body Smooth-Min SDF Collision");
@@ -961,8 +1260,8 @@ namespace Babinski.Unity.UI
         {
             ref SliderLabelCache cache = ref _sliderCaches[slotIndex];
             bool finite = math.isfinite(value);
-            float scale = decimals == 0 ? 1.0f : (decimals == 1 ? 10.0f : (decimals == 2 ? 100.0f : 1000.0f));
-            int quantized = finite ? (int)math.round(math.clamp(value, -1.0e6f, 1.0e6f) * scale) : 0;
+            float scale = decimals == 0 ? 1.0f : (decimals == 1 ? 10.0f : (decimals == 2 ? 100.0f : (decimals == 3 ? 1000.0f : 10000.0f)));
+            long quantized = finite ? (long)math.round(math.clamp(value, -1.0e6f, 1.0e6f) * scale) : 0L;
 
             if (!cache.Initialized || (isRepaint && (cache.LastFinite != finite || cache.LastQuantized != quantized)))
             {

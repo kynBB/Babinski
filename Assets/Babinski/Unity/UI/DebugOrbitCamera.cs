@@ -45,6 +45,7 @@ namespace Babinski.Unity.UI
         private float _smoothedPitch;
         private float _smoothedDistance;
         private bool _smoothingInitialized;
+        private bool _externalSuppressLeftDragOrbit;
 
         public bool FollowTiePosition
         {
@@ -56,6 +57,15 @@ namespace Babinski.Unity.UI
         {
             get => _allowLeftDragOrbit;
             set => _allowLeftDragOrbit = value;
+        }
+
+        /// <summary>
+        /// Stage 2 インタラクション（掴む・撫でる・頭ドラッグ）使用中に左ドラッグオービットのみ排他抑止する。
+        /// </summary>
+        public bool ExternalSuppressLeftDragOrbit
+        {
+            get => _externalSuppressLeftDragOrbit;
+            set => _externalSuppressLeftDragOrbit = value;
         }
 
         public void Configure(PonytailSimulationRunner runner, KpiHudOverlay hudOverlay)
@@ -156,8 +166,9 @@ namespace Babinski.Unity.UI
                 return;
             }
 
+            bool allowLeft = _allowLeftDragOrbit && !_externalSuppressLeftDragOrbit;
             bool isOrbitDrag = e.type == EventType.MouseDrag &&
-                               (e.button == 1 || (_allowLeftDragOrbit && e.button == 0));
+                               (e.button == 1 || (allowLeft && e.button == 0));
 
             if (isOrbitDrag)
             {
@@ -172,7 +183,7 @@ namespace Babinski.Unity.UI
                 _targetPosition += transform.up * (e.delta.y * panScale);
                 e.Use();
             }
-            else if (e.type == EventType.ScrollWheel)
+            else if (e.type == EventType.ScrollWheel && !(e.shift && _externalSuppressLeftDragOrbit))
             {
                 _distanceMeters = math.clamp(_distanceMeters + e.delta.y * 0.06f, 0.30f, 3.5f);
                 e.Use();

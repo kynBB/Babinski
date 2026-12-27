@@ -1,3 +1,4 @@
+using Babinski.Physics.Character;
 using Babinski.Physics.Collision;
 using Babinski.Physics.Data;
 using Unity.Mathematics;
@@ -110,6 +111,38 @@ namespace Babinski.Unity.Harness
         public MotionFrameSample EvaluatePose(float simTime)
         {
             return EvaluatePose(_preset, simTime, _tieElevationDegrees, _jogFrequencyHz, _jogHalfAmplitudeMeters);
+        }
+
+        /// <summary>
+        /// Stage 2「頭を直接ドラッグして振る」モード用のダミー上半身＋TieFrame 姿勢を評価する。
+        /// </summary>
+        public MotionFrameSample EvaluatePoseWithHeadDrag(in HeadDragOutput headDrag)
+        {
+            float3 bodyPos = BaseChestPosition + headDrag.RootPositionOffset;
+            quaternion bodyRot = math.normalizesafe(headDrag.HumanoidDelta.ChestRotationDelta);
+            quaternion headLocalRot = math.normalizesafe(
+                math.mul(headDrag.HumanoidDelta.NeckRotationDelta, headDrag.HumanoidDelta.HeadRotationDelta));
+
+            float elevRad = math.radians(math.clamp(_tieElevationDegrees, -25.0f, 50.0f));
+            float3 localTieDir = math.normalize(new float3(0.0f, math.sin(elevRad), -math.cos(elevRad)));
+            float surfaceDist = 1.0f / math.length(localTieDir / LocalHeadRadii);
+            float3 offsetFromHeadCenter = localTieDir * (surfaceDist + TieSurfaceMarginMeters);
+
+            float3 localTiePos = LocalHeadCenter + math.mul(headLocalRot, offsetFromHeadCenter);
+            quaternion localTieRot = math.mul(
+                headLocalRot,
+                quaternion.LookRotationSafe(localTieDir, new float3(0.0f, 1.0f, 0.0f)));
+
+            float3 worldTiePos = bodyPos + math.mul(bodyRot, localTiePos);
+            quaternion worldTieRot = math.normalizesafe(math.mul(bodyRot, localTieRot));
+
+            return new MotionFrameSample
+            {
+                BodyRootPosition = bodyPos,
+                BodyRootRotation = bodyRot,
+                HeadLocalRotation = headLocalRot,
+                TieFrame = new TieFrame(worldTiePos, worldTieRot)
+            };
         }
 
         /// <summary>

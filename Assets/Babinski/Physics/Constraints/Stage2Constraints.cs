@@ -50,6 +50,14 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static void ProjectGrabPins(PonytailState state, in Stage2Input stage2Input, float dt)
         {
+            ProjectGrabPins(state, stage2Input, dt, 1.0f);
+        }
+
+        /// <summary>
+        /// サブステップ進行度 currTau で補間された掴みターゲットへ向かって XPBD 掴みピン制約を射影する。
+        /// </summary>
+        public static void ProjectGrabPins(PonytailState state, in Stage2Input stage2Input, float dt, float currTau)
+        {
             int count = math.clamp(stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
             if (count <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
@@ -91,8 +99,14 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
+                float3 targetPos = pin.EvaluateTarget(currTau);
+                if (!math.all(math.isfinite(targetPos)))
+                {
+                    continue;
+                }
+
                 float3 x = state.Positions[nodeIdx];
-                float3 diff = x - pin.TargetWorldPos;
+                float3 diff = x - targetPos;
                 float dist = math.length(diff);
                 if (!math.isfinite(dist))
                 {
@@ -144,6 +158,7 @@ namespace Babinski.Physics.Constraints
 
         /// <summary>
         /// 動的インタラクション球（指・手のひら）との衝突押し出しおよび相対クーロン摩擦を射影する。
+        /// 細い指球でもセグメント間をすり抜けないよう線分上の最近点による capsule-segment 射影＋自由粒子射影を実行する。
         /// </summary>
         public static void ProjectDynamicSpheres(
             PonytailState state,
@@ -157,16 +172,24 @@ namespace Babinski.Physics.Constraints
                 return;
             }
 
+            const float degenerateSegLenSq = 1.0e-12f;
+            const float maxSinglePinnedLeverRatio = 4.0f;
+
             for (int s = 0; s < count; s++)
             {
                 DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
-                if (!sphere.Active || sphere.Radius <= 0.0f)
+                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
                 {
                     continue;
                 }
 
                 float3 prevCenter = sphere.EvaluateCenter(prevTau);
                 float3 currCenter = sphere.EvaluateCenter(currTau);
+                if (!math.all(math.isfinite(prevCenter)) || !math.all(math.isfinite(currCenter)))
+                {
+                    continue;
+                }
+
                 float3 deltaSphere = currCenter - prevCenter;
 
                 float muStatic = math.max(0.0f, sphere.Friction);
@@ -174,6 +197,102 @@ namespace Babinski.Physics.Constraints
 
                 for (int r = 0; r < state.RodCount; r++)
                 {
+                    // 1. 線分最近点を用いた capsule-segment 射影（細い指球の弦すり抜け防止）
+                    //    最近点 q = b0 * xA + b1 * xB (b0 = 1 - t, b1 = t, t in [0, 1]) に対し、
+                    //    XPBD の有効逆質量 wEff = wA * b0^2 + wB * b1^2 を用いて
+                    //      pushA = pen * (wA * b0 / wEff), pushB = pen * (wB * b1 / wEff)
+                    //    を配分する（中点 t=0.5 では pushA = 2 * pen * wA / (wA + wB) となり、q が厳密に pen だけ動く）。
+                    for (int i = 0; i < state.SegmentsPerRod; i++)
+                    {
+                        int idxA = state.GetNodeIndex(r, i);
+                        int idxB = idxA + 1;
+                        float wA = state.InvMasses[idxA];
+                        float wB = state.InvMasses[idxB];
+                        if (wA + wB <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        float3 xA = state.Positions[idxA];
+                        float3 xB = state.Positions[idxB];
+                        float3 seg = xB - xA;
+                        float segLenSq = math.lengthsq(seg);
+
+                        float t;
+                        if (segLenSq <= degenerateSegLenSq)
+                        {
+                            // 退化ケース（セグメント長ゼロ）: 可動端点側へ安全に重みを寄せる
+                            t = wA <= 0.0f ? 1.0f : (wB <= 0.0f ? 0.0f : 0.5f);
+                        }
+                        else
+                        {
+                            t = math.saturate(math.dot(currCenter - xA, seg) / segLenSq);
+                        }
+
+                        float b0 = 1.0f - t;
+                        float b1 = t;
+                        float3 closest = b0 * xA + b1 * xB;
+                        float segRadius = b0 * state.CollisionRadii[idxA] + b1 * state.CollisionRadii[idxB];
+                        float minDist = sphere.Radius + segRadius;
+
+                        float3 diff = closest - currCenter;
+                        float distSq = math.lengthsq(diff);
+                        if (distSq >= minDist * minDist)
+                        {
+                            continue;
+                        }
+
+                        float wEff = wA * (b0 * b0) + wB * (b1 * b1);
+                        if (wEff <= 1.0e-12f)
+                        {
+                            continue;
+                        }
+
+                        float dist = math.sqrt(distSq);
+                        float3 normal = dist > DistanceEpsilon
+                            ? diff / dist
+                            : math.normalizesafe(deltaSphere, new float3(0.0f, 1.0f, 0.0f));
+                        float pen = minDist - dist;
+                        float invWEff = 1.0f / wEff;
+
+                        if (wA > 0.0f && b0 > 0.0f)
+                        {
+                            float pushA = pen * (wA * b0 * invWEff);
+                            if (wB <= 0.0f)
+                            {
+                                pushA = math.min(pushA, pen * maxSinglePinnedLeverRatio);
+                            }
+
+                            state.Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
+                                xA + normal * pushA,
+                                state.PrevPositions[idxA],
+                                deltaSphere,
+                                normal,
+                                pushA,
+                                muStatic,
+                                muDynamic);
+                        }
+
+                        if (wB > 0.0f && b1 > 0.0f)
+                        {
+                            float pushB = pen * (wB * b1 * invWEff);
+                            if (wA <= 0.0f)
+                            {
+                                pushB = math.min(pushB, pen * maxSinglePinnedLeverRatio);
+                            }
+
+                            state.Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
+                                xB + normal * pushB,
+                                state.PrevPositions[idxB],
+                                deltaSphere,
+                                normal,
+                                pushB,
+                                muStatic,
+                                muDynamic);
+                        }
+                    }
+
+                    // 2. 自由粒子の厳格押し出し＋相対クーロン摩擦
                     for (int i = 1; i < state.NodesPerRod; i++)
                     {
                         int nodeIdx = state.GetNodeIndex(r, i);

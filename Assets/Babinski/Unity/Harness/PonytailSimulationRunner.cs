@@ -3,8 +3,10 @@ using Babinski.Physics.Character;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
+using Babinski.Physics.Interaction;
 using Babinski.Physics.Solver;
 using Babinski.Unity.Character;
+using Babinski.Unity.Interaction;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
@@ -52,6 +54,7 @@ namespace Babinski.Unity.Harness
         [SerializeField] private Hs2CharacterRigBinding _characterRigBinding;
         [SerializeField] private HumanoidStandardMotionDriver _humanoidMotionDriver;
         [SerializeField] private HumanoidLookAtIkController _lookAtIkController;
+        [SerializeField] private Stage2InteractionController _stage2Controller;
         [SerializeField] private Transform _externalTieTransform;
 
         [Header("Topology (Rebuilt on Reset)")]
@@ -112,6 +115,7 @@ namespace Babinski.Unity.Harness
         private BodySdfRigPair _lastBodySdfRigPair;
         private float _lastBodySdfEvalTau = 1.0f;
         private WindField _lastWindField;
+        private Stage2Input _lastStage2Input;
         private float _motionTime;
         private float _unconsumedMotionDt;
         private bool _hasInitializedPose;
@@ -139,6 +143,7 @@ namespace Babinski.Unity.Harness
         public Hs2CharacterRigBinding CharacterRigBinding => _characterRigBinding;
         public HumanoidStandardMotionDriver HumanoidMotionDriver => _humanoidMotionDriver;
         public HumanoidLookAtIkController LookAtIkController => _lookAtIkController;
+        public Stage2InteractionController Stage2Controller => _stage2Controller;
         public bool IsUsingCharacterRig => _characterRigBinding != null && _characterRigBinding.IsReadyForSimulation;
         private bool HasActiveHumanoidMotionDriver =>
             _humanoidMotionDriver != null &&
@@ -164,6 +169,7 @@ namespace Babinski.Unity.Harness
         public BodySdfRigPair LastBodySdfRigPair => _lastBodySdfRigPair;
         public float LastBodySdfEvalTau => _lastBodySdfEvalTau;
         public WindField LastWindField => _lastWindField;
+        public Stage2Input LastStage2Input => _lastStage2Input;
         public RuntimeKpiSnapshot LatestKpi => _latestKpi;
         public bool IsGustActive => _gustRemainingSeconds > 0.0f;
 
@@ -496,8 +502,20 @@ namespace Babinski.Unity.Harness
             return totalArcLength / state.RodCount;
         }
 
+        public void SetStage2Controller(Stage2InteractionController controller)
+        {
+            _stage2Controller = controller;
+        }
+
         public void SelectMotionPreset(MotionPreset preset, bool resetSimulation = true)
         {
+            if (preset != MotionPreset.Idle &&
+                _stage2Controller != null &&
+                _stage2Controller.Mode == Stage2InteractionMode.HeadDrag)
+            {
+                _stage2Controller.SetMode(Stage2InteractionMode.Observe);
+            }
+
             if (_motionDriver != null)
             {
                 _motionDriver.Preset = preset;
@@ -543,11 +561,17 @@ namespace Babinski.Unity.Harness
             _motionTime = 0.0f;
             _unconsumedMotionDt = 0.0f;
             _gustRemainingSeconds = 0.0f;
+            _lastStage2Input = Stage2Input.Empty;
             _pendingFrameSteps = 0;
             _pendingSingleSubsteps = 0;
             _historyHead = 0;
             _historyCount = 0;
             _historySampleAccumulator = 0.0f;
+
+            if (_stage2Controller != null)
+            {
+                _stage2Controller.ResetInteractionState();
+            }
 
             if (HasActiveHumanoidMotionDriver)
             {
@@ -617,6 +641,11 @@ namespace Babinski.Unity.Harness
             if (_lookAtIkController == null)
             {
                 _lookAtIkController = GetComponent<HumanoidLookAtIkController>();
+            }
+
+            if (_stage2Controller == null)
+            {
+                _stage2Controller = GetComponent<Stage2InteractionController>();
             }
 
             if (_lookAtIkController != null)
@@ -768,21 +797,30 @@ namespace Babinski.Unity.Harness
             BodySdfRigPair solverBodySdf = _enableBodySdfCollision ? visualBodySdf : BodySdfRigPair.Empty;
             WindField wind = BuildWindField();
             _lastWindField = wind;
+            Stage2Input stage2 = _stage2Controller != null
+                ? _stage2Controller.BuildStage2InputForStep(simDt, _solver.State, solverBodySdf)
+                : Stage2Input.Empty;
+            _lastStage2Input = stage2;
 
             _stepStopwatch.Restart();
             int executedSubsteps;
             if (runSingleSubstep)
             {
-                _solver.StepSubsteps(1, fixedDt, tiePair, solverBodySdf, wind, Stage2Input.Empty);
+                _solver.StepSubsteps(1, fixedDt, tiePair, solverBodySdf, wind, stage2);
                 executedSubsteps = 1;
             }
             else
             {
-                executedSubsteps = _solver.StepFrame(simDt, tiePair, solverBodySdf, wind, Stage2Input.Empty);
+                executedSubsteps = _solver.StepFrame(simDt, tiePair, solverBodySdf, wind, stage2);
             }
 
             _stepStopwatch.Stop();
             float stepMs = (float)_stepStopwatch.Elapsed.TotalMilliseconds;
+
+            if (_stage2Controller != null)
+            {
+                _stage2Controller.SyncPostStepTelemetry(_solver.State);
+            }
 
             if (executedSubsteps > 0)
             {
@@ -1024,13 +1062,34 @@ namespace Babinski.Unity.Harness
             return config.Sanitized();
         }
 
+        /// <summary>
+        /// 物理サブステップ直前に Humanoid / ダミー頭部の姿勢をモード優先順位に従って確定する。
+        /// 優先順位（上位モードが下位モードを排他抑止する）:
+        ///   1. Stage 2 頭ドラッグ（HeadDrag モード）: 標準プリセット動作および LookAt IK の双方を排他抑止し、
+        ///      頭ドラッグドライバの絶対デルタ姿勢のみを適用する（CharacterRig 経路・非 CharacterRig 経路の双方で有効）。
+        ///   2. 標準テスト動作プリセット（Idle 以外）: LookAt IK より優先される（LookAt 側が自動譲歩）。
+        ///   3. LookAt IK（観察・掴む・撫でるモードかつ Idle 時）: 静止基準姿勢上へ目線→頭→首の連動を適用する。
+        /// </summary>
         private void PrepareHumanoidPoseBeforePhysics(float simTime, float ikDeltaTime)
         {
+            bool headDragActive = _stage2Controller != null && _stage2Controller.IsHeadDragControllingPose;
+
+            if (headDragActive)
+            {
+                // 優先順位 1: 頭ドラッグ有効時は標準プリセット動作および LookAt IK の適用をスキップする。
+                // CharacterRig 経路では静止基準姿勢に対する絶対合成でボーン姿勢を確定し、
+                // 非 CharacterRig 経路では後続の EvaluateCurrentPose が StandardMotionDriver.EvaluatePoseWithHeadDrag へ排他分岐する。
+                _stage2Controller.EvaluateAndApplyHeadDragBeforePhysics(ikDeltaTime);
+                return;
+            }
+
+            // 優先順位 2: 標準テスト動作プリセット（Idle 時は静止基準姿勢へ戻す）
             if (HasActiveHumanoidMotionDriver)
             {
                 _humanoidMotionDriver.EvaluateAndApplyBeforePhysics(simTime, forceApply: true);
             }
 
+            // 優先順位 3: LookAt IK（頭ドラッグ無効時のみ適用）
             if (HasActiveLookAtIkController)
             {
                 _lookAtIkController.EvaluateAndApplyBeforePhysics(ikDeltaTime, forceApply: true);
@@ -1169,6 +1228,11 @@ namespace Babinski.Unity.Harness
 
             if (_motionDriver != null)
             {
+                if (_stage2Controller != null && _stage2Controller.IsHeadDragControllingPose)
+                {
+                    return _motionDriver.EvaluatePoseWithHeadDrag(_stage2Controller.LastHeadDragOutput);
+                }
+
                 return _motionDriver.EvaluatePose(simTime);
             }
 

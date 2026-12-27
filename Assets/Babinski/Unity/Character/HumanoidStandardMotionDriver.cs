@@ -60,6 +60,7 @@ namespace Babinski.Unity.Character
 
         private int _lastAppliedFrame = -1;
         private HumanoidMotionPoseDelta _lastDelta = HumanoidMotionPoseDelta.Identity;
+        private bool _externalSuppression;
 
         public Hs2CharacterRigBinding RigBinding => _rigBinding;
         public bool HasBoundRig => _rigBinding != null && _rigBinding.IsBound;
@@ -80,7 +81,16 @@ namespace Babinski.Unity.Character
             }
         }
 
-        public bool IsActiveNonIdlePreset => _preset != MotionPreset.Idle;
+        /// <summary>
+        /// 外部モード（Phase 4 の頭ドラッグ等）から標準プリセット動作を排他抑止するためのフック。
+        /// </summary>
+        public bool ExternalSuppression
+        {
+            get => _externalSuppression;
+            set => _externalSuppression = value;
+        }
+
+        public bool IsActiveNonIdlePreset => !_externalSuppression && _preset != MotionPreset.Idle;
         public HumanoidMotionPoseDelta LastDelta => _lastDelta;
 
         public void Configure(Hs2CharacterRigBinding rigBinding)
@@ -186,12 +196,13 @@ namespace Babinski.Unity.Character
 
             CaptureRestPoseIfNeeded();
 
-            StandardMotionPresetId presetId = ToPresetId(_preset);
-            HumanoidMotionPoseDelta delta = StandardMotionKinematics.EvaluateHumanoidDelta(
-                presetId,
-                simTime,
-                _jogFrequencyHz,
-                _jogHalfAmplitudeMeters);
+            HumanoidMotionPoseDelta delta = _externalSuppression
+                ? HumanoidMotionPoseDelta.Identity
+                : StandardMotionKinematics.EvaluateHumanoidDelta(
+                    ToPresetId(_preset),
+                    simTime,
+                    _jogFrequencyHz,
+                    _jogHalfAmplitudeMeters);
 
             ApplyDeltaToBones(delta, frame);
             _lastDelta = delta;

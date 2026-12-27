@@ -1,4 +1,5 @@
 using Babinski.Unity.Character;
+using Babinski.Unity.Interaction;
 using Babinski.Unity.Rendering;
 using Babinski.Unity.UI;
 using Babinski.Unity.Visualization;
@@ -29,8 +30,10 @@ namespace Babinski.Unity.Harness
             PonytailSimulationRunner runner = GetOrAddComponent<PonytailSimulationRunner>(gameObject);
             RodDebugVisualizer visualizer = GetOrAddComponent<RodDebugVisualizer>(gameObject);
             KpiHudOverlay hud = GetOrAddComponent<KpiHudOverlay>(gameObject);
+            Stage2InteractionController stage2 = GetOrAddComponent<Stage2InteractionController>(gameObject);
 
             runner.SetMotionDriver(motionDriver);
+            runner.SetStage2Controller(stage2);
             visualizer.SetRunner(runner);
 
             // HS2 Humanoid 素体が指定・または子階層に存在する場合は Phase 3 素体パイプラインを自動接続
@@ -107,7 +110,8 @@ namespace Babinski.Unity.Harness
                 lookAtIk.Configure(rigBinding, humanoidMotion, targetCam, hud, orbitCamera, runner);
             }
 
-            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer);
+            stage2.Configure(runner, rigBinding, humanoidMotion, lookAtIk, orbitCamera, targetCam, hud);
+            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer, stage2);
         }
 
         private Camera ResolveOrCreateCamera()

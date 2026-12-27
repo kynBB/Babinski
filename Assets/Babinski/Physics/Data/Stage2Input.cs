@@ -10,10 +10,22 @@ namespace Babinski.Physics.Data
     {
         public int RodIndex;
         public int NodeIndex;
+        public float3 PrevTargetWorldPos;
         public float3 TargetWorldPos;
+        public bool InterpolateTarget;
         public float Compliance;
         public float MaxTensionNewtons;
         public bool Active;
+
+        public float3 EvaluateTarget(float tau)
+        {
+            if (!InterpolateTarget)
+            {
+                return TargetWorldPos;
+            }
+
+            return math.lerp(PrevTargetWorldPos, TargetWorldPos, math.clamp(tau, 0.0f, 1.0f));
+        }
     }
 
     /// <summary>
