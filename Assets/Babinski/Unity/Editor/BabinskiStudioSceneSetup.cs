@@ -197,11 +197,7 @@ namespace Babinski.Unity.Editor
 
             if (!string.IsNullOrEmpty(validatedSavePath))
             {
-                string directory = Path.GetDirectoryName(validatedSavePath);
-                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
+                EnsureAssetFolderExists(validatedSavePath);
 
                 bool saved = EditorSceneManager.SaveScene(scene, validatedSavePath);
                 if (!saved)
@@ -220,6 +216,34 @@ namespace Babinski.Unity.Editor
             result.SummaryMessage =
                 $"[Babinski Studio Setup] OK ({savedNote}, gpuPipeline={enableGpuPipeline}, compute={result.HasComputeShader}, shader={result.HasHairShader}).";
             return result;
+        }
+
+        private static void EnsureAssetFolderExists(string validatedAssetPath)
+        {
+            string directory = Path.GetDirectoryName(validatedAssetPath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                return;
+            }
+
+            string normalizedDir = directory.Replace('\\', '/');
+            if (AssetDatabase.IsValidFolder(normalizedDir))
+            {
+                return;
+            }
+
+            string[] parts = normalizedDir.Split('/');
+            string current = parts[0]; // "Assets"
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string next = current + "/" + parts[i];
+                if (!AssetDatabase.IsValidFolder(next))
+                {
+                    AssetDatabase.CreateFolder(current, parts[i]);
+                }
+
+                current = next;
+            }
         }
 
         private static void SetObjectReference(SerializedObject serialized, string propertyName, UnityEngine.Object value)

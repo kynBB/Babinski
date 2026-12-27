@@ -109,7 +109,8 @@ namespace Babinski.Unity.Editor
     ///
     /// - Play 突入時の Domain Reload を跨ぐ状態は UnityEditor.SessionState で保持する。
     /// - -nographics 環境は即時検知して非ゼロ終了（exit code 2）し、空白画像の偽陽性やハングを防ぐ。
-    /// - カメラの RenderTexture 経由で描画・ReadPixels するため、ウィンドウ非表示の -batchmode でも確実に PNG を出力する。
+    /// - URP の Linear 色空間・4x MSAA（Alpha-to-Coverage）に対応した RenderTexture へ描画・ReadPixels するため、
+    ///   ウィンドウ非表示の -batchmode でも Game ビューと同等の PNG を確実に出力する。
     /// </summary>
     [InitializeOnLoad]
     public static class BabinskiStudioCli
@@ -1006,11 +1007,18 @@ namespace Babinski.Unity.Editor
             _captureArmed = true;
             _captureArmedFrame = Time.frameCount;
 
-            int msaa = QualitySettings.antiAliasing >= 4 ? 4 : 1;
-            _captureRt = new RenderTexture(_options.Width, _options.Height, 24, RenderTextureFormat.ARGB32)
+            // URP の Alpha-to-Coverage（4x MSAA）と Linear 色空間 -> sRGB 出力の双方を厳密に合わせる
+            RenderTextureDescriptor desc = new RenderTextureDescriptor(_options.Width, _options.Height, RenderTextureFormat.ARGB32, 24)
             {
-                name = "BabinskiCliCaptureRT",
-                antiAliasing = msaa
+                msaaSamples = 4,
+                sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear
+            };
+            int supportedMsaa = SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc);
+            desc.msaaSamples = supportedMsaa >= 4 ? 4 : (supportedMsaa >= 2 ? 2 : 1);
+
+            _captureRt = new RenderTexture(desc)
+            {
+                name = "BabinskiCliCaptureRT"
             };
             _captureRt.Create();
 
