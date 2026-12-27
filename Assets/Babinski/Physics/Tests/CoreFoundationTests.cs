@@ -195,6 +195,54 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
+        public void TieFrameAndTieFramePair_ZeroOrNonFiniteQuaternionFallsBackToIdentity()
+        {
+            // 1. TieFrame コンストラクタにゼロクォータニオン（default）や NaN を渡しても quaternion.identity へフォールバックすること
+            TieFrame zeroTie = new TieFrame(new float3(0.1f, 1.4f, -0.2f), default);
+            Assert.IsTrue(math.all(math.isfinite(zeroTie.Rotation.value)));
+            Assert.AreEqual(1.0f, math.length(zeroTie.Rotation.value), 1e-6f);
+            Assert.Greater(math.abs(math.dot(zeroTie.Rotation.value, quaternion.identity.value)), 0.99999f);
+            AssertFloat3Close(new float3(0f, 0f, 1f), zeroTie.ForwardAxis, 1e-6f);
+
+            TieFrame nanTie = new TieFrame(float3.zero, new quaternion(float.NaN, 0f, 0f, 0f));
+            Assert.IsTrue(math.all(math.isfinite(nanTie.Rotation.value)));
+            Assert.AreEqual(1.0f, math.length(nanTie.Rotation.value), 1e-6f);
+            AssertFloat3Close(new float3(0f, 0f, 1f), nanTie.ForwardAxis, 1e-6f);
+
+            // 2. default(TieFramePair)（両端ゼロクォータニオン）を tau = 0.0 / 0.5 / 1.0 で評価してもすべて identity になること
+            TieFramePair defaultPair = default;
+            float[] taus = { 0.0f, 0.5f, 1.0f };
+            for (int i = 0; i < taus.Length; i++)
+            {
+                TieFrame eval = defaultPair.Evaluate(taus[i]);
+                AssertFloat3Close(float3.zero, eval.Position, 1e-6f);
+                Assert.IsTrue(math.all(math.isfinite(eval.Rotation.value)));
+                Assert.AreEqual(1.0f, math.length(eval.Rotation.value), 1e-6f);
+                Assert.Greater(math.abs(math.dot(eval.Rotation.value, quaternion.identity.value)), 0.99999f);
+                AssertFloat3Close(new float3(0f, 0f, 1f), eval.ForwardAxis, 1e-6f);
+            }
+
+            // 3. 片側のみゼロクォータニオン（PrevRotation = default, CurrRotation = RotateY(90°)）でも identity 基準で正しく SLERP されること
+            TieFramePair halfZeroPair = new TieFramePair
+            {
+                PrevPosition = new float3(0f, 1f, 0f),
+                CurrPosition = new float3(0f, 1f, 1f),
+                PrevRotation = default,
+                CurrRotation = quaternion.RotateY(math.radians(90.0f))
+            };
+
+            TieFrame halfZeroAt0 = halfZeroPair.Evaluate(0.0f);
+            TieFrame halfZeroAtHalf = halfZeroPair.Evaluate(0.5f);
+            TieFrame halfZeroAt1 = halfZeroPair.Evaluate(1.0f);
+
+            AssertFloat3Close(new float3(0f, 0f, 1f), halfZeroAt0.ForwardAxis, 1e-5f);
+            float3 expected45 = math.mul(quaternion.RotateY(math.radians(45.0f)), new float3(0f, 0f, 1f));
+            float3 expected90 = math.mul(quaternion.RotateY(math.radians(90.0f)), new float3(0f, 0f, 1f));
+            AssertFloat3Close(expected45, halfZeroAtHalf.ForwardAxis, 1e-4f);
+            AssertFloat3Close(expected90, halfZeroAt1.ForwardAxis, 1e-4f);
+        }
+
+        [Test]
         public void BodySdfRigPair_And_Stage2Input_InterpolateCleanlyAtBoundaries()
         {
             BodySdfRigPair rig = BodySdfRigPair.Empty;
