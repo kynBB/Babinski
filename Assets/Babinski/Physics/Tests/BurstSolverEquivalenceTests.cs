@@ -1,5 +1,6 @@
 using System;
 using Babinski.Physics.Character;
+using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
@@ -89,7 +90,7 @@ namespace Babinski.Physics.Tests
             TieFrame initialTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(restPose, fit, 22.0f);
 
             // Allocator.Temp のカスタム根元オフセットでも BurstJob が例外なく動作し Managed と一致することを検証
-            using var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
+            var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
             for (int r = 0; r < profile.RodCount; r++)
             {
                 float angle = (r / (float)profile.RodCount) * (2.0f * math.PI);
@@ -124,6 +125,7 @@ namespace Babinski.Physics.Tests
             }
 
             AssertStatesEquivalent(managedSolver, burstSolver, "16RodBundleSudden90TurnWithBodySdf");
+            customOffsets.Dispose();
         }
 
         [Test]
