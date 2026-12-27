@@ -101,7 +101,9 @@ namespace Babinski.Physics.Tests
             BodySdfRigPair gentleShoulder = CreateTiltedNeckShoulderRig(tiltDegrees: 10.0f);
             BodySdfRigPair steepShoulder = CreateTiltedNeckShoulderRig(tiltDegrees: 42.0f);
 
-            TieFrame tie = new TieFrame(new float3(-0.10f, 1.43f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
+            // 肩の前後方向（+Z、等高線方向）へ毛束を垂らす配置にし、斜面下向き（+X）への横滑りが
+            // ロッド全長拘束でロックされない実際の肩乗っかり幾何で、10°保持／摩擦ゼロ滑落／42°滑落を分離検証する
+            TieFrame tie = new TieFrame(new float3(0.01f, 1.40f, 0.00f), quaternion.identity);
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
             // 1. 緩傾斜の肩へ自然落下させ、貫通ゼロかつ肩上に留まることを確認
@@ -801,7 +803,7 @@ namespace Babinski.Physics.Tests
 
             // 首カプセル（左側 x = -0.14）
             SdfPrimitivePose neckPose = new SdfPrimitivePose(
-                new float3(-0.14f, 1.44f, 0.0f),
+                new float3(-0.14f, 1.44f, 0.06f),
                 quaternion.identity,
                 new float3(0.05f, 0.08f, 0.0f));
 
@@ -812,11 +814,11 @@ namespace Babinski.Physics.Tests
                 Curr = neckPose
             });
 
-            // 広い肩楕円球（Z 軸まわりに -tiltDegrees 回転 → +X 方向へ下り傾斜）
+            // 前後方向（+Z）に長く横方向（+X）へ傾く肩楕円球（Z 軸まわりに -tiltDegrees 回転 → +X 方向へ下り傾斜）
             SdfPrimitivePose shoulderPose = new SdfPrimitivePose(
-                new float3(0.02f, 1.32f, 0.0f),
+                new float3(0.00f, 1.30f, 0.12f),
                 quaternion.RotateZ(math.radians(-tiltDegrees)),
-                new float3(0.16f, 0.06f, 0.16f));
+                new float3(0.16f, 0.06f, 0.28f));
 
             rig.SetPrimitive(1, new BodySdfPrimitivePair
             {
@@ -982,12 +984,14 @@ namespace Babinski.Physics.Tests
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
             using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
-            solver.StepSubsteps((int)math.round(0.4f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+            // 初期落下スイングを十分に落ち着かせてから接触掃引を開始する
+            solver.StepSubsteps((int)math.round(1.2f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
 
             int midNode = profile.SegmentsPerRod / 2;
             float3 bundleBefore = ComputeBundleCentroid(solver.State, midNode);
 
-            // 最左ロッド外表面から 5 mm だけ浅く掠める初期接触へ配置し、+X 方向押し返しでなく +Z 接線引きずりを純粋計測する
+            // 初期めり込みゼロ（最左ロッド外表面へちょうど外接）から開始して初回サブステップの瞬間キックを防ぎ、
+            // 掃引中に +X へゆっくり押し当て続けながら +Z へ撫でることで連続垂直抗力下の純粋な接線摩擦差を計測する
             int leftNodeIdx = solver.State.GetNodeIndex(0, midNode);
             float leftSurfaceX = float.PositiveInfinity;
             for (int r = 0; r < solver.State.RodCount; r++)
@@ -1003,11 +1007,10 @@ namespace Babinski.Physics.Tests
 
             float3 leftPos = solver.State.Positions[leftNodeIdx];
             const float sphereRadius = 0.045f;
-            const float grazingOverlapMeters = 0.005f;
-            float3 startCenter = new float3(leftSurfaceX - sphereRadius + grazingOverlapMeters, leftPos.y, leftPos.z);
-            float3 endCenter = startCenter + new float3(0.0f, 0.0f, 0.06f);
+            float3 startCenter = new float3(leftSurfaceX - sphereRadius, leftPos.y, leftPos.z - 0.01f);
+            float3 endCenter = startCenter + new float3(0.025f, 0.0f, 0.06f);
 
-            int sweepSteps = (int)math.round(0.20f / dt);
+            int sweepSteps = (int)math.round(0.25f / dt);
             float3 prevCenter = startCenter;
             maxPenetration = 0.0f;
 
