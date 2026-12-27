@@ -10,6 +10,7 @@ namespace Babinski.Physics.Collision
     public static class BodySdfCollision
     {
         private const float TangentialEpsilon = 1.0e-9f;
+        private const float SurfaceStickyToleranceMeters = 2.0e-4f;
 
         /// <summary>
         /// 押し出し量 pushout とボディ表面変位 bodyDisplacement に基づき、
@@ -24,7 +25,33 @@ namespace Babinski.Physics.Collision
             float muStatic,
             float muDynamic)
         {
-            if (pushout <= 0.0f || (muStatic <= 0.0f && muDynamic <= 0.0f))
+            float unusedApplied = 0.0f;
+            return ApplyCoulombFrictionIncremental(
+                xNew,
+                xPrev,
+                bodyDisplacement,
+                normal,
+                pushout,
+                ref unusedApplied,
+                muStatic,
+                muDynamic);
+        }
+
+        /// <summary>
+        /// サブステップ内の累積垂直押し出し量 totalPushout と既適用摩擦補正量 accumulatedFrictionApplied を用いて、
+        /// 複数反復（iter = 0..N）を跨いでも二重減算なく静止／動クーロン摩擦を厳密維持する。
+        /// </summary>
+        public static float3 ApplyCoulombFrictionIncremental(
+            float3 xNew,
+            float3 xPrev,
+            float3 bodyDisplacement,
+            float3 normal,
+            float totalPushout,
+            ref float accumulatedFrictionApplied,
+            float muStatic,
+            float muDynamic)
+        {
+            if (totalPushout <= 0.0f || (muStatic <= 0.0f && muDynamic <= 0.0f))
             {
                 return xNew;
             }
@@ -41,25 +68,36 @@ namespace Babinski.Physics.Collision
 
             float effectiveStatic = math.max(0.0f, muStatic);
             float effectiveDynamic = math.clamp(muDynamic, 0.0f, effectiveStatic);
+            float prevFriction = math.max(0.0f, accumulatedFrictionApplied);
+            float dTangOrig = dTang + prevFriction;
 
-            // 静止摩擦コーン内なら相対接線滑りを完全停止（肩に乗った毛束が留まる）
-            if (dTang <= effectiveStatic * pushout)
+            // 累積垂直抗力に対する静止摩擦コーン内なら相対接線滑りを完全停止（肩に乗った毛束が留まる）
+            if (dTangOrig <= effectiveStatic * totalPushout)
             {
+                accumulatedFrictionApplied = prevFriction + dTang;
                 return xNew - dxTang;
             }
 
-            // 静止摩擦を超えたら動摩擦で滑らかに減速しながら滑り落ちる
+            // 静止摩擦を超えたら動摩擦で滑らかに減速しながら滑り落ちる（サブステップ全体の上限で二重減算防止）
             if (effectiveDynamic <= 0.0f)
             {
                 return xNew;
             }
 
-            float slipScale = math.min(1.0f, (effectiveDynamic * pushout) / dTang);
-            return xNew - dxTang * slipScale;
+            float maxFrictionTotal = effectiveDynamic * totalPushout;
+            float additionalFriction = math.clamp(maxFrictionTotal - prevFriction, 0.0f, dTang);
+            if (additionalFriction <= 0.0f)
+            {
+                return xNew;
+            }
+
+            accumulatedFrictionApplied = prevFriction + additionalFriction;
+            return xNew - dxTang * (additionalFriction / dTang);
         }
 
         /// <summary>
-        /// 全ガイドロッドの自由粒子に対し、Smooth-Min ボディ SDF 衝突押し出しと相対クーロン摩擦を射影する。
+        /// 全ガイドロッドの自由粒子に対し、Smooth-Min ボディ SDF 衝突押し出しと
+        /// 累積垂直抗力ベース相対クーロン摩擦を射影する。
         /// </summary>
         public static void Project(
             PonytailState state,
@@ -122,33 +160,49 @@ namespace Babinski.Physics.Collision
                         {
                             float pushA = 2.0f * midPen * shareA;
                             float3 pushedA = xA + midSample.Normal * pushA;
-                            state.Positions[idxA] = ApplyCoulombFriction(
+                            float totalPushA = state.BodyAccumulatedPushout[idxA] + pushA;
+                            float frictionA = state.BodyAccumulatedFrictionApplied[idxA];
+                            state.BodyAccumulatedPushout[idxA] = totalPushA;
+                            state.BodyLastContactNormal[idxA] = midSample.Normal;
+                            state.BodyLastContactDisplacement[idxA] = midSample.BodyDisplacement;
+
+                            state.Positions[idxA] = ApplyCoulombFrictionIncremental(
                                 pushedA,
                                 state.PrevPositions[idxA],
                                 midSample.BodyDisplacement,
                                 midSample.Normal,
-                                pushA,
+                                totalPushA,
+                                ref frictionA,
                                 muStatic,
                                 muDynamic);
+                            state.BodyAccumulatedFrictionApplied[idxA] = frictionA;
                         }
 
                         if (wB > 0.0f)
                         {
                             float pushB = 2.0f * midPen * shareB;
                             float3 pushedB = xB + midSample.Normal * pushB;
-                            state.Positions[idxB] = ApplyCoulombFriction(
+                            float totalPushB = state.BodyAccumulatedPushout[idxB] + pushB;
+                            float frictionB = state.BodyAccumulatedFrictionApplied[idxB];
+                            state.BodyAccumulatedPushout[idxB] = totalPushB;
+                            state.BodyLastContactNormal[idxB] = midSample.Normal;
+                            state.BodyLastContactDisplacement[idxB] = midSample.BodyDisplacement;
+
+                            state.Positions[idxB] = ApplyCoulombFrictionIncremental(
                                 pushedB,
                                 state.PrevPositions[idxB],
                                 midSample.BodyDisplacement,
                                 midSample.Normal,
-                                pushB,
+                                totalPushB,
+                                ref frictionB,
                                 muStatic,
                                 muDynamic);
+                            state.BodyAccumulatedFrictionApplied[idxB] = frictionB;
                         }
                     }
                 }
 
-                // 2. 第0粒子は TieFrame 固定端（InvMass == 0）のため自由粒子 1..NodesPerRod-1 へ厳格押し出し＋相対クーロン摩擦
+                // 2. 第0粒子は TieFrame 固定端（InvMass == 0）のため自由粒子 1..NodesPerRod-1 へ厳格押し出し＋累積相対クーロン摩擦
                 for (int i = 1; i < state.NodesPerRod; i++)
                 {
                     int nodeIdx = state.GetNodeIndex(r, i);
@@ -160,32 +214,57 @@ namespace Babinski.Physics.Collision
                     float3 x = state.Positions[nodeIdx];
                     float contactMargin = state.CollisionRadii[nodeIdx] + clearance;
 
-                    // 非接触粒子はスカラー距離のみで早期棄却（勾配・ボディ変位評価を省略）
                     float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, x);
                     float penetration = contactMargin - d;
-                    if (penetration <= 0.0f || !math.isfinite(penetration))
+                    if (penetration > 0.0f && math.isfinite(penetration))
                     {
-                        continue;
-                    }
+                        SdfSample sample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, x);
+                        float exactPenetration = contactMargin - sample.Distance;
+                        if (exactPenetration <= 0.0f || !math.isfinite(exactPenetration))
+                        {
+                            continue;
+                        }
 
-                    SdfSample sample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, x);
-                    float exactPenetration = contactMargin - sample.Distance;
-                    if (exactPenetration <= 0.0f || !math.isfinite(exactPenetration))
+                        float3 xPushed = x + sample.Normal * exactPenetration;
+                        float totalPush = state.BodyAccumulatedPushout[nodeIdx] + exactPenetration;
+                        float frictionApplied = state.BodyAccumulatedFrictionApplied[nodeIdx];
+                        state.BodyAccumulatedPushout[nodeIdx] = totalPush;
+                        state.BodyLastContactNormal[nodeIdx] = sample.Normal;
+                        state.BodyLastContactDisplacement[nodeIdx] = sample.BodyDisplacement;
+
+                        float3 xFinal = ApplyCoulombFrictionIncremental(
+                            xPushed,
+                            state.PrevPositions[nodeIdx],
+                            sample.BodyDisplacement,
+                            sample.Normal,
+                            totalPush,
+                            ref frictionApplied,
+                            muStatic,
+                            muDynamic);
+
+                        state.BodyAccumulatedFrictionApplied[nodeIdx] = frictionApplied;
+                        state.Positions[nodeIdx] = xFinal;
+                    }
+                    else if (state.BodyAccumulatedPushout[nodeIdx] > 0.0f &&
+                             math.isfinite(d) &&
+                             (d - contactMargin) <= SurfaceStickyToleranceMeters)
                     {
-                        continue;
+                        // iter >= 1 で Stretch-Shear 後に表面直上へ留まっている粒子も、
+                        // 同サブステップの前反復で得た累積垂直抗力を忘れず静止摩擦コーンを再適用する
+                        float frictionApplied = state.BodyAccumulatedFrictionApplied[nodeIdx];
+                        float3 xFinal = ApplyCoulombFrictionIncremental(
+                            x,
+                            state.PrevPositions[nodeIdx],
+                            state.BodyLastContactDisplacement[nodeIdx],
+                            state.BodyLastContactNormal[nodeIdx],
+                            state.BodyAccumulatedPushout[nodeIdx],
+                            ref frictionApplied,
+                            muStatic,
+                            muDynamic);
+
+                        state.BodyAccumulatedFrictionApplied[nodeIdx] = frictionApplied;
+                        state.Positions[nodeIdx] = xFinal;
                     }
-
-                    float3 xPushed = x + sample.Normal * exactPenetration;
-                    float3 xFinal = ApplyCoulombFriction(
-                        xPushed,
-                        state.PrevPositions[nodeIdx],
-                        sample.BodyDisplacement,
-                        sample.Normal,
-                        exactPenetration,
-                        muStatic,
-                        muDynamic);
-
-                    state.Positions[nodeIdx] = xFinal;
                 }
             }
         }

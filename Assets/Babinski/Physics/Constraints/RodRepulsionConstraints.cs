@@ -7,7 +7,8 @@ namespace Babinski.Physics.Constraints
     /// <summary>
     /// ガイドロッド間（16〜24本）のソフト体積保存反発（半径テーパ r(u)）と
     /// 湿り気連動・運動量保存型の毛束間クーロン摩擦。
-    /// 固定サイズ空間ハッシュ（PonytailState 事前確保バッファ）により完全 Zero-GC で実行する。
+    /// 固定サイズ空間ハッシュ（PonytailState 事前確保バッファ）と
+    /// 接触多重度によるヤコビ正規化（多本数密集時の反発発散防止）により完全 Zero-GC で実行する。
     /// </summary>
     public static class RodRepulsionConstraints
     {
@@ -18,6 +19,8 @@ namespace Babinski.Physics.Constraints
 
         /// <summary>
         /// 全ガイドロッド間のソフト反発および毛束間クーロン摩擦を射影する。
+        /// 単一ペア接触（contactCount == 1）では指定 relaxation とコンプライアンスを厳密保持し、
+        /// 16〜24 本束の多重接触時は最大接触多重度で反発係数をソフト化して爆発を防ぐ。
         /// </summary>
         public static void Project(
             PonytailState state,
@@ -34,10 +37,15 @@ namespace Babinski.Physics.Constraints
             float cellSize = math.max(MinCellSize, 2.0f * state.MaxCollisionRadius);
             float invCellSize = 1.0f / cellSize;
 
-            // 空間ハッシュヘッドを -1 で初期化（Zero-GC）
+            // 空間ハッシュヘッドと接触多重度カウンタを初期化（Zero-GC）
             for (int b = 0; b < PonytailState.SpatialHashBucketCount; b++)
             {
                 state.SpatialHashHeads[b] = -1;
+            }
+
+            for (int i = 0; i < state.TotalNodeCount; i++)
+            {
+                state.SpatialHashContactCounts[i] = 0;
             }
 
             // 固定粒子（InvMass == 0）を含む全粒子を空間ハッシュへ登録し、自由粒子と他ロッド固定粒子間の反発を成立させる
@@ -54,19 +62,17 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
-            float alphaTilde = math.max(0.0f, config.RodRepulsionCompliance) / (dt * dt);
-            float muHair = math.max(0.0f, config.HairFriction) * profile.EffectiveHairCohesionScale;
-            float relax = math.clamp(relaxation, 0.05f, 1.0f);
             int nodesPerRod = state.NodesPerRod;
 
-            // 全粒子 A に対し 27 近傍セルを探索し、rodB > rodA のペアのみ 1 回ずつ処理
-            // （片側が固定粒子でも自由側を押し戻すため、wA == 0 の粒子も走査対象に含める）
+            // Pass 1: 各粒子の同時オーバーラップ多重度をカウント（多本数密集時の過大押し出し・連鎖爆発を防止）
             for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
             {
                 for (int i = 0; i < nodesPerRod; i++)
                 {
                     int idxA = state.GetNodeIndex(rodA, i);
                     float wA = state.InvMasses[idxA];
+                    float rA = state.CollisionRadii[idxA];
+                    float3 xA = state.Positions[idxA];
                     int3 baseCell = state.SpatialHashCellCoords[idxA];
 
                     for (int dz = -1; dz <= 1; dz++)
@@ -84,10 +90,68 @@ namespace Babinski.Physics.Constraints
                                     int nextB = state.SpatialHashNext[idxB];
                                     int rodB = idxB / nodesPerRod;
 
-                                    // 同一ロッド除外・重複ペア除外・ハッシュ衝突セル除外
                                     if (rodB > rodA && math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        ResolveNodePair(state, idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, relax);
+                                        float wSum = wA + state.InvMasses[idxB];
+                                        float minDist = rA + state.CollisionRadii[idxB];
+                                        if (wSum > 0.0f && minDist > 0.0f)
+                                        {
+                                            float distSq = math.lengthsq(state.Positions[idxB] - xA);
+                                            if (distSq < minDist * minDist)
+                                            {
+                                                state.SpatialHashContactCounts[idxA]++;
+                                                state.SpatialHashContactCounts[idxB]++;
+                                            }
+                                        }
+                                    }
+
+                                    idxB = nextB;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            float alphaTilde = math.max(0.0f, config.RodRepulsionCompliance) / (dt * dt);
+            float muHair = math.max(0.0f, config.HairFriction) * profile.EffectiveHairCohesionScale;
+            float baseRelax = math.clamp(relaxation, 0.05f, 1.0f);
+
+            // Pass 2: 接触多重度で正規化したソフト反発と運動量保存クーロン摩擦を射影
+            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            {
+                for (int i = 0; i < nodesPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(rodA, i);
+                    float wA = state.InvMasses[idxA];
+                    int countA = state.SpatialHashContactCounts[idxA];
+                    if (countA <= 0)
+                    {
+                        continue;
+                    }
+
+                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
+                                int bucket = HashCell(neighborCell);
+                                int idxB = state.SpatialHashHeads[bucket];
+
+                                while (idxB >= 0)
+                                {
+                                    int nextB = state.SpatialHashNext[idxB];
+                                    int rodB = idxB / nodesPerRod;
+
+                                    if (rodB > rodA && math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                    {
+                                        int contactMult = math.max(1, math.max(countA, state.SpatialHashContactCounts[idxB]));
+                                        float effectiveRelax = baseRelax / contactMult;
+                                        ResolveNodePair(state, idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, effectiveRelax);
                                     }
 
                                     idxB = nextB;
@@ -155,7 +219,7 @@ namespace Babinski.Physics.Constraints
                 return;
             }
 
-            // ソフト体積保存反発（XPBD）
+            // ソフト体積保存反発（XPBD × 接触多重度ヤコビ正規化）
             float dLambda = (penetration / denom) * relaxation;
             float3 pushA = -wA * dLambda * normal;
             float3 pushB = wB * dLambda * normal;

@@ -194,7 +194,7 @@ namespace Babinski.Physics.Solver
             LastEvaluatedTieFrame = currTie;
             TotalSimulatedTime += dt;
 
-            // Step 1: 前状態退避・ラグランジュ乗数ゼロクリア・非アクティブ掴みピンのリセット
+            // Step 1: 前状態退避・ラグランジュ乗数＆累積接触履歴ゼロクリア・非アクティブ掴みピンのリセット
             State.ClearLagrangeMultipliers();
             Stage2Constraints.PrepareGrabPinsForSubstep(State, stage2Input);
 
@@ -233,8 +233,9 @@ namespace Babinski.Physics.Solver
             }
 
             // Step 4: XPBD 制約射影ループ
-            // 掴みピン・ロッド間反発を先に解決し、Stretch-Shear (Root-to-Tip) で厳格非伸縮性を保った上で
-            // 最終段のボディ SDF / 動的インタラクション球衝突で貫通ゼロとクーロン摩擦を確定させる。
+            // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化付き）を先に解決し、
+            // Stretch-Shear (Root-to-Tip) で弾性結合を保った上で
+            // 動的インタラクション球・ボディ SDF 衝突（累積垂直抗力クーロン摩擦）を確定させる。
             int iterations = Config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
 
@@ -261,6 +262,18 @@ namespace Babinski.Physics.Solver
                 // 肩・鎖骨越しに毛束を運ぶ操作でも素体への食い込みを構造的にゼロに保つ。
                 Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
                 BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
+            }
+
+            // Step 4.5: 衝突・急旋回・大せん断後の厳格非伸縮性ポリッシュ（SDF 非貫通ガード付き）
+            for (int r = 0; r < State.RodCount; r++)
+            {
+                CosseratRodConstraints.ProjectDistanceStrictRootToTip(
+                    State,
+                    r,
+                    bodySdfRigPair,
+                    Config,
+                    prevTau,
+                    currTau);
             }
 
             // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）

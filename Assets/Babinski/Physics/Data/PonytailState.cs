@@ -56,6 +56,12 @@ namespace Babinski.Physics.Data
         public NativeArray<float3> LambdaRootOrientation;
         public NativeArray<float> LambdaGrabPin;
 
+        // ボディ SDF サブステップ内累積垂直押し出し・摩擦補正履歴（長さ: TotalNodeCount、毎サブステップ 0 クリア）
+        public NativeArray<float> BodyAccumulatedPushout;
+        public NativeArray<float> BodyAccumulatedFrictionApplied;
+        public NativeArray<float3> BodyLastContactNormal;
+        public NativeArray<float3> BodyLastContactDisplacement;
+
         // Stage 2 掴みピン監視テレメトリ（長さ: Stage2Input.MaxGrabPins）
         public NativeArray<float> GrabPinTensionsNewtons;
         public NativeArray<byte> GrabPinSlipped;
@@ -64,6 +70,7 @@ namespace Babinski.Physics.Data
         public NativeArray<int> SpatialHashHeads;
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
+        public NativeArray<int> SpatialHashContactCounts;
 
         // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
         public NativeArray<float3> DefaultRodRootOffsets;
@@ -97,12 +104,18 @@ namespace Babinski.Physics.Data
             LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
             LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
+            BodyAccumulatedPushout = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            BodyAccumulatedFrictionApplied = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            BodyLastContactNormal = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            BodyLastContactDisplacement = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
             GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
             GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
             SpatialHashHeads = new NativeArray<int>(SpatialHashBucketCount, allocator, NativeArrayOptions.ClearMemory);
             SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
 
             DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
 
@@ -244,7 +257,7 @@ namespace Babinski.Physics.Data
         {
             EnsureCreated();
 
-            quaternion rot = math.normalizesafe(tieFrame.Rotation);
+            quaternion rot = math.normalizesafe(tieFrame.Rotation, quaternion.identity);
             float3 dir = math.mul(rot, new float3(0.0f, 0.0f, 1.0f));
             bool useCustomOffsets = customRootOffsets.IsCreated;
             if (useCustomOffsets && customRootOffsets.Length < RodCount)
@@ -282,7 +295,7 @@ namespace Babinski.Physics.Data
         }
 
         /// <summary>
-        /// サブステップ開始時に全ラグランジュ乗数を Zero-GC でゼロクリアする。
+        /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする。
         /// </summary>
         public void ClearLagrangeMultipliers()
         {
@@ -302,6 +315,14 @@ namespace Babinski.Physics.Data
             for (int i = 0; i < LambdaGrabPin.Length; i++)
             {
                 LambdaGrabPin[i] = 0.0f;
+            }
+
+            for (int i = 0; i < TotalNodeCount; i++)
+            {
+                BodyAccumulatedPushout[i] = 0.0f;
+                BodyAccumulatedFrictionApplied[i] = 0.0f;
+                BodyLastContactNormal[i] = float3.zero;
+                BodyLastContactDisplacement[i] = float3.zero;
             }
         }
 
@@ -345,12 +366,18 @@ namespace Babinski.Physics.Data
             if (LambdaRootOrientation.IsCreated) LambdaRootOrientation.Dispose();
             if (LambdaGrabPin.IsCreated) LambdaGrabPin.Dispose();
 
+            if (BodyAccumulatedPushout.IsCreated) BodyAccumulatedPushout.Dispose();
+            if (BodyAccumulatedFrictionApplied.IsCreated) BodyAccumulatedFrictionApplied.Dispose();
+            if (BodyLastContactNormal.IsCreated) BodyLastContactNormal.Dispose();
+            if (BodyLastContactDisplacement.IsCreated) BodyLastContactDisplacement.Dispose();
+
             if (GrabPinTensionsNewtons.IsCreated) GrabPinTensionsNewtons.Dispose();
             if (GrabPinSlipped.IsCreated) GrabPinSlipped.Dispose();
 
             if (SpatialHashHeads.IsCreated) SpatialHashHeads.Dispose();
             if (SpatialHashNext.IsCreated) SpatialHashNext.Dispose();
             if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
+            if (SpatialHashContactCounts.IsCreated) SpatialHashContactCounts.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
 

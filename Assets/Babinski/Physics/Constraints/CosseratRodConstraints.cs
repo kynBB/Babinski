@@ -1,4 +1,6 @@
 using System;
+using Babinski.Physics.Collision;
+using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Physics.Solver;
 using Unity.Mathematics;
@@ -10,10 +12,13 @@ namespace Babinski.Physics.Constraints
     /// - Stretch-Shear: 必ず Root-to-Tip 一方向 Gauss-Seidel、コンプライアンス 0
     /// - Bend-Twist: 離散ダルブーベクトル＋指数剛性勾配＋XPBD 制約内粘性減衰（Kelvin-Voigt）
     /// - Root Orientation: Clamped Cantilever 固定端拘束（曲げ剛性と独立に第0セグメント姿勢を極小コンプライアンスで TieFrame へ拘束）
+    /// - Strict Distance Polish: 大せん断・急旋回・衝突押し出し後に全セグメント長を厳密に自然長 l へ収束（SDF 非貫通ガード付き）
     /// </summary>
     public static class CosseratRodConstraints
     {
         private const float DenomEpsilon = 1.0e-20f;
+        private const float DistanceDegenerateSq = 1.0e-12f;
+        private const float StrictDistanceToleranceRatio = 1.0e-6f;
 
         /// <summary>
         /// Stretch-Shear 制約を Root-to-Tip 一方向 Gauss-Seidel（コンプライアンス 0）で射影する。
@@ -240,6 +245,135 @@ namespace Babinski.Physics.Constraints
 
             float3 dThetaWorld = wQ * math.mul(qTie, dLambdaLoc);
             state.Orientations[seg0] = CosseratMath.IntegrateWorldRotation(q0, dThetaWorld);
+        }
+
+        /// <summary>
+        /// 厳格非伸縮性ポリッシュ（純粋幾何版）: Root-to-Tip 順で全セグメント長を自然長 l へ一致させる。
+        /// </summary>
+        public static void ProjectDistanceStrictRootToTip(PonytailState state, int rodIndex)
+        {
+            ProjectDistanceStrictRootToTip(
+                state,
+                rodIndex,
+                BodySdfRigPair.Empty,
+                SolverConfig.Default,
+                0.0f,
+                1.0f);
+        }
+
+        /// <summary>
+        /// 厳格非伸縮性ポリッシュ（ボディ SDF 非貫通ガード付き）:
+        /// 大せん断・急旋回・衝突押し出し後に残る |xB - xA| != l の伸びを Root-to-Tip 順で厳密に除去する。
+        /// 長さ復元時に凸面 SDF 内側へ入り込む場合は、外向き法線／接線方向へ押し出してから再度距離 l へ正規化する。
+        /// 姿勢クォータニオン q は更新しないため、固定端（ProjectRootOrientation）やねじれ解を乱さない。
+        /// </summary>
+        public static void ProjectDistanceStrictRootToTip(
+            PonytailState state,
+            int rodIndex,
+            in BodySdfRigPair bodySdfRigPair,
+            in SolverConfig config,
+            float prevTau,
+            float currTau)
+        {
+            float segmentLength = state.SegmentLength;
+            if (segmentLength <= 0.0f || !math.isfinite(segmentLength))
+            {
+                return;
+            }
+
+            bool hasSdf = bodySdfRigPair.PrimitiveCount > 0;
+            float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
+            float tol = StrictDistanceToleranceRatio * segmentLength;
+
+            for (int j = 0; j < state.SegmentsPerRod; j++)
+            {
+                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeB = nodeA + 1;
+                if (state.InvMasses[nodeB] <= 0.0f)
+                {
+                    continue;
+                }
+
+                float3 xA = state.Positions[nodeA];
+                float3 xB = state.Positions[nodeB];
+                float3 delta = xB - xA;
+                float distSq = math.lengthsq(delta);
+
+                float3 xBNew;
+                if (distSq > DistanceDegenerateSq)
+                {
+                    float dist = math.sqrt(distSq);
+                    if (math.abs(dist - segmentLength) <= tol)
+                    {
+                        continue;
+                    }
+
+                    xBNew = xA + delta * (segmentLength / dist);
+                }
+                else
+                {
+                    int segIdx = state.GetSegmentIndex(rodIndex, j);
+                    float3 d3 = CosseratMath.Director3(state.Orientations[segIdx]);
+                    xBNew = xA + d3 * segmentLength;
+                }
+
+                if (hasSdf)
+                {
+                    float contactMargin = state.CollisionRadii[nodeB] + clearance;
+                    float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, xBNew);
+                    if (math.isfinite(d) && d < contactMargin)
+                    {
+                        SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, xBNew);
+                        float pen = contactMargin - sample.Distance;
+                        if (pen > 0.0f && math.isfinite(pen))
+                        {
+                            float3 pushed = xBNew + sample.Normal * pen;
+                            float3 pDelta = pushed - xA;
+                            float pDistSq = math.lengthsq(pDelta);
+                            if (pDistSq > DistanceDegenerateSq)
+                            {
+                                float pDist = math.sqrt(pDistSq);
+                                float3 dir = pDelta / pDist;
+                                xBNew = xA + dir * segmentLength;
+
+                                // 再正規化後もわずかに内側へ食い込む場合は、球面接線に沿って外向き法線成分へ逃がす
+                                float d2 = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, xBNew);
+                                if (math.isfinite(d2) && d2 < contactMargin)
+                                {
+                                    float3 tangentOut = sample.Normal - math.dot(sample.Normal, dir) * dir;
+                                    if (math.lengthsq(tangentOut) < 1.0e-8f)
+                                    {
+                                        float3 refAxis = math.abs(sample.Normal.y) < 0.9f
+                                            ? new float3(0.0f, 1.0f, 0.0f)
+                                            : new float3(1.0f, 0.0f, 0.0f);
+                                        tangentOut = math.cross(sample.Normal, refAxis);
+                                    }
+
+                                    tangentOut = math.normalize(tangentOut);
+                                    float pen2 = contactMargin - d2;
+                                    float3 lifted = xBNew + tangentOut * pen2;
+                                    float3 lDelta = lifted - xA;
+                                    float lDistSq = math.lengthsq(lDelta);
+                                    if (lDistSq > DistanceDegenerateSq)
+                                    {
+                                        xBNew = xA + lDelta * (segmentLength / math.sqrt(lDistSq));
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                float3 refAxis = math.abs(sample.Normal.y) < 0.9f
+                                    ? new float3(0.0f, 1.0f, 0.0f)
+                                    : new float3(1.0f, 0.0f, 0.0f);
+                                float3 tangent = math.normalize(math.cross(sample.Normal, refAxis));
+                                xBNew = xA + tangent * segmentLength;
+                            }
+                        }
+                    }
+                }
+
+                state.Positions[nodeB] = xBNew;
+            }
         }
     }
 }
