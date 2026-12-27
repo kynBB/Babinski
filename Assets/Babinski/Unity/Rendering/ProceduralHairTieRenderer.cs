@@ -34,10 +34,10 @@ namespace Babinski.Unity.Rendering
         [SerializeField] private float _axialOffsetMeters = -0.0015f;
         [Range(0.0f, 0.003f)]
         [SerializeField] private float _scrunchieRippleAmplitudeMeters = 0.0007f;
-        [Range(0, 24)]
+        [Range(0, 21)]
         [SerializeField] private int _scrunchieRippleCount = 12;
-        [Range(12, 48)]
-        [SerializeField] private int _radialSegments = 24;
+        [Range(12, 64)]
+        [SerializeField] private int _radialSegments = 48;
         [Range(8, 24)]
         [SerializeField] private int _tubeSegments = 14;
 
@@ -109,8 +109,8 @@ namespace Babinski.Unity.Rendering
             _tubeMinorRadiusMeters = math.clamp(_tubeMinorRadiusMeters, 0.002f, 0.015f);
             _axialOffsetMeters = math.clamp(_axialOffsetMeters, -0.015f, 0.015f);
             _scrunchieRippleAmplitudeMeters = math.clamp(_scrunchieRippleAmplitudeMeters, 0.0f, 0.003f);
-            _scrunchieRippleCount = math.clamp(_scrunchieRippleCount, 0, 24);
-            _radialSegments = math.clamp(_radialSegments, 12, 48);
+            _radialSegments = math.clamp(_radialSegments, 12, 64);
+            _scrunchieRippleCount = math.clamp(_scrunchieRippleCount, 0, _radialSegments / 3);
             _tubeSegments = math.clamp(_tubeSegments, 8, 24);
             _meshDirty = true;
             UpdateMaterialColor();

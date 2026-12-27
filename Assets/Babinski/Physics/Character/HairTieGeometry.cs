@@ -44,7 +44,7 @@ namespace Babinski.Physics.Character
             AxialOffsetMeters = -0.0015f,
             ScrunchieRippleAmplitudeMeters = 0.0007f,
             ScrunchieRippleCount = 12,
-            RadialSegments = 24,
+            RadialSegments = 48,
             TubeSegments = 14
         };
 
@@ -71,9 +71,13 @@ namespace Babinski.Physics.Character
             float rawRipple = math.isfinite(p.ScrunchieRippleAmplitudeMeters) ? p.ScrunchieRippleAmplitudeMeters : 0.0f;
             p.ScrunchieRippleAmplitudeMeters = math.clamp(rawRipple, 0.0f, maxRipple);
 
-            p.ScrunchieRippleCount = math.clamp(p.ScrunchieRippleCount, 0, 32);
             p.RadialSegments = math.clamp(p.RadialSegments, 8, 64);
             p.TubeSegments = math.clamp(p.TubeSegments, 6, 32);
+
+            // 頂点位置と解析法線の位相エイリアシング（全頂点で sin(k*phi)=0 となる等）を防ぐため、
+            // 1 波あたり最低 3 頂点以上（RadialSegments >= 3 * ScrunchieRippleCount）を構造的に強制する。
+            int maxRippleCount = math.min(32, p.RadialSegments / 3);
+            p.ScrunchieRippleCount = math.clamp(p.ScrunchieRippleCount, 0, maxRippleCount);
             return p;
         }
     }

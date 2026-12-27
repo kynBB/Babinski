@@ -159,12 +159,14 @@ namespace Babinski.Unity.Tests
         [Test]
         public void ScalpBaseHairController_EnsureGuideCurvesUpToDate_IgnoresVolumeChangesAndRebuildsOnlyOnTieOrDirty()
         {
-            // API 契約検証: EnsureGuideCurvesUpToDate が毛量パラメータを受け取らないこと
+            // M2: API 契約検証 — EnsureGuideCurvesUpToDate が単一 int 引数かつパラメータ名が nodesPerCurve であり、
+            // activeStrandCount などの毛量パラメータを受け取らないことを厳密検証する。
             MethodInfo ensureMethod = typeof(ScalpBaseHairController).GetMethod(nameof(ScalpBaseHairController.EnsureGuideCurvesUpToDate));
             Assert.IsNotNull(ensureMethod);
             ParameterInfo[] parameters = ensureMethod.GetParameters();
-            Assert.AreEqual(1, parameters.Length, "EnsureGuideCurvesUpToDate must not accept active strand count.");
+            Assert.AreEqual(1, parameters.Length, "EnsureGuideCurvesUpToDate must take only nodesPerCurve and must not accept active strand count.");
             Assert.AreEqual(typeof(int), parameters[0].ParameterType);
+            Assert.AreEqual("nodesPerCurve", parameters[0].Name, "EnsureGuideCurvesUpToDate parameter must be nodesPerCurve, not activeStrandCount.");
 
             GameObject go = new GameObject("Babinski_BaseHairVolumeNoRebuildTest");
             PonytailSimulationRunner runner = null;
@@ -233,11 +235,7 @@ namespace Babinski.Unity.Tests
             }
 
             ComputeShader computeShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(StrandExpandComputeAssetPath);
-            if (computeShader == null)
-            {
-                Assert.Ignore($"ComputeShader asset not found at {StrandExpandComputeAssetPath}.");
-                return;
-            }
+            Assert.IsNotNull(computeShader, $"ComputeShader asset must exist at {StrandExpandComputeAssetPath}.");
 
             GameObject go = new GameObject("Babinski_ExecuteExpandVolumeTest");
             PonytailSimulationRunner runner = null;

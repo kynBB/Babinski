@@ -10,7 +10,7 @@ namespace Babinski.Physics.Tests
     /// Issue #14（頭頂部ベース髪の動的集束ストランド＆ヘアゴム統合・結び目位置連動）の自動検証スイート。
     /// - 生え際・側頭部・頭頂・後頭部からの SDF 沿い集束カーブ生成（ハイポニー +50° 〜 ローポニー -25° 全域）
     /// - 頭部楕円球 SDF 非貫通・結び目開口内への破綻なき収束・結び目法線方向への滑らかな立ち上がり
-    /// - 毛量スライダー連動の可変トーラスヘアゴム（単調増大内径・非退化メッシュ・単位法線）
+    /// - 毛量スライダー連動の可変トーラスヘアゴム（単調増大内径・非退化メッシュ・単位法線・リップル位相非エイリアシング）
     /// </summary>
     public sealed class Phase3BaseHairAndHairTieTests
     {
@@ -148,14 +148,11 @@ namespace Babinski.Physics.Tests
         [Test]
         public void HairTieGeometry_RippledTorusNormalsMatchDisplacedSurfaceTangents()
         {
+            // M1: HairTieParams.Default 自体が位相エイリアシングを起こさず、頂点位置と解析法線が一致すること
             HairTieParams p = HairTieParams.Default;
-            p.ActiveStrandCount = 8000;
-            p.ScrunchieRippleAmplitudeMeters = 0.0007f;
-            p.ScrunchieRippleCount = 12;
-            p.RadialSegments = 32;
-            p.TubeSegments = 16;
-
             HairTieParams sanitized = p.Sanitized();
+            Assert.GreaterOrEqual(sanitized.RadialSegments, sanitized.ScrunchieRippleCount * 3, "Default RadialSegments must sample ripples above Nyquist (>= 3 verts/wave).");
+
             HairTieGeometry.GenerateTorusMeshData(
                 sanitized,
                 out float3[] verts,
@@ -176,6 +173,8 @@ namespace Babinski.Physics.Tests
             const double eps = 1.0e-6;
             const double twoPi = 2.0 * Math.PI;
             float maxTiltFromUnrippledDeg = 0.0f;
+            float minMeasuredTubeR = float.PositiveInfinity;
+            float maxMeasuredTubeR = float.NegativeInfinity;
             int vIdx = 0;
 
             for (int i = 0; i <= sanitized.RadialSegments; i++)
@@ -183,6 +182,7 @@ namespace Babinski.Physics.Tests
                 double phi = ((double)i / sanitized.RadialSegments) * twoPi;
                 double cosPhi = math.cos(phi);
                 double sinPhi = math.sin(phi);
+                float3 ringCenter = new float3((float)(cosPhi * majorRadius), (float)(sinPhi * majorRadius), (float)axialOffset);
 
                 for (int j = 0; j <= sanitized.TubeSegments; j++)
                 {
@@ -196,6 +196,10 @@ namespace Babinski.Physics.Tests
                     double3 tTheta = math.normalize(pThetaPlus - pThetaMinus);
                     double3 refNormalD = math.normalize(math.cross(tPhi, tTheta));
                     float3 refNormal = new float3((float)refNormalD.x, (float)refNormalD.y, (float)refNormalD.z);
+
+                    float measuredTubeR = math.distance(verts[vIdx], ringCenter);
+                    minMeasuredTubeR = math.min(minMeasuredTubeR, measuredTubeR);
+                    maxMeasuredTubeR = math.max(maxMeasuredTubeR, measuredTubeR);
 
                     float3 actualNormal = normals[vIdx];
                     Assert.IsTrue(math.all(math.isfinite(actualNormal)));
@@ -219,6 +223,20 @@ namespace Babinski.Physics.Tests
                     vIdx++;
                 }
             }
+
+            // M1 回帰: デフォルト設定で頂点位置自体にリップル変位が現れていること（位相エイリアシングで 0 にならない）
+            float peakToPeakTubeR = maxMeasuredTubeR - minMeasuredTubeR;
+            Assert.Greater(
+                peakToPeakTubeR,
+                (float)(rippleAmp * 1.5),
+                $"Default HairTieParams vertex positions must exhibit visible ripple displacement (peak-to-peak={peakToPeakTubeR:F6} m, amp={rippleAmp:F6} m).");
+
+            // M1 回帰: Sanitized() が低分割＋高波数のエイリアシング入力を RadialSegments / 3 以下へ制約すること
+            HairTieParams aliasedInput = HairTieParams.Default;
+            aliasedInput.RadialSegments = 12;
+            aliasedInput.ScrunchieRippleCount = 12;
+            HairTieParams sanitizedAliased = aliasedInput.Sanitized();
+            Assert.LessOrEqual(sanitizedAliased.ScrunchieRippleCount, sanitizedAliased.RadialSegments / 3);
 
             // デフォルト振幅でもリップル斜面で法線が明確に傾いていることを確認（未変位法線のままの回帰を防止）
             Assert.Greater(maxTiltFromUnrippledDeg, 15.0f, "Rippled torus normals must reflect ripple slope rather than unrippled torus normals.");
@@ -283,17 +301,18 @@ namespace Babinski.Physics.Tests
                     p.RadialSegments = 48;
                     p.TubeSegments = 16;
 
+                    HairTieParams sanitized = p.Sanitized();
                     HairTieGeometry.GenerateTorusMeshData(
-                        p,
+                        sanitized,
                         out float3[] verts,
                         out float3[] normals,
                         out float2[] _,
                         out int[] _);
 
                     float bundleDiskRadius = HairTieGeometry.ComputeBundleDiskRadiusMeters(
-                        p.ActiveStrandCount,
-                        p.BaseInnerRadiusMeters,
-                        p.ReferenceStrandCount);
+                        sanitized.ActiveStrandCount,
+                        sanitized.BaseInnerRadiusMeters,
+                        sanitized.ReferenceStrandCount);
 
                     float minVertexRadialDist = float.PositiveInfinity;
                     for (int i = 0; i < verts.Length; i++)
