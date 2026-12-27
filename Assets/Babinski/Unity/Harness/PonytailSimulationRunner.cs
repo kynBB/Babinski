@@ -70,6 +70,8 @@ namespace Babinski.Unity.Harness
         [SerializeField] private float _stiffnessScale = 1.0f;
         [Range(0.0f, 1.0f)]
         [SerializeField] private float _wetness = 0.0f;
+        [Range(0.005f, 0.025f)]
+        [SerializeField] private float _tieDiskRadiusMeters = 0.0111f;
 
         [Header("Collision & Wind")]
         [FormerlySerializedAs("_enableBodySdf")]
@@ -101,6 +103,7 @@ namespace Babinski.Unity.Harness
         private PonytailSolver _solver;
         private MotionFrameSample _prevMotionSample;
         private MotionFrameSample _currMotionSample;
+        private TieFrame _lastAppliedTieFrame;
         private HumanoidBonePoseSnapshot _prevBonePose;
         private HumanoidBonePoseSnapshot _currBonePose;
         private bool _hasBonePoseSnapshot;
@@ -219,6 +222,20 @@ namespace Babinski.Unity.Harness
                 if (math.abs(clamped - _wetness) > 1e-5f)
                 {
                     _wetness = clamped;
+                    ApplyRuntimeProfile();
+                }
+            }
+        }
+
+        public float TieDiskRadiusMeters
+        {
+            get => _tieDiskRadiusMeters;
+            set
+            {
+                float clamped = math.clamp(value, 0.005f, 0.025f);
+                if (math.abs(clamped - _tieDiskRadiusMeters) > 1e-4f)
+                {
+                    _tieDiskRadiusMeters = clamped;
                     ApplyRuntimeProfile();
                 }
             }
@@ -545,6 +562,7 @@ namespace Babinski.Unity.Harness
 
             _currMotionSample = EvaluateCurrentPose(0.0f, captureFreshBonePose: true);
             _prevMotionSample = _currMotionSample;
+            _lastAppliedTieFrame = _currMotionSample.TieFrame;
             if (_hasBonePoseSnapshot)
             {
                 _prevBonePose = _currBonePose;
@@ -677,12 +695,22 @@ namespace Babinski.Unity.Harness
 
             if (_isPaused && !runSingleSubstep && !runSingleFrame)
             {
-                // 一時停止中でも結び目高さ・風スライダー変更が静止画／KPI HUD に反映されるように可視化用 SDF と風状態を更新
+                // 一時停止中でも結び目高さ・風スライダー変更時にベース髪・ヘアゴム・ガイドロッド根元・可視化用 SDF・風状態が破綻なく連動するように更新
                 PrepareHumanoidPoseBeforePhysics(_motionTime, 0.0f);
                 _currMotionSample = EvaluateCurrentPose(_motionTime, captureFreshBonePose: true);
                 if (_hasBonePoseSnapshot)
                 {
                     _prevBonePose = _currBonePose;
+                }
+
+                // _prevMotionSample は毎フレーム最新へ同期して再開時の stale 差分によるジャンプを防ぎ、
+                // 剛体シフトの実行可否は最後に適用した TieFrame との位置・回転差分で別途ゲートする。
+                _prevMotionSample = _currMotionSample;
+
+                if (HasTieFrameChanged(_lastAppliedTieFrame, _currMotionSample.TieFrame))
+                {
+                    RigidShiftRodsToMatchTieFrame(_lastAppliedTieFrame, _currMotionSample.TieFrame);
+                    _lastAppliedTieFrame = _currMotionSample.TieFrame;
                 }
 
                 _lastBodySdfRigPair = BuildVisualBodySdfRigPair(_currMotionSample, _currMotionSample);
@@ -767,6 +795,7 @@ namespace Babinski.Unity.Harness
 
                 _prevMotionSample = candidateSample;
                 _currMotionSample = candidateSample;
+                _lastAppliedTieFrame = candidateSample.TieFrame;
                 if (_hasBonePoseSnapshot)
                 {
                     _prevBonePose = _currBonePose;
@@ -831,6 +860,7 @@ namespace Babinski.Unity.Harness
                 _solver = new PonytailSolver(profile, config, initial.TieFrame, Allocator.Persistent);
                 _currMotionSample = initial;
                 _prevMotionSample = initial;
+                _lastAppliedTieFrame = initial.TieFrame;
                 if (_hasBonePoseSnapshot)
                 {
                     _prevBonePose = _currBonePose;
@@ -953,7 +983,14 @@ namespace Babinski.Unity.Harness
                 return;
             }
 
+            int prevRods = _solver.Profile.RodCount;
+            int prevSegs = _solver.Profile.SegmentsPerRod;
             _solver.UpdateProfile(BuildHairProfile(), _currMotionSample.TieFrame);
+            if (_solver.Profile.RodCount != prevRods || _solver.Profile.SegmentsPerRod != prevSegs)
+            {
+                _lastAppliedTieFrame = _currMotionSample.TieFrame;
+            }
+
             if (_characterRigBinding != null && _characterRigBinding.HasResolvedBones)
             {
                 float measuredLength = MeasureActualPonytailLengthMeters(_solver.State);
@@ -1000,6 +1037,47 @@ namespace Babinski.Unity.Harness
             }
         }
 
+        internal static bool HasTieFrameChanged(in TieFrame fromTie, in TieFrame toTie)
+        {
+            if (math.distancesq(fromTie.Position, toTie.Position) > 1e-8f)
+            {
+                return true;
+            }
+
+            quaternion qFrom = math.normalizesafe(fromTie.Rotation);
+            quaternion qTo = math.normalizesafe(toTie.Rotation);
+            float dot = math.dot(qFrom.value, qTo.value);
+            float4 qDiff = dot >= 0.0f ? (qFrom.value - qTo.value) : (qFrom.value + qTo.value);
+            return math.lengthsq(qDiff) > 2.5e-7f;
+        }
+
+        private void RigidShiftRodsToMatchTieFrame(in TieFrame fromTie, in TieFrame toTie)
+        {
+            if (_solver == null || _solver.IsDisposed)
+            {
+                return;
+            }
+
+            PonytailState state = _solver.State;
+            quaternion invFrom = math.conjugate(math.normalizesafe(fromTie.Rotation));
+            quaternion deltaRot = math.normalizesafe(math.mul(toTie.Rotation, invFrom));
+
+            for (int i = 0; i < state.TotalNodeCount; i++)
+            {
+                float3 rel = state.Positions[i] - fromTie.Position;
+                float3 nextPos = toTie.Position + math.mul(deltaRot, rel);
+                state.Positions[i] = nextPos;
+                state.PrevPositions[i] = nextPos;
+            }
+
+            for (int j = 0; j < state.TotalSegmentCount; j++)
+            {
+                quaternion nextQ = math.normalizesafe(math.mul(deltaRot, state.Orientations[j]));
+                state.Orientations[j] = nextQ;
+                state.PrevOrientations[j] = nextQ;
+            }
+        }
+
         private HairProfile BuildHairProfile()
         {
             HairProfile profile = HairProfile.Default;
@@ -1014,6 +1092,7 @@ namespace Babinski.Unity.Harness
 
             profile.StiffnessScale = math.clamp(_stiffnessScale, 0.2f, 3.0f);
             profile.Wetness = math.clamp(_wetness, 0.0f, 1.0f);
+            profile.TieDiskRadiusMeters = math.clamp(_tieDiskRadiusMeters, 0.005f, 0.025f);
             return profile;
         }
 

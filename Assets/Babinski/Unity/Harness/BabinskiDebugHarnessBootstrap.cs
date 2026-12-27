@@ -58,6 +58,8 @@ namespace Babinski.Unity.Harness
 
             StrandExpandController strandExpand = null;
             BabinskiHairRenderer hairRenderer = null;
+            ScalpBaseHairController baseHairController = null;
+            ProceduralHairTieRenderer hairTieRenderer = null;
 
             Camera targetCam = ResolveOrCreateCamera();
 
@@ -67,8 +69,12 @@ namespace Babinski.Unity.Harness
 
             if (canEnableGpuPipeline)
             {
+                ScalpMeshExtractor scalpExtractor = GetComponent<ScalpMeshExtractor>();
+                baseHairController = GetOrAddComponent<ScalpBaseHairController>(gameObject);
+                baseHairController.Configure(runner, rigBinding, scalpExtractor);
+
                 strandExpand = GetOrAddComponent<StrandExpandController>(gameObject);
-                strandExpand.Configure(runner, _strandExpandCompute);
+                strandExpand.Configure(runner, _strandExpandCompute, baseHairController);
 
                 hairRenderer = GetOrAddComponent<BabinskiHairRenderer>(gameObject);
                 hairRenderer.Configure(strandExpand, _hairRibbonShader, targetCam);
@@ -76,6 +82,9 @@ namespace Babinski.Unity.Harness
                 {
                     hairRenderer.SetCharacterRenderersForSilhouette(rigBinding.BodyRenderers);
                 }
+
+                hairTieRenderer = GetOrAddComponent<ProceduralHairTieRenderer>(gameObject);
+                hairTieRenderer.Configure(runner, strandExpand, hairRenderer);
 
                 // GPU ヘア描画が有効な構成では背景色管理を BabinskiHairRenderer 側へ一本化し、ガイドロッドを非表示にする
                 visualizer.ManageCameraBackground = false;
@@ -98,7 +107,7 @@ namespace Babinski.Unity.Harness
                 lookAtIk.Configure(rigBinding, humanoidMotion, targetCam, hud, orbitCamera, runner);
             }
 
-            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer);
+            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer);
         }
 
         private Camera ResolveOrCreateCamera()

@@ -77,6 +77,8 @@ namespace Babinski.Unity.UI
         [SerializeField] private DebugOrbitCamera _orbitCamera;
         [SerializeField] private StrandExpandController _strandExpand;
         [SerializeField] private BabinskiHairRenderer _hairRenderer;
+        [SerializeField] private ScalpBaseHairController _baseHairController;
+        [SerializeField] private ProceduralHairTieRenderer _hairTieRenderer;
 
         [SerializeField] private bool _showControls = true;
         [SerializeField] private bool _showKpiHud = true;
@@ -151,13 +153,17 @@ namespace Babinski.Unity.UI
             RodDebugVisualizer visualizer,
             DebugOrbitCamera orbitCamera,
             StrandExpandController strandExpand,
-            BabinskiHairRenderer hairRenderer)
+            BabinskiHairRenderer hairRenderer,
+            ScalpBaseHairController baseHairController = null,
+            ProceduralHairTieRenderer hairTieRenderer = null)
         {
             _runner = runner;
             _visualizer = visualizer;
             _orbitCamera = orbitCamera;
             _strandExpand = strandExpand;
             _hairRenderer = hairRenderer;
+            if (baseHairController != null) _baseHairController = baseHairController;
+            if (hairTieRenderer != null) _hairTieRenderer = hairTieRenderer;
         }
 
         /// <summary>
@@ -200,6 +206,16 @@ namespace Babinski.Unity.UI
             if (_hairRenderer == null)
             {
                 _hairRenderer = GetComponent<BabinskiHairRenderer>();
+            }
+
+            if (_baseHairController == null)
+            {
+                _baseHairController = GetComponent<ScalpBaseHairController>();
+            }
+
+            if (_hairTieRenderer == null)
+            {
+                _hairTieRenderer = GetComponent<ProceduralHairTieRenderer>();
             }
         }
 
@@ -345,8 +361,10 @@ namespace Babinski.Unity.UI
             if (_strandExpand != null)
             {
                 string gpuState = _strandExpand.HasValidOutput ? "ACTIVE" : "NO COMPUTE";
+                int baseCount = _strandExpand.BaseHairStrandCount;
+                string baseSuffix = baseCount > 0 ? $" + {baseCount:N0} base" : string.Empty;
                 GUILayout.Label(
-                    $"GPU Strands: {_strandExpand.ActiveStrandCount:N0} x {_strandExpand.SegmentsPerStrand} ({gpuState}, reallocs:{_strandExpand.BufferReallocationCount})");
+                    $"GPU Strands: {_strandExpand.ActiveStrandCount:N0}{baseSuffix} x {_strandExpand.SegmentsPerStrand} ({gpuState}, reallocs:{_strandExpand.BufferReallocationCount})");
             }
 
             Color prevColor = GUI.color;
@@ -844,6 +862,16 @@ namespace Babinski.Unity.UI
             {
                 _hairRenderer.RenderEnabled = GUILayout.Toggle(_hairRenderer.RenderEnabled, "Hair Strands (URP Ribbon)");
                 _hairRenderer.UseIndirectDraw = GUILayout.Toggle(_hairRenderer.UseIndirectDraw, "Use Indirect Draw (RenderPrimitivesIndirect)");
+            }
+
+            if (_baseHairController != null)
+            {
+                _baseHairController.EnableBaseHair = GUILayout.Toggle(_baseHairController.EnableBaseHair, "Scalp Base Hair (Unified Ribbon)");
+            }
+
+            if (_hairTieRenderer != null)
+            {
+                _hairTieRenderer.RenderEnabled = GUILayout.Toggle(_hairTieRenderer.RenderEnabled, "Procedural Hair Tie (Torus)");
             }
 
             if (_visualizer != null)

@@ -1,3 +1,4 @@
+using Babinski.Physics.Character;
 using Unity.Collections;
 using Unity.Mathematics;
 
@@ -24,6 +25,33 @@ namespace Babinski.Unity.Rendering
             uint seedSalt = 0x51A7D00Du)
         {
             if (!outputSeeds.IsCreated || outputSeeds.Length == 0)
+            {
+                return;
+            }
+
+            GeneratePonytailSeedsSlice(
+                outputSeeds,
+                0,
+                outputSeeds.Length,
+                rodCount,
+                rodRootOffsets,
+                flyawayRatio,
+                seedSalt);
+        }
+
+        /// <summary>
+        /// 出力配列の指定スライス [startIndex, startIndex + count) へポニーテール本体の StrandSeedGpu を書き込む。
+        /// </summary>
+        public static void GeneratePonytailSeedsSlice(
+            NativeArray<StrandSeedGpu> outputSeeds,
+            int startIndex,
+            int count,
+            int rodCount,
+            NativeArray<float3> rodRootOffsets,
+            float flyawayRatio = 0.045f,
+            uint seedSalt = 0x51A7D00Du)
+        {
+            if (!outputSeeds.IsCreated || count <= 0 || startIndex < 0 || startIndex + count > outputSeeds.Length)
             {
                 return;
             }
@@ -73,7 +101,7 @@ namespace Babinski.Unity.Rendering
                 }
 
                 // 層化ラウンドロビンで先頭 N 本（2,000〜12,000）を常に均等分布させる
-                int totalStrands = outputSeeds.Length;
+                int totalStrands = count;
                 int strandsPerRod = (totalStrands + safeRodCount - 1) / safeRodCount;
 
                 for (int s = 0; s < totalStrands; s++)
@@ -139,7 +167,7 @@ namespace Babinski.Unity.Rendering
                         ? math.lerp(0.65f, 0.85f, u2)
                         : math.lerp(0.82f, 1.18f, u2);
 
-                    outputSeeds[s] = new StrandSeedGpu
+                    outputSeeds[startIndex + s] = new StrandSeedGpu
                     {
                         PrimaryGuideId = (uint)primaryRod,
                         SecondaryGuideId = (uint)secondaryRod,
@@ -152,6 +180,103 @@ namespace Babinski.Unity.Rendering
                         RegionFlag = StrandSeedGpu.RegionPonytail,
                         StrandFlags = isFlyaway ? StrandSeedGpu.FlagFlyaway : 0u,
                         WidthScale = widthScale
+                    };
+                }
+            }
+            finally
+            {
+                nearestNeighbor.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// 頭頂部ベース髪（RegionScalpBase）用の StrandSeedGpu を出力配列スライスへ決定論的に生成する。
+        /// 頭皮サンプル間の最近傍ガイドと滑らかに補間し、生え際〜結び目まで隙間なく覆う。
+        /// </summary>
+        public static void GenerateScalpBaseSeeds(
+            NativeArray<StrandSeedGpu> outputSeeds,
+            int startIndex,
+            int count,
+            int baseGuideStartId,
+            ScalpSamplePoint[] scalpSamples,
+            uint seedSalt = 0xBA5E4A1Du)
+        {
+            if (!outputSeeds.IsCreated || count <= 0 || startIndex < 0 || startIndex + count > outputSeeds.Length)
+            {
+                return;
+            }
+
+            int curveCount = scalpSamples != null ? scalpSamples.Length : 0;
+            if (curveCount <= 0)
+            {
+                return;
+            }
+
+            NativeArray<int> nearestNeighbor = new NativeArray<int>(curveCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+            try
+            {
+                for (int c = 0; c < curveCount; c++)
+                {
+                    if (curveCount == 1)
+                    {
+                        nearestNeighbor[c] = 0;
+                        continue;
+                    }
+
+                    float3 pos = scalpSamples[c].LocalPosition;
+                    int bestIdx = (c + 1) % curveCount;
+                    float bestDistSq = float.PositiveInfinity;
+
+                    for (int other = 0; other < curveCount; other++)
+                    {
+                        if (other == c)
+                        {
+                            continue;
+                        }
+
+                        float distSq = math.lengthsq(scalpSamples[other].LocalPosition - pos);
+                        if (distSq < bestDistSq)
+                        {
+                            bestDistSq = distSq;
+                            bestIdx = other;
+                        }
+                    }
+
+                    nearestNeighbor[c] = bestIdx;
+                }
+
+                for (int s = 0; s < count; s++)
+                {
+                    int curveLocal = s % curveCount;
+                    int neighborLocal = nearestNeighbor[curveLocal];
+
+                    uint h0 = Hash((uint)s ^ seedSalt);
+                    uint h1 = Hash(h0 ^ 0x9E3779B9u);
+                    uint h2 = Hash(h1 ^ 0x85EBCA6Bu);
+                    uint h3 = Hash(h2 ^ 0xC2B2AE35u);
+
+                    float u0 = HashToUnitFloat(h0);
+                    float u1 = HashToUnitFloat(h1);
+                    float u2 = HashToUnitFloat(h2);
+                    float u3 = HashToUnitFloat(h3);
+
+                    // 頭表接線方向（X）へ広く・法線方向（Y）へ薄く分布させ、頭皮の透けを抑える
+                    float2 localOffset = new float2((u0 * 2.0f - 1.0f), (u1 * 2.0f - 1.0f) * 0.45f);
+                    float guideBlend = curveCount > 1 ? math.lerp(0.0f, 0.50f, u2) : 0.0f;
+
+                    outputSeeds[startIndex + s] = new StrandSeedGpu
+                    {
+                        PrimaryGuideId = (uint)(baseGuideStartId + curveLocal),
+                        SecondaryGuideId = (uint)(baseGuideStartId + neighborLocal),
+                        GuideBlend = guideBlend,
+                        LengthScale = 1.0f,
+                        RootLocalOffset = localOffset,
+                        ClumpWeight = math.lerp(0.55f, 1.10f, u3),
+                        FrizzPhase = u1 * TwoPi,
+                        FrizzAmp = math.lerp(0.30f, 0.85f, u2),
+                        RegionFlag = StrandSeedGpu.RegionScalpBase,
+                        StrandFlags = 0u,
+                        WidthScale = math.lerp(0.92f, 1.24f, u0)
                     };
                 }
             }

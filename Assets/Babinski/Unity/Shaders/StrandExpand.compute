@@ -45,6 +45,7 @@ StructuredBuffer<GuideNodeGpu> _GuideNodes;
 StructuredBuffer<StrandSeedGpu> _StrandSeeds;
 RWStructuredBuffer<RibbonPointGpu> _RibbonPoints;
 
+uint _StrandStartOffset;
 uint _ActiveStrandCount;
 uint _GuideRodCount;
 uint _GuideNodesPerRod;
@@ -62,7 +63,9 @@ float _BaseRibbonWidth;
 float _TipWidthRatio;
 float _WidthDensityScale;
 
+static const float PI = 3.14159265359;
 static const float TWO_PI = 6.28318530718;
+static const uint REGION_SCALP_BASE = 1u;
 static const uint FLAG_FLYAWAY = 1u;
 
 float4 QuatNormalizeSafe(float4 q)
@@ -169,10 +172,12 @@ void SampleGuideRod(uint rodId, float uRaw, out float3 outPos, out float outRadi
 void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out float outWidth)
 {
     float wetness = saturate(_Wetness);
-    bool isFlyaway = (seed.strandFlags & FLAG_FLYAWAY) != 0u;
+    bool isScalpBase = (seed.regionFlag == REGION_SCALP_BASE);
+    bool isFlyaway = !isScalpBase && ((seed.strandFlags & FLAG_FLYAWAY) != 0u);
 
     // 1. ガイドロッド上のスプライン補間＋マテリアルフレーム q(u) 補間
-    float uGuide = u * seed.lengthScale;
+    // 頭頂部ベース髪は必ず u in [0, 1] で生え際〜結び目開口へ収束させる
+    float uGuide = isScalpBase ? u : (u * seed.lengthScale);
     float3 posA;
     float radA;
     float4 rotA;
@@ -183,7 +188,7 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
     float4 baseRot = rotA;
 
     // 乾燥時は隣接ガイドと滑らかにブレンド、湿り気が上がると主ガイド束へ強く集束
-    float effGuideBlend = seed.guideBlend * (1.0 - wetness * 0.85);
+    float effGuideBlend = seed.guideBlend * (isScalpBase ? (1.0 - wetness * 0.45) : (1.0 - wetness * 0.85));
     if (seed.secondaryGuideId != seed.primaryGuideId && effGuideBlend > 1e-4)
     {
         float3 posB;
@@ -196,59 +201,85 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         baseRot = QuatSlerpShortest(rotA, rotB, effGuideBlend);
     }
 
-    // 2. 主束クランピング（湿り気スライダー連動の指数引き寄せ）＋ほつれ毛（Flyaway）浮き
-    float rootToMid = smoothstep(0.0, 0.18, u);
-    float midToTip = lerp(1.0, 0.62, smoothstep(0.60, 1.0, u));
-    float lengthEnvelope = lerp(0.50, 1.0, rootToMid) * midToTip;
+    float2 localOffset2D;
+    float2 waveLocal;
+    float widthTaper;
 
-    float wetCohesion = 1.0 + 2.5 * wetness;
-    float clumpCoeff = _ClumpStrength * wetCohesion * seed.clumpWeight;
-    float clumpProfile = smoothstep(0.04, 1.0, u);
-
-    float clumpPull;
-    if (isFlyaway)
+    if (isScalpBase)
     {
-        // ほつれ毛はクランピングを弱め、外周へわずかに浮かせる
-        float flyawayLift = 1.0 + _FlyawayOffsetScale * smoothstep(0.08, 0.78, u) * (1.0 - 0.5 * wetness);
-        clumpPull = exp(-clumpCoeff * 0.25 * clumpProfile) * flyawayLift;
+        // 頭頂部ベース髪（方針1）: 頭皮側で面状に隙間なく覆い、結び目（u=1）に向かってヘアゴム内へ収束
+        float scalpMidArc = sin(PI * u);
+        float tieConverge = lerp(1.0, 0.28, smoothstep(0.55, 1.0, u));
+        float scalpClump = exp(-_ClumpStrength * (1.0 + 1.5 * wetness) * seed.clumpWeight * 0.25 * scalpMidArc);
+        float radialScale = baseRadius * tieConverge * scalpClump;
+
+        // 頭皮法線方向（+Y）への浮きを抑え、頭表接線方向（+X）へ広げて頭皮の透けを防ぐ
+        localOffset2D = float2(seed.rootLocalOffset.x * radialScale * 1.15, seed.rootLocalOffset.y * radialScale * 0.35);
+
+        float phase = u * (_WaveFrequency * 0.75) * TWO_PI + seed.frizzPhase;
+        float scalpWaveAmp = _WaveAmplitude * 0.38 * seed.frizzAmp * scalpMidArc * (1.0 - 0.50 * wetness);
+        waveLocal = float2(sin(phase), cos(phase * 0.87 + 1.13) * 0.35) * scalpWaveAmp;
+        widthTaper = lerp(0.96, 0.82, u);
     }
     else
     {
-        clumpPull = exp(-clumpCoeff * clumpProfile);
+        // 2. ポニーテール本体: 主束クランピング（湿り気スライダー連動の指数引き寄せ）＋ほつれ毛（Flyaway）浮き
+        float rootToMid = smoothstep(0.0, 0.18, u);
+        float midToTip = lerp(1.0, 0.62, smoothstep(0.60, 1.0, u));
+        float lengthEnvelope = lerp(0.50, 1.0, rootToMid) * midToTip;
+
+        float wetCohesion = 1.0 + 2.5 * wetness;
+        float clumpCoeff = _ClumpStrength * wetCohesion * seed.clumpWeight;
+        float clumpProfile = smoothstep(0.04, 1.0, u);
+
+        float clumpPull;
+        if (isFlyaway)
+        {
+            // ほつれ毛はクランピングを弱め、外周へわずかに浮かせる
+            float flyawayLift = 1.0 + _FlyawayOffsetScale * smoothstep(0.08, 0.78, u) * (1.0 - 0.5 * wetness);
+            clumpPull = exp(-clumpCoeff * 0.25 * clumpProfile) * flyawayLift;
+        }
+        else
+        {
+            clumpPull = exp(-clumpCoeff * clumpProfile);
+        }
+
+        float radialScale = baseRadius * _BundleRadiusScale * lengthEnvelope * clumpPull;
+        localOffset2D = seed.rootLocalOffset * radialScale;
+
+        // 3. 微うねり（Wave / Curl：根元付近は 0 へフェード、湿るとうねりやや抑制）
+        float waveFade = smoothstep(0.0, 0.18, u);
+        float phase = u * _WaveFrequency * TWO_PI + seed.frizzPhase;
+        float waveAmp = _WaveAmplitude * seed.frizzAmp * waveFade * (1.0 - 0.50 * wetness);
+        if (isFlyaway)
+        {
+            waveAmp *= _FlyawayWaveMultiplier;
+        }
+
+        waveLocal = float2(sin(phase), cos(phase * 0.87 + 1.13)) * waveAmp;
+        widthTaper = lerp(1.0, _TipWidthRatio, smoothstep(0.32, 1.0, u));
     }
 
-    float radialScale = baseRadius * _BundleRadiusScale * lengthEnvelope * clumpPull;
-    float2 localOffset2D = seed.rootLocalOffset * radialScale;
-
-    // 3. 微うねり（Wave / Curl：根元付近は 0 へフェード、湿るとうねりやや抑制）
-    float waveFade = smoothstep(0.0, 0.18, u);
-    float phase = u * _WaveFrequency * TWO_PI + seed.frizzPhase;
-    float waveAmp = _WaveAmplitude * seed.frizzAmp * waveFade * (1.0 - 0.50 * wetness);
-    if (isFlyaway)
-    {
-        waveAmp *= _FlyawayWaveMultiplier;
-    }
-
-    float2 waveLocal = float2(sin(phase), cos(phase * 0.87 + 1.13)) * waveAmp;
     float2 totalLocal2D = localOffset2D + waveLocal;
 
-    // 4. マテリアルフレーム q(u) で断面オフセットを回転し、毛束のねじれを忠実追従
+    // 4. マテリアルフレーム q(u) で断面オフセットを回転し、毛束のねじれ・頭表法線を忠実追従
     float3 worldOffset = QuatRotate(baseRot, float3(totalLocal2D.x, totalLocal2D.y, 0.0));
     outPos = basePos + worldOffset;
 
     // 5. 根元→毛先テーパ済みリボン幅（毛量スライダー連動）
-    float widthTaper = lerp(1.0, _TipWidthRatio, smoothstep(0.32, 1.0, u));
     outWidth = _BaseRibbonWidth * seed.widthScale * widthTaper * _WidthDensityScale;
 }
 
 [numthreads(64, 1, 1)]
 void ExpandStrands(uint3 id : SV_DispatchThreadID)
 {
-    uint strandIdx = id.x;
-    if (strandIdx >= _ActiveStrandCount || _PointsPerStrand < 2u || _GuideNodesPerRod < 2u)
+    uint localIdx = id.x;
+    if (localIdx >= _ActiveStrandCount || _PointsPerStrand < 2u || _GuideNodesPerRod < 2u)
     {
         return;
     }
+
+    uint strandIdx = _StrandStartOffset + localIdx;
 
     StrandSeedGpu seed = _StrandSeeds[strandIdx];
     uint outBase = strandIdx * _PointsPerStrand;
