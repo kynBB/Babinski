@@ -1127,6 +1127,280 @@ namespace Babinski.Physics.Tests
             }
         }
 
+        [Test]
+        public void PonytailSolver_Step45StrictDistancePolishUsesSplitImpulseWithoutVelocityCatapult()
+        {
+            // 自由落下（StiffnessScale = 0.3, 初期静止 y = 1.50 m）で Step 4.5 の厳格距離射影が
+            // 速度カタパルト（エネルギー注入）を起こして毛先を結び目より上方へ跳ね上げないことを検証する
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 20;
+            profile.LengthMeters = 0.40f;
+            profile.TotalMassKg = 0.090f;
+            profile.StiffnessScale = 0.3f;
+
+            SolverConfig config = SolverConfig.Default;
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.50f, 0.0f), quaternion.identity);
+            TieFramePair stationary = TieFramePair.Stationary(tie);
+
+            // Phase 1: サイクル1既定条件（20節・ConstraintIterations=2）の自由落下安定性＋速度スパイク検証
+            using (var solver = new PonytailSolver(profile, config, tie, Allocator.Temp))
+            {
+                int tipIdx = solver.State.GetNodeIndex(0, profile.SegmentsPerRod);
+
+                float maxTipY = float.NegativeInfinity;
+                float3 prevTipVel = float3.zero;
+                float maxSingleSubstepUpwardVelJump = 0.0f;
+                float maxSingleSubstepTipVelJump = 0.0f;
+                for (int k = 0; k < 1440; k++)
+                {
+                    solver.StepSubsteps(1, config.FixedSubstepDt, stationary, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                    Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+                    maxTipY = math.max(maxTipY, solver.State.Positions[tipIdx].y);
+
+                    float3 currTipVel = solver.State.Velocities[tipIdx];
+                    maxSingleSubstepUpwardVelJump = math.max(maxSingleSubstepUpwardVelJump, currTipVel.y - prevTipVel.y);
+                    maxSingleSubstepTipVelJump = math.max(maxSingleSubstepTipVelJump, math.length(currTipVel - prevTipVel));
+                    prevTipVel = currTipVel;
+                }
+
+                float finalTipY = solver.State.Positions[tipIdx].y;
+                float finalLenErr = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(solver.State, profile.LengthMeters);
+
+                Assert.Less(maxSingleSubstepUpwardVelJump, 0.35f, $"Single-substep upward tip velocity jump must not exhibit a catapult spike (maxUpJump={maxSingleSubstepUpwardVelJump:F4} m/s).");
+                Assert.Less(maxSingleSubstepTipVelJump, 0.60f, $"Single-substep tip velocity jump must not exhibit a catapult spike (maxJump={maxSingleSubstepTipVelJump:F4} m/s).");
+                Assert.LessOrEqual(maxTipY, tie.Position.y + 0.005f, $"Passive gravity drop must never catapult tip above tie root (maxTipY={maxTipY:F5}).");
+                Assert.Less(finalTipY, 1.25f, $"Soft rod should settle below y=1.25 m (finalTipY={finalTipY:F5}).");
+                Assert.Less(finalLenErr, 0.005f, $"Final relative length error exceeded 0.5%: {finalLenErr:P3}.");
+            }
+
+            // Phase 2: 32節・ConstraintIterations=1 で重力下のみでも Step 4.5 厳格距離射影が実発火する条件で、
+            // 速度スパイク・カタパルトが発生しないことを直接検証する
+            HairProfile longChain = profile;
+            longChain.SegmentsPerRod = 32;
+            SolverConfig singleIterConfig = config;
+            singleIterConfig.ConstraintIterations = 1;
+
+            using (var solver2 = new PonytailSolver(longChain, singleIterConfig, tie, Allocator.Temp))
+            {
+                int tipIdx2 = solver2.State.GetNodeIndex(0, longChain.SegmentsPerRod);
+
+                float maxTipY2 = float.NegativeInfinity;
+                float3 prevTipVel2 = float3.zero;
+                float maxSingleSubstepUpwardVelJump2 = 0.0f;
+                float maxSingleSubstepTipVelJump2 = 0.0f;
+                int strictPolishFireSubsteps = 0;
+
+                for (int k = 0; k < 1440; k++)
+                {
+                    solver2.StepSubsteps(1, singleIterConfig.FixedSubstepDt, stationary, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                    Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver2.State));
+                    maxTipY2 = math.max(maxTipY2, solver2.State.Positions[tipIdx2].y);
+
+                    float3 currTipVel2 = solver2.State.Velocities[tipIdx2];
+                    maxSingleSubstepUpwardVelJump2 = math.max(maxSingleSubstepUpwardVelJump2, currTipVel2.y - prevTipVel2.y);
+                    maxSingleSubstepTipVelJump2 = math.max(maxSingleSubstepTipVelJump2, math.length(currTipVel2 - prevTipVel2));
+                    prevTipVel2 = currTipVel2;
+
+                    for (int i = 1; i < solver2.State.NodesPerRod; i++)
+                    {
+                        int idx = solver2.State.GetNodeIndex(0, i);
+                        if (math.lengthsq(solver2.State.StrictDistancePositionDeltas[idx]) > 1.0e-12f)
+                        {
+                            strictPolishFireSubsteps++;
+                            break;
+                        }
+                    }
+                }
+
+                float finalTipY2 = solver2.State.Positions[tipIdx2].y;
+                float finalLenErr2 = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(solver2.State, longChain.LengthMeters);
+
+                Assert.Greater(strictPolishFireSubsteps, 0, "Phase 2 (32-seg, 1-iter passive drop): Step 4.5 strict distance polish must actually fire.");
+                Assert.Less(maxSingleSubstepUpwardVelJump2, 0.35f, $"Phase 2 single-substep upward tip velocity jump must not exhibit a catapult spike (maxUpJump={maxSingleSubstepUpwardVelJump2:F4} m/s).");
+                Assert.Less(maxSingleSubstepTipVelJump2, 0.60f, $"Phase 2 single-substep tip velocity jump must not exhibit a catapult spike (maxJump={maxSingleSubstepTipVelJump2:F4} m/s).");
+                Assert.LessOrEqual(maxTipY2, tie.Position.y + 0.005f, $"Phase 2 passive gravity drop must never catapult tip above tie root (maxTipY={maxTipY2:F5}).");
+                Assert.Less(finalTipY2, 1.25f, $"Phase 2 soft rod should settle below y=1.25 m (finalTipY={finalTipY2:F5}).");
+                Assert.Less(finalLenErr2, 0.005f, $"Phase 2 final relative length error exceeded 0.5%: {finalLenErr2:P3}.");
+            }
+        }
+
+        [Test]
+        public void PonytailSolver_Step45SplitImpulsePreservesZeroVelocityUnderBodyStaticFriction()
+        {
+            // Step 4.5 の厳格距離射影は呼び出しごとに PrevPositions へ即時 Split-Impulse 分離されるため、
+            // 厳格射影による移動を静止摩擦が接線滑りと誤認して引き戻すことも偽の逆向き滑り速度を注入することもない
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 4;
+            profile.LengthMeters = 0.08f; // l = 0.02 m
+            profile.RootRadiusMeters = 0.008f;
+            profile.MidRadiusMeters = 0.008f;
+            profile.TipRadiusMeters = 0.008f;
+
+            SolverConfig config = SolverConfig.Default;
+            config.ConstraintIterations = 1;
+            config.Gravity = float3.zero;
+            config.BodyStaticFriction = 1.0f;
+            config.BodyDynamicFriction = 0.5f;
+
+            // Z 軸方向へ平坦（半径 10 m）な水平床楕円球（頂点 y = 1.500 m, 法線 +Y）
+            // Step 4 で自由粒子 1..4 が y = 1.508 m へ押し出されて seg 0 が +7.7% (> 5%) 伸長し、
+            // Step 4.5 の厳格距離射影 (-Z 1.67 mm) と静止摩擦評価が確実に発動する幾何
+            BodySdfRigPair floorRig = BodySdfRigPair.Empty;
+            floorRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose floorPose = new SdfPrimitivePose(new float3(0.0f, 0.500f, 0.0f), quaternion.identity, new float3(1.0f, 1.0f, 10.0f));
+            floorRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = floorPose, Curr = floorPose });
+
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.500f, 0.0f), quaternion.identity);
+            using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
+
+            solver.StepSubsteps(1, config.FixedSubstepDt, TieFramePair.Stationary(tie), floorRig, WindField.Calm, Stage2Input.Empty);
+
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+            float maxStrictDeltaZ = 0.0f;
+            for (int i = 1; i <= 4; i++)
+            {
+                int idx = solver.State.GetNodeIndex(0, i);
+                maxStrictDeltaZ = math.max(maxStrictDeltaZ, math.abs(solver.State.StrictDistancePositionDeltas[idx].z));
+                float3 vel = solver.State.Velocities[idx];
+                Assert.Less(
+                    math.abs(vel.z),
+                    0.05f,
+                    $"Node {i}: static friction + split-impulse must not inject a phantom catapult or slip velocity along Z (vz={vel.z:F4} m/s).");
+            }
+
+            Assert.Greater(maxStrictDeltaZ, 1.0e-3f, $"Step 4.5 strict distance polish must genuinely fire along Z (maxStrictDeltaZ={maxStrictDeltaZ:F6} m).");
+            Assert.IsTrue(solver.LastFinalViolations.AllSatisfied, "Strict polish and body SDF static friction must coexist cleanly in the final state.");
+        }
+
+        [Test]
+        public void PonytailSolver_Step45SplitImpulseExcludesExactStrictDeltaUnderOpposingNonStrictCorrection()
+        {
+            // §7 Major 回帰（反例1・反例2）:
+            // Step 4.5 内で厳格距離射影後に逆向きの非厳格補正（動的球）がインターリーブし、
+            //   反例1: 0 < dot(d45, strictDir) < strictLen
+            //   反例2: dot(d45, strictDir) < 0
+            // となる場合でも、厳格射影分 dStrict のみが正確に速度算出から除外され、非厳格補正分は完全に保持されることを検証する。
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 2;
+            profile.LengthMeters = 0.05f; // l = 0.025 m
+            profile.RootRadiusMeters = 0.004f;
+            profile.MidRadiusMeters = 0.004f;
+            profile.TipRadiusMeters = 0.004f;
+            profile.StiffnessScale = 0.0f;
+
+            SolverConfig config = SolverConfig.Default;
+            config.ConstraintIterations = 1;
+            config.Gravity = float3.zero;
+            config.DragLinearNormal = 0.0f;
+            config.DragLinearTangent = 0.0f;
+            config.DragQuadNormal = 0.0f;
+            config.DragQuadTangent = 0.0f;
+            config.BodyStaticFriction = 0.0f;
+            config.BodyDynamicFriction = 0.0f;
+            config.EnableSegmentMidpointSdfProjection = false;
+
+            float dt = config.FixedSubstepDt;
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.500f, 0.0f), quaternion.identity);
+
+            float3 x0Node0 = new float3(0.000f, 1.500f, 0.000f);
+            float3 x0Node1 = new float3(0.000f, 1.500f, 0.025f);
+            float3 x0Node2 = new float3(0.025f, 1.500f, 0.025f);
+            // Step 4 終了時点（床 +Y 押し出し y = 1.518, 壁は node 1 のみ接触）の node 2 位置
+            float3 x4Node2 = new float3(0.025f, 1.518f, 0.025f);
+
+            BodySdfRigPair bodyRig = BodySdfRigPair.Empty;
+            bodyRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose floorPose = new SdfPrimitivePose(
+                new float3(0.0f, 0.514f, 0.0f),
+                quaternion.identity,
+                new float3(10.0f, 1.0f, 10.0f));
+            SdfPrimitivePose wallPose = new SdfPrimitivePose(
+                new float3(-0.100f, 1.518f, 0.025f),
+                quaternion.identity,
+                new float3(0.102f, 0.102f, 0.102f));
+            bodyRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = floorPose, Curr = floorPose });
+            bodyRig.SetPrimitive(1, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = wallPose, Curr = wallPose });
+
+            (string label, float3 center, float radius, bool expectNegativeProj)[] cases =
+            {
+                ("Counterexample1_PartialCancel", new float3(0.030f, 1.518f, 0.029f), 0.008f, false),
+                ("Counterexample2_OvershootNegative", new float3(0.027f, 1.518f, 0.030f), 0.013f, true)
+            };
+
+            foreach (var tc in cases)
+            {
+                Stage2Input stage2 = Stage2Input.Empty;
+                stage2.SetDynamicSphere(0, new DynamicSphereInput
+                {
+                    PrevCenter = tc.center,
+                    CurrCenter = tc.center,
+                    Radius = tc.radius,
+                    Friction = 0.0f,
+                    Active = true
+                });
+
+                using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
+                int n0 = solver.State.GetNodeIndex(0, 0);
+                int n1 = solver.State.GetNodeIndex(0, 1);
+                int n2 = solver.State.GetNodeIndex(0, 2);
+
+                solver.State.Positions[n0] = x0Node0;
+                solver.State.PrevPositions[n0] = x0Node0;
+                solver.State.Positions[n1] = x0Node1;
+                solver.State.PrevPositions[n1] = x0Node1;
+                solver.State.Positions[n2] = x0Node2;
+                solver.State.PrevPositions[n2] = x0Node2;
+
+                quaternion q0 = quaternion.identity;
+                quaternion q1 = quaternion.LookRotationSafe(new float3(1.0f, 0.0f, 0.0f), new float3(0.0f, 1.0f, 0.0f));
+                solver.State.Orientations[0] = q0;
+                solver.State.PrevOrientations[0] = q0;
+                solver.State.Orientations[1] = q1;
+                solver.State.PrevOrientations[1] = q1;
+
+                solver.StepSubsteps(1, dt, TieFramePair.Stationary(tie), bodyRig, WindField.Calm, stage2);
+
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State), $"{tc.label}: non-finite state.");
+                Assert.IsTrue(solver.LastFinalViolations.AllSatisfied, $"{tc.label}: final violations must all be satisfied.");
+
+                float3 dStrict = solver.State.StrictDistancePositionDeltas[n2];
+                float strictLen = math.length(dStrict);
+                Assert.Greater(strictLen, 5.0e-4f, $"{tc.label}: strict polish must meaningfully displace node 2 (strictLen={strictLen:F6}).");
+                float3 strictDir = dStrict / strictLen;
+
+                float3 d45 = solver.State.Positions[n2] - x4Node2;
+                float proj = math.dot(d45, strictDir);
+                if (tc.expectNegativeProj)
+                {
+                    Assert.Less(
+                        proj,
+                        -2.0e-4f,
+                        $"{tc.label}: opposing non-strict correction must overtake dStrict (proj={proj:F6}, strictLen={strictLen:F6}).");
+                }
+                else
+                {
+                    Assert.Greater(
+                        proj,
+                        2.0e-4f,
+                        $"{tc.label}: net Step 4.5 projection must stay positive (proj={proj:F6}, strictLen={strictLen:F6}).");
+                    Assert.Less(
+                        proj,
+                        strictLen - 2.0e-4f,
+                        $"{tc.label}: opposing non-strict correction must partially cancel dStrict (proj={proj:F6}, strictLen={strictLen:F6}).");
+                }
+
+                float3 expectedVel = ((solver.State.Positions[n2] - x0Node2) - dStrict) / dt;
+                float velError = math.distance(solver.State.Velocities[n2], expectedVel);
+                Assert.Less(
+                    velError,
+                    1.0e-3f,
+                    $"{tc.label}: velocity must exclude exact dStrict and preserve non-strict correction (vel={solver.State.Velocities[n2]}, expected={expectedVel}, err={velError:F6}).");
+            }
+        }
+
         private static float ComputeIndependentMaxSegmentRelError(PonytailState state)
         {
             float segLen = state.SegmentLength;

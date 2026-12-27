@@ -95,6 +95,10 @@ namespace Babinski.Physics.Data
         public NativeArray<float> InvMasses;
         public NativeArray<float> CollisionRadii;
 
+        // Step 4.5 厳格非伸縮ポリッシュ／ロッド間反発共存用 Split-Impulse スクラッチ／観測バッファ（長さ: TotalNodeCount）
+        public NativeArray<float3> Step45SplitImpulseBeforePositions;
+        public NativeArray<float3> StrictDistancePositionDeltas;
+
         // セグメント配列（長さ: TotalSegmentCount）
         public NativeArray<quaternion> Orientations;
         public NativeArray<quaternion> PrevOrientations;
@@ -143,6 +147,8 @@ namespace Babinski.Physics.Data
             Velocities = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             InvMasses = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             CollisionRadii = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            Step45SplitImpulseBeforePositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            StrictDistancePositionDeltas = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
 
             Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
             PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
@@ -429,6 +435,7 @@ namespace Babinski.Physics.Data
                 }
 
                 SpatialHashContactCounts[i] = 0;
+                StrictDistancePositionDeltas[i] = float3.zero;
             }
         }
 
@@ -458,6 +465,8 @@ namespace Babinski.Physics.Data
             if (Velocities.IsCreated) Velocities.Dispose();
             if (InvMasses.IsCreated) InvMasses.Dispose();
             if (CollisionRadii.IsCreated) CollisionRadii.Dispose();
+            if (Step45SplitImpulseBeforePositions.IsCreated) Step45SplitImpulseBeforePositions.Dispose();
+            if (StrictDistancePositionDeltas.IsCreated) StrictDistancePositionDeltas.Dispose();
 
             if (Orientations.IsCreated) Orientations.Dispose();
             if (PrevOrientations.IsCreated) PrevOrientations.Dispose();
