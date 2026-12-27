@@ -150,7 +150,7 @@ Shader "Babinski/URP/HairRibbon"
             if (_BabinskiActiveStrandCount == 0u || rawLocalIdx >= _BabinskiActiveStrandCount)
             {
                 // 範囲外 strandIdx は最終ストランドへ丸めて重複描画せず、幅 0 の退化三角形＋カバレッジ 0 で破棄する
-                ExpandedRibbonVertex degenerate;
+                ExpandedRibbonVertex degenerate = (ExpandedRibbonVertex)0;
                 degenerate.positionWS = float3(0.0, 0.0, 0.0);
                 degenerate.tangentWS = float3(0.0, -1.0, 0.0);
                 degenerate.sideWS = float3(1.0, 0.0, 0.0);
@@ -219,7 +219,7 @@ Shader "Babinski/URP/HairRibbon"
                 clampedWidth = max(physicalWidth, 0.0010);
             }
 
-            ExpandedRibbonVertex result;
+            ExpandedRibbonVertex result = (ExpandedRibbonVertex)0;
             result.positionWS = centerWS + sideWS * (sideSign * clampedWidth * 0.5);
             result.tangentWS = tangentWS;
             result.sideWS = sideWS;
@@ -300,7 +300,7 @@ Shader "Babinski/URP/HairRibbon"
                 return o;
             }
 
-            float3 ShiftTangent(float3 tangentWS, float3 normalWS, float shift)
+            float3 BabinskiShiftTangent(float3 tangentWS, float3 normalWS, float shift)
             {
                 return SafeNormalize3(tangentWS + normalWS * shift, tangentWS);
             }
@@ -338,8 +338,8 @@ Shader "Babinski/URP/HairRibbon"
 
                 // 2. Kajiya-Kay Dual Specular（プライマリ白色＋セカンダリ毛髪色シフト、湿り気で艶を強調）
                 float jitter = (strandHash - 0.5) * _SpecShiftJitter;
-                float3 tPrimary = ShiftTangent(tangentWS, cylNormalWS, _PrimarySpecShift + jitter);
-                float3 tSecondary = ShiftTangent(tangentWS, cylNormalWS, _SecondarySpecShift + jitter * 1.25);
+                float3 tPrimary = BabinskiShiftTangent(tangentWS, cylNormalWS, _PrimarySpecShift + jitter);
+                float3 tSecondary = BabinskiShiftTangent(tangentWS, cylNormalWS, _SecondarySpecShift + jitter * 1.25);
 
                 float wetSpecBoost = lerp(1.0, 1.65, wetness);
                 float wetExpBoost = lerp(1.0, 1.45, wetness);

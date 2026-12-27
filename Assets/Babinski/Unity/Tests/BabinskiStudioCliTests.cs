@@ -229,6 +229,16 @@ namespace Babinski.Unity.Tests
         }
 
         [Test]
+        public void BabinskiHairShader_CompilesWithoutErrors()
+        {
+            Shader hairShader = AssetDatabase.LoadAssetAtPath<Shader>(BabinskiStudioSceneSetup.HairRibbonShaderAssetPath);
+            Assert.IsNotNull(hairShader, $"Hair shader asset not found at '{BabinskiStudioSceneSetup.HairRibbonShaderAssetPath}'.");
+            Assert.IsFalse(
+                ShaderUtil.ShaderHasError(hairShader),
+                "BabinskiHair.shader must compile without shader errors (e.g. URP 17 HLSL symbol collisions).");
+        }
+
+        [Test]
         public void CaptureCameraToTexture2D_ValidatesArguments()
         {
             Assert.Throws<ArgumentNullException>(() =>
