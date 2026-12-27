@@ -9,14 +9,17 @@ namespace Babinski.Unity.Character
     /// 標準テスト動作（90°急振り返り・うなずき・8の字共振ジョギング・ジャンプ着地・肩乗っかり＆滑り落ち）を
     /// HS2 Humanoid 素体リグへ適用するドライバ。
     ///
-    /// PonytailSimulationRunner の LateUpdate 物理サブステップ直前に同期評価されることで、
-    /// LookAt IK・TieFrame・BodySDF との 1 フレーム遅延ゼロを保証する。
+    /// [DefaultExecutionOrder(160)] は Awake/Start で Hs2CharacterRigBinding(150) 完了後・Animator 評価前に
+    /// 静止基準姿勢を確定するための順序指定であり、フレーム内の EvaluateAndApplyBeforePhysics() 呼び出し順序は
+    /// PonytailSimulationRunner.LateUpdate 側で明示的に制御する（1 フレーム遅延ゼロ保証）。
     /// </summary>
     [DefaultExecutionOrder(160)]
     public sealed class HumanoidStandardMotionDriver : MonoBehaviour
     {
         [Header("References")]
         [SerializeField] private Hs2CharacterRigBinding _rigBinding;
+        [Tooltip("任意: ルート並進・回転オフセット専用 Transform。未指定時は記録済み基準ルート姿勢へ直接加算再計算する（毎フレーム累積なし）。")]
+        [SerializeField] private Transform _rootOffsetTransform;
 
         [Header("Motion Preset")]
         [SerializeField] private MotionPreset _preset = MotionPreset.Idle;
@@ -26,7 +29,7 @@ namespace Babinski.Unity.Character
         [SerializeField] private float _jogHalfAmplitudeMeters = 0.04f;
 
         [Header("Pose Application Mode")]
-        [Tooltip("ON: Animator 出力姿勢へ毎フレーム加算適用する。OFF: 起動時に記録した静止基準姿勢から絶対適用する。")]
+        [Tooltip("ON: 有効な Animator 出力姿勢へ非累積で加算適用する（Animator 非稼働・カリング時は自動保護）。OFF: 起動時に記録した静止基準姿勢から絶対適用する。")]
         [SerializeField] private bool _additiveOverAnimator = false;
 
         private bool _hasCapturedRestPose;
@@ -38,15 +41,43 @@ namespace Babinski.Unity.Character
         private Quaternion _restNeckLocalRot = Quaternion.identity;
         private Quaternion _restHeadLocalRot = Quaternion.identity;
 
+        // additive モード時の同フレーム多重適用・Animator カリング／未駆動ボーンでの回転累積防止キャッシュ（Zero-GC 値型）
+        private int _frameBaseCapturedFrame = -1;
+        private Quaternion _frameBaseSpineLocalRot = Quaternion.identity;
+        private Quaternion _frameBaseChestLocalRot = Quaternion.identity;
+        private Quaternion _frameBaseNeckLocalRot = Quaternion.identity;
+        private Quaternion _frameBaseHeadLocalRot = Quaternion.identity;
+
+        private bool _hasAppliedAdditiveDelta;
+        private Quaternion _lastAdditiveWrittenSpine = Quaternion.identity;
+        private Quaternion _lastAdditiveWrittenChest = Quaternion.identity;
+        private Quaternion _lastAdditiveWrittenNeck = Quaternion.identity;
+        private Quaternion _lastAdditiveWrittenHead = Quaternion.identity;
+        private Quaternion _lastAdditiveDeltaSpine = Quaternion.identity;
+        private Quaternion _lastAdditiveDeltaChest = Quaternion.identity;
+        private Quaternion _lastAdditiveDeltaNeck = Quaternion.identity;
+        private Quaternion _lastAdditiveDeltaHead = Quaternion.identity;
+
         private int _lastAppliedFrame = -1;
         private HumanoidMotionPoseDelta _lastDelta = HumanoidMotionPoseDelta.Identity;
 
         public Hs2CharacterRigBinding RigBinding => _rigBinding;
+        public bool HasBoundRig => _rigBinding != null && _rigBinding.IsBound;
 
+        /// <summary>
+        /// 現在の標準テスト動作プリセット。変更時は直前プリセットの残留姿勢を防ぐため自動で ResetToRestPose() を実行する。
+        /// </summary>
         public MotionPreset Preset
         {
             get => _preset;
-            set => _preset = value;
+            set
+            {
+                if (_preset != value)
+                {
+                    _preset = value;
+                    ResetToRestPose();
+                }
+            }
         }
 
         public bool IsActiveNonIdlePreset => _preset != MotionPreset.Idle;
@@ -56,7 +87,8 @@ namespace Babinski.Unity.Character
         {
             _rigBinding = rigBinding;
             _hasCapturedRestPose = false;
-            CaptureRestPoseIfNeeded();
+            ClearAdditiveTracking();
+            CaptureRestPose();
         }
 
         /// <summary>
@@ -87,39 +119,57 @@ namespace Babinski.Unity.Character
             if (_rigBinding.HeadBone != null) _restHeadLocalRot = _rigBinding.HeadBone.localRotation;
 
             _hasCapturedRestPose = true;
+            ClearAdditiveTracking();
         }
 
         /// <summary>
-        /// 素体ボーンを静止基準姿勢へ戻す（プリセット切替・リセット時）。
+        /// 素体姿勢をリセットする（プリセット切替・リセット時）。
+        /// - ルート（または _rootOffsetTransform）は additive の有無にかかわらず常に基準位置・基準回転へ戻す。
+        /// - 上半身ボーン（Spine/Chest/Neck/Head）は非 additive または Animator 非稼働時は静止基準姿勢へ戻し、
+        ///   additive 稼働中は直前適用デルタの逆回転で元の基準姿勢へ戻す。
         /// </summary>
         public void ResetToRestPose()
         {
             if (!_hasCapturedRestPose || _rigBinding == null || !_rigBinding.IsBound)
             {
+                ClearAdditiveTracking();
                 return;
             }
 
-            if (!_additiveOverAnimator && _rootTransform != null)
+            if (_rootOffsetTransform != null)
+            {
+                _rootOffsetTransform.localPosition = Vector3.zero;
+                _rootOffsetTransform.localRotation = Quaternion.identity;
+            }
+            else if (_rootTransform != null)
             {
                 _rootTransform.localPosition = _restRootLocalPos;
                 _rootTransform.localRotation = _restRootLocalRot;
             }
 
-            if (!_additiveOverAnimator)
+            if (!_additiveOverAnimator || !HasActiveAnimatorController())
             {
                 if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot;
                 if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot;
                 if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot;
                 if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _restHeadLocalRot;
             }
+            else if (_hasAppliedAdditiveDelta)
+            {
+                RestoreAdditiveBoneIfUnchanged(_rigBinding.SpineBone, _lastAdditiveWrittenSpine, _lastAdditiveDeltaSpine);
+                RestoreAdditiveBoneIfUnchanged(_rigBinding.ChestBone, _lastAdditiveWrittenChest, _lastAdditiveDeltaChest);
+                RestoreAdditiveBoneIfUnchanged(_rigBinding.NeckBone, _lastAdditiveWrittenNeck, _lastAdditiveDeltaNeck);
+                RestoreAdditiveBoneIfUnchanged(_rigBinding.HeadBone, _lastAdditiveWrittenHead, _lastAdditiveDeltaHead);
+            }
 
+            ClearAdditiveTracking();
             _lastDelta = HumanoidMotionPoseDelta.Identity;
             _lastAppliedFrame = -1;
         }
 
         /// <summary>
         /// 物理サブステップ直前（LateUpdate）に呼び出し、指定時刻 simTime [s] の標準テスト動作を素体へ適用する。
-        /// 同一フレーム内の二重適用はフレームガードで自動抑止する。
+        /// 同一フレーム内の二重適用はフレームガードおよびフレーム基準キャッシュにより非累積を保証する。
         /// </summary>
         public void EvaluateAndApplyBeforePhysics(float simTime, bool forceApply = false)
         {
@@ -143,7 +193,7 @@ namespace Babinski.Unity.Character
                 _jogFrequencyHz,
                 _jogHalfAmplitudeMeters);
 
-            ApplyDeltaToBones(delta);
+            ApplyDeltaToBones(delta, frame);
             _lastDelta = delta;
             _lastAppliedFrame = frame;
         }
@@ -154,6 +204,22 @@ namespace Babinski.Unity.Character
             {
                 _rigBinding = GetComponent<Hs2CharacterRigBinding>();
             }
+
+            // Animator / LookAt IK の初回評価前に静止基準姿勢を明示取得する
+            CaptureRestPoseIfNeeded();
+        }
+
+        private void Start()
+        {
+            CaptureRestPoseIfNeeded();
+        }
+
+        private bool HasActiveAnimatorController()
+        {
+            return _rigBinding != null &&
+                   _rigBinding.TargetAnimator != null &&
+                   _rigBinding.TargetAnimator.isActiveAndEnabled &&
+                   _rigBinding.TargetAnimator.runtimeAnimatorController != null;
         }
 
         private void CaptureRestPoseIfNeeded()
@@ -164,7 +230,17 @@ namespace Babinski.Unity.Character
             }
         }
 
-        private void ApplyDeltaToBones(in HumanoidMotionPoseDelta delta)
+        private void ClearAdditiveTracking()
+        {
+            _frameBaseCapturedFrame = -1;
+            _hasAppliedAdditiveDelta = false;
+            _lastAdditiveDeltaSpine = Quaternion.identity;
+            _lastAdditiveDeltaChest = Quaternion.identity;
+            _lastAdditiveDeltaNeck = Quaternion.identity;
+            _lastAdditiveDeltaHead = Quaternion.identity;
+        }
+
+        private void ApplyDeltaToBones(in HumanoidMotionPoseDelta delta, int frame)
         {
             Vector3 rootOffset = new Vector3(delta.RootPositionOffset.x, delta.RootPositionOffset.y, delta.RootPositionOffset.z);
             Quaternion rootDelta = ToUnityQuat(delta.RootRotationDelta);
@@ -173,32 +249,136 @@ namespace Babinski.Unity.Character
             Quaternion neckDelta = ToUnityQuat(delta.NeckRotationDelta);
             Quaternion headDelta = ToUnityQuat(delta.HeadRotationDelta);
 
-            if (_additiveOverAnimator)
+            // ルートは毎フレーム「基準姿勢 + offset」（または専用 _rootOffsetTransform）で再計算し、
+            // additive モードでもフレーム間ドリフト・回転累積を起こさない。
+            if (_rootOffsetTransform != null)
             {
-                if (_rootTransform != null)
-                {
-                    _rootTransform.localPosition += rootOffset;
-                    _rootTransform.localRotation = _rootTransform.localRotation * rootDelta;
-                }
+                _rootOffsetTransform.localPosition = rootOffset;
+                _rootOffsetTransform.localRotation = rootDelta;
+            }
+            else if (_rootTransform != null)
+            {
+                _rootTransform.localPosition = _restRootLocalPos + rootOffset;
+                _rootTransform.localRotation = _restRootLocalRot * rootDelta;
+            }
 
-                if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _rigBinding.SpineBone.localRotation * spineDelta;
-                if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _rigBinding.ChestBone.localRotation * chestDelta;
-                if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _rigBinding.NeckBone.localRotation * neckDelta;
-                if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _rigBinding.HeadBone.localRotation * headDelta;
+            bool useAdditive = _additiveOverAnimator && HasActiveAnimatorController();
+            if (useAdditive)
+            {
+                bool sameFrame = _frameBaseCapturedFrame == frame;
+                bool hasPrev = _hasAppliedAdditiveDelta;
+
+                ApplyAdditiveToBone(
+                    _rigBinding.SpineBone,
+                    spineDelta,
+                    sameFrame,
+                    hasPrev,
+                    ref _frameBaseSpineLocalRot,
+                    ref _lastAdditiveWrittenSpine,
+                    ref _lastAdditiveDeltaSpine);
+
+                ApplyAdditiveToBone(
+                    _rigBinding.ChestBone,
+                    chestDelta,
+                    sameFrame,
+                    hasPrev,
+                    ref _frameBaseChestLocalRot,
+                    ref _lastAdditiveWrittenChest,
+                    ref _lastAdditiveDeltaChest);
+
+                ApplyAdditiveToBone(
+                    _rigBinding.NeckBone,
+                    neckDelta,
+                    sameFrame,
+                    hasPrev,
+                    ref _frameBaseNeckLocalRot,
+                    ref _lastAdditiveWrittenNeck,
+                    ref _lastAdditiveDeltaNeck);
+
+                ApplyAdditiveToBone(
+                    _rigBinding.HeadBone,
+                    headDelta,
+                    sameFrame,
+                    hasPrev,
+                    ref _frameBaseHeadLocalRot,
+                    ref _lastAdditiveWrittenHead,
+                    ref _lastAdditiveDeltaHead);
+
+                _frameBaseCapturedFrame = frame;
+                _hasAppliedAdditiveDelta = true;
             }
             else
             {
-                if (_rootTransform != null)
-                {
-                    _rootTransform.localPosition = _restRootLocalPos + rootOffset;
-                    _rootTransform.localRotation = _restRootLocalRot * rootDelta;
-                }
-
+                ClearAdditiveTracking();
                 if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot * spineDelta;
                 if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot * chestDelta;
                 if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot * neckDelta;
                 if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _restHeadLocalRot * headDelta;
             }
+        }
+
+        private static void ApplyAdditiveToBone(
+            Transform bone,
+            Quaternion newDelta,
+            bool sameFrame,
+            bool hasPrevAdditive,
+            ref Quaternion frameBase,
+            ref Quaternion lastWritten,
+            ref Quaternion lastAppliedDelta)
+        {
+            if (bone == null)
+            {
+                return;
+            }
+
+            if (!sameFrame)
+            {
+                Quaternion current = bone.localRotation;
+                // 前フレームに自分が書き込んだ姿勢のまま Animator が更新しなかった場合（カリング中・カーブ未駆動ボーン）は
+                // 前フレーム分のデルタを逆回転で除去してから再合成し、フレーム間の累積ドリフトを防ぐ。
+                if (hasPrevAdditive && Quaternion.Angle(current, lastWritten) < 1e-3f)
+                {
+                    frameBase = NormalizeUnityQuat(current * Quaternion.Inverse(lastAppliedDelta));
+                }
+                else
+                {
+                    frameBase = current;
+                }
+            }
+
+            Quaternion written = NormalizeUnityQuat(frameBase * newDelta);
+            bone.localRotation = written;
+            lastWritten = written;
+            lastAppliedDelta = newDelta;
+        }
+
+        private static void RestoreAdditiveBoneIfUnchanged(
+            Transform bone,
+            Quaternion lastWritten,
+            Quaternion lastAppliedDelta)
+        {
+            if (bone == null)
+            {
+                return;
+            }
+
+            Quaternion current = bone.localRotation;
+            if (Quaternion.Angle(current, lastWritten) < 1e-3f)
+            {
+                bone.localRotation = NormalizeUnityQuat(current * Quaternion.Inverse(lastAppliedDelta));
+            }
+        }
+
+        private static Quaternion NormalizeUnityQuat(Quaternion q)
+        {
+            float magSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (magSq <= 1e-12f)
+            {
+                return Quaternion.identity;
+            }
+
+            float invMag = math.rsqrt(magSq);
+            return new Quaternion(q.x * invMag, q.y * invMag, q.z * invMag, q.w * invMag);
         }
 
         private static StandardMotionPresetId ToPresetId(MotionPreset preset)

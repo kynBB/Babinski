@@ -8,11 +8,10 @@ namespace Babinski.Physics.Constraints
     /// XPBD + Cosserat Rod の基本弾性制約群（UnityEngine 非依存・Zero-GC・Burst 互換）。
     /// - Stretch-Shear: 必ず Root-to-Tip 一方向 Gauss-Seidel、コンプライアンス 0
     /// - Bend-Twist: 離散ダルブーベクトル＋指数剛性勾配＋XPBD 制約内粘性減衰（Kelvin-Voigt）
-    /// - Root Orientation: Clamped Cantilever 固定端拘束（曲げ剛性ゼロ時は自動的に自由ヒンジ化）
+    /// - Root Orientation: Clamped Cantilever 固定端拘束（曲げ剛性と独立に第0セグメント姿勢を極小コンプライアンスで TieFrame へ拘束）
     /// </summary>
     public static class CosseratRodConstraints
     {
-        private const float ZeroStiffnessThreshold = 1.0e-12f;
         private const float DenomEpsilon = 1.0e-20f;
 
         /// <summary>
@@ -172,8 +171,8 @@ namespace Babinski.Physics.Constraints
         }
 
         /// <summary>
-        /// 根元固定端（Clamped Cantilever）：第0セグメント姿勢を極小コンプライアンスで TieFrame へ拘束する。
-        /// コンプライアンスが無限大、または根元曲げ剛性 EI(0) がゼロ（垂下鎖モード）の場合はスキップする。
+        /// 根元固定端（Clamped Cantilever）：曲げ剛性と独立に、第0セグメント姿勢を極小コンプライアンスで TieFrame へ拘束する。
+        /// コンプライアンスに非有限値（<see cref="float.PositiveInfinity"/> 等）が明示指定された場合のみ拘束を無効化する。
         /// </summary>
         public static void ProjectRootOrientation(
             PonytailState state,
@@ -184,7 +183,7 @@ namespace Babinski.Physics.Constraints
             float dampingBeta,
             float dt)
         {
-            if (!math.isfinite(compliance) || state.RootBendingStiffness <= ZeroStiffnessThreshold)
+            if (!math.isfinite(compliance))
             {
                 return;
             }

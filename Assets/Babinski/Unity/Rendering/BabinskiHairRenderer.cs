@@ -36,8 +36,6 @@ namespace Babinski.Unity.Rendering
         private static readonly int OpacityId = Shader.PropertyToID("_Opacity");
         private static readonly int WetnessId = Shader.PropertyToID("_Wetness");
 
-        private static readonly Color DefaultStudioBackground = new Color(0.07f, 0.08f, 0.10f, 1.0f);
-
         [Header("References")]
         [SerializeField] private StrandExpandController _expandController;
         [SerializeField] private Shader _hairShader;
@@ -77,9 +75,11 @@ namespace Babinski.Unity.Rendering
         private MaterialPropertyBlock _propertyBlock;
         private GraphicsBuffer _indirectArgsBuffer;
         private NativeArray<GraphicsBuffer.IndirectDrawArgs> _indirectArgsStaging;
+        private bool _silhouetteApplied;
         private bool _hasSavedCameraState;
+        private Camera _overriddenCamera;
         private CameraClearFlags _savedClearFlags;
-        private Color _savedBackgroundColor = DefaultStudioBackground;
+        private Color _savedBackgroundColor;
 
         public StrandExpandController ExpandController => _expandController;
 
@@ -118,7 +118,14 @@ namespace Babinski.Unity.Rendering
                 if (_silhouetteMode != value)
                 {
                     _silhouetteMode = value;
-                    ApplySilhouetteModeGlobal();
+                    if (isActiveAndEnabled)
+                    {
+                        ApplySilhouetteModeGlobal();
+                    }
+                    else if (!_silhouetteMode)
+                    {
+                        RestoreAllSilhouetteOverrides();
+                    }
                 }
             }
         }
@@ -169,17 +176,30 @@ namespace Babinski.Unity.Rendering
 
             if (targetCamera != null)
             {
-                _targetCamera = targetCamera;
-                CaptureCameraBaseline();
-                ApplySilhouetteModeGlobal();
+                SetTargetCamera(targetCamera);
             }
         }
 
         public void SetTargetCamera(Camera targetCamera)
         {
+            if (_targetCamera == targetCamera && (!_silhouetteMode || _overriddenCamera == targetCamera))
+            {
+                return;
+            }
+
+            // シルエット ON 中に別カメラへ切り替える場合は、旧カメラを先に復元し、
+            // 新カメラの現在状態をベースラインとして保存したうえで適用する（白背景の誤保存を防止）。
+            if (_hasSavedCameraState && _overriddenCamera != targetCamera)
+            {
+                RestoreCameraBackground();
+            }
+
             _targetCamera = targetCamera;
-            CaptureCameraBaseline();
-            ApplySilhouetteModeGlobal();
+
+            if (isActiveAndEnabled && _silhouetteMode)
+            {
+                ApplySilhouetteModeGlobal();
+            }
         }
 
         /// <summary>
@@ -218,8 +238,19 @@ namespace Babinski.Unity.Rendering
             _propertyBlock = new MaterialPropertyBlock();
             EnsureIndirectBufferAllocated();
             RebuildRuntimeMaterialIfNeeded(forceRecreate: false);
-            CaptureCameraBaseline();
-            ApplySilhouetteModeGlobal();
+        }
+
+        private void OnEnable()
+        {
+            if (_silhouetteMode)
+            {
+                ApplySilhouetteModeGlobal();
+            }
+        }
+
+        private void OnDisable()
+        {
+            RestoreAllSilhouetteOverrides();
         }
 
         private void OnValidate()
@@ -230,7 +261,14 @@ namespace Babinski.Unity.Rendering
 
             if (Application.isPlaying)
             {
-                ApplySilhouetteModeGlobal();
+                if (isActiveAndEnabled)
+                {
+                    ApplySilhouetteModeGlobal();
+                }
+                else
+                {
+                    RestoreAllSilhouetteOverrides();
+                }
             }
         }
 
@@ -317,12 +355,7 @@ namespace Babinski.Unity.Rendering
 
         private void OnDestroy()
         {
-            if (_silhouetteMode)
-            {
-                SetGlobalSilhouetteFlag(false);
-                RestoreCharacterSilhouetteMaterials();
-                RestoreCameraBackground();
-            }
+            RestoreAllSilhouetteOverrides();
 
             if (_runtimeMaterial != null)
             {
@@ -411,26 +444,21 @@ namespace Babinski.Unity.Rendering
             }
         }
 
-        private void CaptureCameraBaseline()
+        private void ApplySilhouetteModeGlobal()
         {
-            Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
-            if (cam == null)
+            if (!_silhouetteMode)
             {
+                RestoreAllSilhouetteOverrides();
                 return;
             }
 
-            _savedClearFlags = cam.clearFlags;
-            _savedBackgroundColor = cam.backgroundColor;
-            _hasSavedCameraState = true;
-        }
-
-        private void ApplySilhouetteModeGlobal()
-        {
-            SetGlobalSilhouetteFlag(_silhouetteMode);
-            ApplyCharacterSilhouetteMaterials(_silhouetteMode);
+            SetGlobalSilhouetteFlag(true);
+            _silhouetteApplied = true;
+            ApplyCharacterSilhouetteMaterials(true);
 
             if (!_syncCameraBackgroundOnSilhouette)
             {
+                RestoreCameraBackground();
                 return;
             }
 
@@ -440,36 +468,53 @@ namespace Babinski.Unity.Rendering
                 return;
             }
 
-            if (_silhouetteMode)
+            // 既に別カメラへオーバーライド済みなら旧カメラを復元してから新カメラへ切り替える
+            if (_hasSavedCameraState && _overriddenCamera != cam)
             {
-                cam.clearFlags = CameraClearFlags.SolidColor;
-                cam.backgroundColor = Color.white;
+                RestoreCameraBackground();
             }
-            else if (_hasSavedCameraState)
+
+            // シルエット ON へ切り替える直前に現在のカメラ状態を保存（重複保存による白背景の上書きを防止）
+            if (!_hasSavedCameraState)
             {
-                cam.clearFlags = _savedClearFlags;
-                cam.backgroundColor = _savedBackgroundColor;
+                _overriddenCamera = cam;
+                _savedClearFlags = cam.clearFlags;
+                _savedBackgroundColor = cam.backgroundColor;
+                _hasSavedCameraState = true;
             }
-            else
+
+            cam.clearFlags = CameraClearFlags.SolidColor;
+            cam.backgroundColor = Color.white;
+        }
+
+        private void RestoreAllSilhouetteOverrides()
+        {
+            if (_silhouetteApplied)
             {
-                cam.clearFlags = CameraClearFlags.SolidColor;
-                cam.backgroundColor = DefaultStudioBackground;
+                SetGlobalSilhouetteFlag(false);
+                _silhouetteApplied = false;
             }
+
+            RestoreCharacterSilhouetteMaterials();
+            RestoreCameraBackground();
         }
 
         private void RestoreCameraBackground()
         {
-            if (!_syncCameraBackgroundOnSilhouette || !_hasSavedCameraState)
+            // 未保存状態（OFF かつベースライン未保存）ではカメラ背景を変更しない no-op とする
+            if (!_hasSavedCameraState)
             {
                 return;
             }
 
-            Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
-            if (cam != null)
+            if (_overriddenCamera != null)
             {
-                cam.clearFlags = _savedClearFlags;
-                cam.backgroundColor = _savedBackgroundColor;
+                _overriddenCamera.clearFlags = _savedClearFlags;
+                _overriddenCamera.backgroundColor = _savedBackgroundColor;
             }
+
+            _overriddenCamera = null;
+            _hasSavedCameraState = false;
         }
 
         private void ApplyCharacterSilhouetteMaterials(bool enableSilhouette)

@@ -108,9 +108,11 @@ namespace Babinski.Physics.Character
 
                 case StandardMotionPresetId.FigureEightJogging:
                 {
-                    // 純粋な上下正弦振動のみ（横強制入力ゼロ、既定 2.6 Hz・片振幅 0.04 m）
+                    // 上下ステップ（周波数 f、既定 2.6 Hz・片振幅 0.04 m）と左右体重移動（周波数 f/2、1:2 リサージュ比）を
+                    // 組み合わせた8の字ジョギング軌道（NUnit Test 4 の純粋上下加振フィクスチャとは別に素体標準動作として構成）
                     float dy = jogHalfAmplitudeMeters * math.sin(2.0f * math.PI * jogFrequencyHz * t);
-                    delta.RootPositionOffset = new float3(0.0f, dy, 0.0f);
+                    float dx = (jogHalfAmplitudeMeters * 0.35f) * math.sin(math.PI * jogFrequencyHz * t);
+                    delta.RootPositionOffset = new float3(dx, dy, 0.0f);
                     break;
                 }
 
@@ -245,6 +247,12 @@ namespace Babinski.Physics.Character
             float3 rShoulderPos = rest.HasShoulders
                 ? torsoRefPos + math.mul(torsoRefRot, math.mul(math.conjugate(torsoRefRestRot), rest.RightShoulderPosition - torsoRefRestPos))
                 : float3.zero;
+            quaternion lShoulderRot = rest.HasShoulders
+                ? math.normalizesafe(math.mul(torsoRefRot, math.mul(math.conjugate(torsoRefRestRot), rest.LeftShoulderRotation)))
+                : torsoRefRot;
+            quaternion rShoulderRot = rest.HasShoulders
+                ? math.normalizesafe(math.mul(torsoRefRot, math.mul(math.conjugate(torsoRefRestRot), rest.RightShoulderRotation)))
+                : torsoRefRot;
 
             float3 lArmPos = torsoRefPos + math.mul(torsoRefRot, math.mul(math.conjugate(torsoRefRestRot), rest.LeftUpperArmPosition - torsoRefRestPos));
             float3 rArmPos = torsoRefPos + math.mul(torsoRefRot, math.mul(math.conjugate(torsoRefRestRot), rest.RightUpperArmPosition - torsoRefRestPos));
@@ -278,9 +286,9 @@ namespace Babinski.Physics.Character
                 HeadRotation = headRot,
                 HasShoulders = rest.HasShoulders,
                 LeftShoulderPosition = lShoulderPos,
-                LeftShoulderRotation = torsoRefRot,
+                LeftShoulderRotation = lShoulderRot,
                 RightShoulderPosition = rShoulderPos,
-                RightShoulderRotation = torsoRefRot,
+                RightShoulderRotation = rShoulderRot,
                 LeftUpperArmPosition = lArmPos,
                 LeftUpperArmRotation = lArmRot,
                 RightUpperArmPosition = rArmPos,

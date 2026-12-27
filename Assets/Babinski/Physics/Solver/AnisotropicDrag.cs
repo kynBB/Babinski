@@ -1,5 +1,6 @@
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
+using Unity.Collections;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Solver
@@ -15,25 +16,44 @@ namespace Babinski.Physics.Solver
         /// </summary>
         public static float3 ComputeNodeTangent(PonytailState state, int rodIndex, int localNodeIndex)
         {
+            return ComputeNodeTangentFromArrays(state.Positions, state.Orientations, state, rodIndex, localNodeIndex);
+        }
+
+        /// <summary>
+        /// 指定ロッドの予測前退避位置（PrevPositions / PrevOrientations）から局所接線単位ベクトルを算出する。
+        /// 予測ループ内で先行更新された隣接粒子位置と未更新位置が混在するのを防ぐ。
+        /// </summary>
+        public static float3 ComputePrevNodeTangent(PonytailState state, int rodIndex, int localNodeIndex)
+        {
+            return ComputeNodeTangentFromArrays(state.PrevPositions, state.PrevOrientations, state, rodIndex, localNodeIndex);
+        }
+
+        private static float3 ComputeNodeTangentFromArrays(
+            NativeArray<float3> positions,
+            NativeArray<quaternion> orientations,
+            PonytailState state,
+            int rodIndex,
+            int localNodeIndex)
+        {
             int segmentsPerRod = state.SegmentsPerRod;
             int nodeIdx = state.GetNodeIndex(rodIndex, localNodeIndex);
 
             float3 rawTangent;
             if (localNodeIndex <= 0)
             {
-                rawTangent = state.Positions[nodeIdx + 1] - state.Positions[nodeIdx];
+                rawTangent = positions[nodeIdx + 1] - positions[nodeIdx];
             }
             else if (localNodeIndex >= segmentsPerRod)
             {
-                rawTangent = state.Positions[nodeIdx] - state.Positions[nodeIdx - 1];
+                rawTangent = positions[nodeIdx] - positions[nodeIdx - 1];
             }
             else
             {
-                rawTangent = state.Positions[nodeIdx + 1] - state.Positions[nodeIdx - 1];
+                rawTangent = positions[nodeIdx + 1] - positions[nodeIdx - 1];
             }
 
             int fallbackSeg = math.clamp(localNodeIndex - 1, 0, segmentsPerRod - 1);
-            float3 fallbackDir = CosseratMath.Director3(state.Orientations[state.GetSegmentIndex(rodIndex, fallbackSeg)]);
+            float3 fallbackDir = CosseratMath.Director3(orientations[state.GetSegmentIndex(rodIndex, fallbackSeg)]);
             return math.normalizesafe(rawTangent, fallbackDir);
         }
 
@@ -75,7 +95,7 @@ namespace Babinski.Physics.Solver
                     {
                         float3 windVel = windField.SampleVelocity(pos, substepTimeOffset);
                         float3 relVel = vel - windVel;
-                        float3 tangent = ComputeNodeTangent(state, r, i);
+                        float3 tangent = ComputePrevNodeTangent(state, r, i);
 
                         float vTangScalar = math.dot(relVel, tangent);
                         float3 vTang = tangent * vTangScalar;
