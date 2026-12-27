@@ -335,7 +335,11 @@ namespace Babinski.Physics.Tests
             int expectedNodes = profile.RodCount * (profile.SegmentsPerRod + 1);
             int expectedSegments = profile.RodCount * profile.SegmentsPerRod;
 
-            using var solver = new PonytailSolver(profile, SolverConfig.Default, TieFrame.Identity, Allocator.Temp);
+            // 外力ゼロ（無重力・無風・無接触）の静止ソルバを使い、StepSubsteps 冒頭で旧 λ が確実にゼロクリアされた後に
+            // 残留せず 0 のままであることを厳密検証する（重力有効時は実 λ ≠ 0 が正常）
+            SolverConfig zeroGravityConfig = SolverConfig.Default;
+            zeroGravityConfig.Gravity = float3.zero;
+            using var solver = new PonytailSolver(profile, zeroGravityConfig, TieFrame.Identity, Allocator.Temp);
             PonytailState state = solver.State;
 
             // 全 SoA 配列の個別長を検証
@@ -355,14 +359,54 @@ namespace Babinski.Physics.Tests
 
             Assert.AreEqual(expectedSegments, state.LambdaStretchShear.Length);
             Assert.AreEqual(expectedSegments, state.LambdaBendTwist.Length);
+            Assert.AreEqual(profile.RodCount, state.LambdaRootOrientation.Length);
             Assert.AreEqual(Stage2Input.MaxGrabPins, state.LambdaGrabPin.Length);
             Assert.AreEqual(profile.RodCount, state.DefaultRodRootOffsets.Length);
 
-            // 意図的に非ゼロ値を書き込み、各サブステップでゼロクリアされることを検証
+            // 1. ClearLagrangeMultipliers() 単体のゼロクリア検証
             for (int j = 0; j < expectedSegments; j++)
             {
                 state.LambdaStretchShear[j] = new float3(1.5f, -2.5f, 3.5f);
                 state.LambdaBendTwist[j] = new float3(-4.0f, 5.0f, -6.0f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                state.LambdaRootOrientation[r] = new float3(0.5f, -0.5f, 0.25f);
+            }
+
+            for (int p = 0; p < state.LambdaGrabPin.Length; p++)
+            {
+                state.LambdaGrabPin[p] = 7.25f + p;
+            }
+
+            state.ClearLagrangeMultipliers();
+            for (int j = 0; j < expectedSegments; j++)
+            {
+                AssertFloat3Close(float3.zero, state.LambdaStretchShear[j], 1e-7f);
+                AssertFloat3Close(float3.zero, state.LambdaBendTwist[j], 1e-7f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                AssertFloat3Close(float3.zero, state.LambdaRootOrientation[r], 1e-7f);
+            }
+
+            for (int p = 0; p < state.LambdaGrabPin.Length; p++)
+            {
+                Assert.AreEqual(0.0f, state.LambdaGrabPin[p], 1e-7f);
+            }
+
+            // 2. 再度非ゼロ値を書き込んでから無重力 StepSubsteps(1) を実行し、サブステップ開始時クリアを検証
+            for (int j = 0; j < expectedSegments; j++)
+            {
+                state.LambdaStretchShear[j] = new float3(1.5f, -2.5f, 3.5f);
+                state.LambdaBendTwist[j] = new float3(-4.0f, 5.0f, -6.0f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                state.LambdaRootOrientation[r] = new float3(0.5f, -0.5f, 0.25f);
             }
 
             for (int p = 0; p < state.LambdaGrabPin.Length; p++)
@@ -371,12 +415,17 @@ namespace Babinski.Physics.Tests
             }
 
             TieFramePair pair = TieFramePair.Stationary(TieFrame.Identity);
-            solver.StepSubsteps(1, SolverConfig.Default.FixedSubstepDt, pair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+            solver.StepSubsteps(1, zeroGravityConfig.FixedSubstepDt, pair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
 
             for (int j = 0; j < expectedSegments; j++)
             {
                 AssertFloat3Close(float3.zero, state.LambdaStretchShear[j], 1e-7f);
                 AssertFloat3Close(float3.zero, state.LambdaBendTwist[j], 1e-7f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                AssertFloat3Close(float3.zero, state.LambdaRootOrientation[r], 1e-7f);
             }
 
             for (int p = 0; p < state.LambdaGrabPin.Length; p++)
