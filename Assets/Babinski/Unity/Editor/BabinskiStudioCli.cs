@@ -74,6 +74,11 @@ namespace Babinski.Unity.Editor
         public int Height;
         public float SimulatedTimeSeconds;
         public bool UsedFallbackRender;
+        public int CaptureMsaaSamples;
+        public bool UsedNonMsaaRetry;
+        public string CapturePath;
+        public string CameraClearFlags;
+        public string CameraBackgroundHex;
         public PixelAnalysisResult Pixels;
         public string Warning;
     }
@@ -88,6 +93,9 @@ namespace Babinski.Unity.Editor
         public string GraphicsDeviceName;
         public string GraphicsDeviceType;
         public bool SupportsComputeShaders;
+        public string ActiveRenderPipeline;
+        public bool IsSrpActive;
+        public string ColorSpace;
         public string ScenePath;
         public string OutputDirectory;
         public string MotionPreset;
@@ -109,8 +117,9 @@ namespace Babinski.Unity.Editor
     ///
     /// - Play 突入時の Domain Reload を跨ぐ状態は UnityEditor.SessionState で保持する。
     /// - -nographics 環境は即時検知して非ゼロ終了（exit code 2）し、空白画像の偽陽性やハングを防ぐ。
-    /// - URP の Linear 色空間・4x MSAA（Alpha-to-Coverage）に対応した RenderTexture へ描画・ReadPixels するため、
-    ///   ウィンドウ非表示の -batchmode でも Game ビューと同等の PNG を確実に出力する。
+    /// - BabinskiCliCaptureHook（LateUpdate order 1000）から動的描画キューが生きた同一フレーム内で
+    ///   Camera.Render() を同期実行し、完了後に非 MSAA RenderTexture への Graphics.Blit を経て ReadPixels する。
+    ///   これにより -batchmode（GameView 非表示）および D3D11/D3D12 の MSAA RT 直接 ReadPixels 真っ黒化を回避する。
     /// </summary>
     [InitializeOnLoad]
     public static class BabinskiStudioCli
@@ -199,19 +208,20 @@ namespace Babinski.Unity.Editor
         private static DebugOrbitCamera _orbitCamera;
         private static KpiHudOverlay _hud;
         private static Camera _captureCamera;
+        private static BabinskiCliCaptureHook _captureHook;
 
         private static int _phaseStartFrame;
         private static int _currentShotIndex;
         private static bool _shotModeApplied;
         private static int _shotModeAppliedFrame;
         private static bool _captureArmed;
+        private static bool _pendingHookCapture;
         private static int _captureArmedFrame;
         private static bool _captureCompletedThisShot;
-        private static bool _captureUsedFallback;
+        private static bool _retryWithNonMsaaRequested;
+        private static int _captureAttemptCount;
         private static ShotSpec _activeShotSpec;
 
-        private static RenderTexture _captureRt;
-        private static RenderTexture _savedCameraTarget;
         private static VerificationCaptureReport _report;
 
         static BabinskiStudioCli()
@@ -373,7 +383,8 @@ namespace Babinski.Unity.Editor
                 }
                 else if (key.Equals("-babinskiMotionPreset", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (Enum.TryParse(value, ignoreCase: true, out MotionPreset parsedPreset))
+                    if (Enum.TryParse(value, ignoreCase: true, out MotionPreset parsedPreset) &&
+                        Enum.IsDefined(typeof(MotionPreset), parsedPreset))
                     {
                         opts.MotionPreset = parsedPreset;
                     }
@@ -381,6 +392,198 @@ namespace Babinski.Unity.Editor
             }
 
             return opts;
+        }
+
+        /// <summary>
+        /// 現在アクティブなレンダーパイプライン（URP 等の SRP か Built-in RP か）を診断文字列として返す。
+        /// </summary>
+        public static string DescribeActiveRenderPipeline(out bool isSrpActive)
+        {
+            RenderPipelineAsset activeRp = GraphicsSettings.currentRenderPipeline;
+            if (activeRp != null)
+            {
+                isSrpActive = true;
+                return $"{activeRp.GetType().Name} ({activeRp.name})";
+            }
+
+            isSrpActive = false;
+            return "Built-in (GraphicsSettings.currentRenderPipeline is null)";
+        }
+
+        /// <summary>
+        /// 指定解像度・要求 MSAA サンプル数を GPU 対応値（4 / 2 / 1）へ正規化する。
+        /// </summary>
+        public static int ResolveCaptureMsaaSamples(int width, int height, int requestedMsaa)
+        {
+            if (requestedMsaa <= 1)
+            {
+                return 1;
+            }
+
+            int clampedWidth = Mathf.Clamp(width, 1, 3840);
+            int clampedHeight = Mathf.Clamp(height, 1, 2160);
+            RenderTextureDescriptor desc = new RenderTextureDescriptor(clampedWidth, clampedHeight, RenderTextureFormat.ARGB32, 24)
+            {
+                msaaSamples = requestedMsaa,
+                sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear,
+                useMipMap = false,
+                autoGenerateMips = false
+            };
+
+            int supported = SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc);
+            if (supported <= 1)
+            {
+                return 1;
+            }
+
+            if (requestedMsaa >= 4 && supported >= 4)
+            {
+                return 4;
+            }
+
+            if (requestedMsaa >= 2 && supported >= 2)
+            {
+                return 2;
+            }
+
+            return 1;
+        }
+
+        /// <summary>
+        /// 指定カメラを同期的に RenderTexture へ描画し、Camera.Render() 完了後に
+        /// MSAA 時は Resolve + 非 MSAA RenderTexture への Graphics.Blit を経て sRGB Texture2D へ読み戻す。
+        /// 呼び出し側のカメラ targetTexture / allowMSAA および RenderTexture.active は例外時も含め確実に復元する。
+        /// 返却された Texture2D の破棄責務は呼び出し側にある。
+        /// </summary>
+        public static Texture2D CaptureCameraToTexture2D(
+            Camera cam,
+            int width,
+            int height,
+            int requestedMsaa,
+            out int actualMsaaSamples)
+        {
+            actualMsaaSamples = 1;
+            if (cam == null)
+            {
+                throw new ArgumentNullException(nameof(cam));
+            }
+
+            if (width <= 0 || height <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    width <= 0 ? nameof(width) : nameof(height),
+                    "Capture dimensions must be positive.");
+            }
+
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+            {
+                throw new InvalidOperationException("Cannot capture camera output with GraphicsDeviceType.Null (-nographics).");
+            }
+
+            bool useSrgb = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            int msaa = ResolveCaptureMsaaSamples(width, height, requestedMsaa);
+            actualMsaaSamples = msaa;
+
+            RenderTextureDescriptor captureDesc = new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 24)
+            {
+                msaaSamples = msaa,
+                sRGB = useSrgb,
+                useMipMap = false,
+                autoGenerateMips = false
+            };
+
+            RenderTexture captureRt = null;
+            RenderTexture resolveRt = null;
+            Texture2D tex = null;
+            bool returned = false;
+            RenderTexture prevActive = RenderTexture.active;
+            RenderTexture savedCameraTarget = cam.targetTexture;
+            bool savedAllowMsaa = cam.allowMSAA;
+
+            try
+            {
+                captureRt = new RenderTexture(captureDesc)
+                {
+                    name = "BabinskiCliCaptureRT"
+                };
+                if (!captureRt.Create())
+                {
+                    throw new InvalidOperationException($"Failed to create capture RenderTexture ({width}x{height}, msaa={msaa}, sRGB={useSrgb}).");
+                }
+
+                actualMsaaSamples = captureRt.antiAliasing;
+
+                // 1. カメラへ captureRt をバインドし、Camera.Render() を完全に完了させてからターゲットを復元する
+                cam.targetTexture = captureRt;
+                cam.allowMSAA = actualMsaaSamples > 1;
+                try
+                {
+                    cam.Render();
+                }
+                finally
+                {
+                    cam.targetTexture = savedCameraTarget;
+                    cam.allowMSAA = savedAllowMsaa;
+                }
+
+                // 2. D3D11/D3D12 での MSAA RT 直接 ReadPixels 真っ黒化を避けるため、
+                //    Camera.Render() 完了後に Resolve + 非 MSAA RT へ Blit してから読み戻す
+                RenderTexture readSource = captureRt;
+                if (actualMsaaSamples > 1)
+                {
+                    captureRt.ResolveAntiAliasedSurface();
+
+                    RenderTextureDescriptor resolveDesc = new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0)
+                    {
+                        msaaSamples = 1,
+                        sRGB = useSrgb,
+                        useMipMap = false,
+                        autoGenerateMips = false
+                    };
+                    resolveRt = new RenderTexture(resolveDesc)
+                    {
+                        name = "BabinskiCliResolveRT"
+                    };
+                    if (!resolveRt.Create())
+                    {
+                        throw new InvalidOperationException($"Failed to create resolve RenderTexture ({width}x{height}, msaa=1, sRGB={useSrgb}).");
+                    }
+
+                    RenderTexture.active = null;
+                    Graphics.Blit(captureRt, resolveRt);
+                    readSource = resolveRt;
+                }
+
+                // 3. 非 MSAA サーフェスから sRGB Texture2D へ読み戻す
+                RenderTexture.active = readSource;
+                tex = new Texture2D(width, height, TextureFormat.RGBA32, mipChain: false, linear: false);
+                tex.ReadPixels(new Rect(0.0f, 0.0f, width, height), 0, 0, recalculateMipMaps: false);
+                tex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+
+                returned = true;
+                return tex;
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+
+                if (!returned && tex != null)
+                {
+                    UnityEngine.Object.DestroyImmediate(tex);
+                }
+
+                if (resolveRt != null)
+                {
+                    resolveRt.Release();
+                    UnityEngine.Object.DestroyImmediate(resolveRt);
+                }
+
+                if (captureRt != null)
+                {
+                    captureRt.Release();
+                    UnityEngine.Object.DestroyImmediate(captureRt);
+                }
+            }
         }
 
         /// <summary>
@@ -611,6 +814,7 @@ namespace Babinski.Unity.Editor
             if (state == PlayModeStateChange.ExitingPlayMode && SessionState.GetBool(KeyActive, false) && _phase != CapturePhase.Finishing)
             {
                 ReleaseCaptureResources();
+                BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
                 RestoreRunInBackground();
 
                 if (_exitOnComplete)
@@ -749,6 +953,8 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
+            EnsureCaptureHookAttached();
+
             if (_hud != null)
             {
                 _hud.ShowControls = _options.ShowHud;
@@ -762,6 +968,14 @@ namespace Babinski.Unity.Editor
             }
 
             _report = CreateInitialReport(_options);
+            Debug.Log(
+                $"[Babinski Studio CLI] RenderPipeline={_report.ActiveRenderPipeline}, IsSRP={_report.IsSrpActive}, ColorSpace={_report.ColorSpace}, Device={_report.GraphicsDeviceName} ({_report.GraphicsDeviceType}).");
+            if (!_report.IsSrpActive && !_options.AllowCpuFallback)
+            {
+                Debug.LogWarning(
+                    "[Babinski Studio CLI] GraphicsSettings.currentRenderPipeline is null (Built-in Render Pipeline active). " +
+                    "BabinskiHair.shader targets 'UniversalPipeline' (URP) and will not render GPU hair strands unless a URP Asset is assigned in Project Settings > Graphics / Quality.");
+            }
 
             _runner.IsPaused = false;
             _runner.TimeScale = 1.0f;
@@ -769,6 +983,22 @@ namespace Babinski.Unity.Editor
 
             _phaseStartFrame = Time.frameCount;
             _phase = CapturePhase.SettlingIdle;
+        }
+
+        private static void EnsureCaptureHookAttached()
+        {
+            if (_captureHook != null)
+            {
+                _captureHook.OnLateUpdateCallback = OnHookLateUpdate;
+                return;
+            }
+
+            GameObject hookGo = new GameObject("BabinskiCliCaptureHook")
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            _captureHook = hookGo.AddComponent<BabinskiCliCaptureHook>();
+            _captureHook.OnLateUpdateCallback = OnHookLateUpdate;
         }
 
         private static void StepSettlingIdle()
@@ -789,6 +1019,7 @@ namespace Babinski.Unity.Editor
                 _currentShotIndex = 0;
                 _shotModeApplied = false;
                 _captureArmed = false;
+                _pendingHookCapture = false;
                 _phase = CapturePhase.CapturingStaticShots;
                 return;
             }
@@ -836,6 +1067,7 @@ namespace Babinski.Unity.Editor
                 _currentShotIndex = 0;
                 _shotModeApplied = false;
                 _captureArmed = false;
+                _pendingHookCapture = false;
                 _phase = CapturePhase.CapturingMotionShots;
                 return;
             }
@@ -871,6 +1103,7 @@ namespace Babinski.Unity.Editor
                             FullPath = string.Empty,
                             Captured = false,
                             Skipped = true,
+                            CapturePath = "Skipped",
                             Warning = "GPU strand pipeline unavailable and -babinskiAllowCpuFallback was specified."
                         });
                         _currentShotIndex++;
@@ -887,8 +1120,10 @@ namespace Babinski.Unity.Editor
                 _shotModeApplied = true;
                 _shotModeAppliedFrame = Time.frameCount;
                 _captureArmed = false;
+                _pendingHookCapture = false;
                 _captureCompletedThisShot = false;
-                _captureUsedFallback = false;
+                _retryWithNonMsaaRequested = false;
+                _captureAttemptCount = 0;
                 return;
             }
 
@@ -912,26 +1147,44 @@ namespace Babinski.Unity.Editor
 
             if (_captureCompletedThisShot)
             {
-                ReleaseCaptureResources();
                 _shotModeApplied = false;
                 _captureArmed = false;
+                _pendingHookCapture = false;
+                _retryWithNonMsaaRequested = false;
                 _currentShotIndex++;
                 return;
             }
 
-            // 通常の Play Mode 描画ループでコールバックが発火しなかった場合のフォールバック
+            // 万一 LateUpdate(1000) フックが制限フレーム内に発火しなかった場合の最終フォールバック
             if (Time.frameCount >= _captureArmedFrame + RenderCallbackTimeoutFrames)
             {
-                _captureUsedFallback = true;
-                _captureCamera.Render();
-                if (!_captureCompletedThisShot)
+                _pendingHookCapture = false;
+                int requestedMsaa = _retryWithNonMsaaRequested ? 1 : 4;
+                string fallbackPath = _retryWithNonMsaaRequested
+                    ? "EditorUpdateFallback_1xMsaaRetry"
+                    : "EditorUpdateFallback";
+
+                ExecuteSynchronizedShotCapture(
+                    requestedMsaa,
+                    usedFallback: true,
+                    usedNonMsaaRetry: _retryWithNonMsaaRequested,
+                    capturePath: fallbackPath,
+                    allowImmediateNonMsaaRetry: !_retryWithNonMsaaRequested);
+
+                if (!_captureCompletedThisShot && _retryWithNonMsaaRequested)
                 {
-                    ReadRenderTextureAndSave(_captureCamera);
+                    ExecuteSynchronizedShotCapture(
+                        requestedMsaa: 1,
+                        usedFallback: true,
+                        usedNonMsaaRetry: true,
+                        capturePath: "EditorUpdateFallback_1xMsaaRetry",
+                        allowImmediateNonMsaaRetry: false);
                 }
 
-                ReleaseCaptureResources();
                 _shotModeApplied = false;
                 _captureArmed = false;
+                _pendingHookCapture = false;
+                _retryWithNonMsaaRequested = false;
                 _currentShotIndex++;
             }
         }
@@ -945,6 +1198,11 @@ namespace Babinski.Unity.Editor
                     {
                         _hairRenderer.SilhouetteMode = false;
                         _hairRenderer.RenderEnabled = false;
+                    }
+
+                    if (_baseHair != null)
+                    {
+                        _baseHair.EnableBaseHair = false;
                     }
 
                     if (_hairTie != null)
@@ -1024,78 +1282,97 @@ namespace Babinski.Unity.Editor
 
         private static void ArmCameraCapture(ShotSpec spec)
         {
-            ReleaseCaptureResources();
+            EnsureCaptureHookAttached();
 
             _activeShotSpec = spec;
             _captureCompletedThisShot = false;
             _captureArmed = true;
+            _pendingHookCapture = true;
+            _retryWithNonMsaaRequested = false;
+            _captureAttemptCount = 0;
             _captureArmedFrame = Time.frameCount;
-
-            // URP の Alpha-to-Coverage（4x MSAA）と Linear 色空間 -> sRGB 出力の双方を厳密に合わせる
-            RenderTextureDescriptor desc = new RenderTextureDescriptor(_options.Width, _options.Height, RenderTextureFormat.ARGB32, 24)
-            {
-                msaaSamples = 4,
-                sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear
-            };
-            int supportedMsaa = SystemInfo.GetRenderTextureSupportedMSAASampleCount(desc);
-            desc.msaaSamples = supportedMsaa >= 4 ? 4 : (supportedMsaa >= 2 ? 2 : 1);
-
-            _captureRt = new RenderTexture(desc)
-            {
-                name = "BabinskiCliCaptureRT"
-            };
-            _captureRt.Create();
-
-            _savedCameraTarget = _captureCamera.targetTexture;
-            _captureCamera.targetTexture = _captureRt;
-
-            RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
-            Camera.onPostRender += OnBuiltInPostRender;
         }
 
-        private static void OnEndCameraRendering(ScriptableRenderContext context, Camera renderedCamera)
+        private static void OnHookLateUpdate()
         {
-            if (!_captureArmed || _captureCompletedThisShot || renderedCamera != _captureCamera)
+            if (!_captureArmed || !_pendingHookCapture || _captureCompletedThisShot || _captureCamera == null)
             {
                 return;
             }
 
-            ReadRenderTextureAndSave(renderedCamera);
+            try
+            {
+                _pendingHookCapture = false;
+                bool isRetry = _retryWithNonMsaaRequested;
+                int requestedMsaa = isRetry ? 1 : 4;
+                string capturePath = isRetry ? "LateUpdateHook_1xMsaaRetry" : "LateUpdateHook";
+
+                ExecuteSynchronizedShotCapture(
+                    requestedMsaa,
+                    usedFallback: false,
+                    usedNonMsaaRetry: isRetry,
+                    capturePath: capturePath,
+                    allowImmediateNonMsaaRetry: false);
+            }
+            catch (Exception ex)
+            {
+                FailJob(exitCode: 1, $"Unhandled exception during LateUpdate capture ({_activeShotSpec.ShotId}): {ex}");
+            }
         }
 
-        private static void OnBuiltInPostRender(Camera renderedCamera)
+        private static void ExecuteSynchronizedShotCapture(
+            int requestedMsaa,
+            bool usedFallback,
+            bool usedNonMsaaRetry,
+            string capturePath,
+            bool allowImmediateNonMsaaRetry)
         {
-            if (!_captureArmed || _captureCompletedThisShot || renderedCamera != _captureCamera)
+            if (_captureCamera == null || _captureCompletedThisShot)
             {
                 return;
             }
 
-            ReadRenderTextureAndSave(renderedCamera);
-        }
-
-        private static void ReadRenderTextureAndSave(Camera cam)
-        {
-            if (_captureRt == null || _captureCompletedThisShot)
-            {
-                return;
-            }
-
-            RenderTexture prevActive = RenderTexture.active;
+            _captureAttemptCount++;
             Texture2D tex = null;
             try
             {
-                RenderTexture.active = _captureRt;
-                tex = new Texture2D(_captureRt.width, _captureRt.height, TextureFormat.RGBA32, mipChain: false);
-                tex.ReadPixels(new Rect(0.0f, 0.0f, _captureRt.width, _captureRt.height), 0, 0, recalculateMipMaps: false);
-                tex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+                tex = CaptureCameraToTexture2D(
+                    _captureCamera,
+                    _options.Width,
+                    _options.Height,
+                    requestedMsaa,
+                    out int actualMsaa);
 
                 Color32[] pixels = tex.GetPixels32();
                 PixelAnalysisResult analysis = AnalyzeCapturedPixels(pixels);
+
+                // 初回の MSAA RT 撮影が flat/blank だった場合のみ、1x 非 MSAA 直描画へ 1 回だけリトライする
+                // （flat/blank 自己検査および FAILED 意味論は一切緩和しない）
+                if (analysis.IsFlatImage && actualMsaa > 1 && !usedNonMsaaRetry && _captureAttemptCount == 1)
+                {
+                    Debug.LogWarning(
+                        $"[Babinski Studio CLI] Shot '{_activeShotSpec.ShotId}' captured flat with {actualMsaa}x MSAA (luma {analysis.MinLuminance:F3}..{analysis.MaxLuminance:F3}). Retrying once with 1x non-MSAA RT.");
+                    _retryWithNonMsaaRequested = true;
+                    if (!allowImmediateNonMsaaRetry)
+                    {
+                        _pendingHookCapture = true;
+                        _captureArmedFrame = Time.frameCount;
+                    }
+
+                    return;
+                }
+
                 ValidateShotPixels(_activeShotSpec.ShotId, _activeShotSpec.IsSilhouette, analysis, out string warning);
+                if (!string.IsNullOrEmpty(warning) && _activeShotSpec.RequiresGpuStrands && _report != null && !_report.IsSrpActive)
+                {
+                    warning += " [Diagnosis: ActiveRenderPipeline is Built-in (GraphicsSettings.currentRenderPipeline is null); BabinskiHair.shader requires URP.]";
+                }
 
                 byte[] pngBytes = tex.EncodeToPNG();
                 string fullPath = Path.GetFullPath(Path.Combine(_options.OutputDirectory, _activeShotSpec.FileName));
                 File.WriteAllBytes(fullPath, pngBytes);
+
+                string bgHex = "#" + ColorUtility.ToHtmlStringRGBA(_captureCamera.backgroundColor);
 
                 _report.Shots.Add(new CapturedShotReport
                 {
@@ -1104,58 +1381,58 @@ namespace Babinski.Unity.Editor
                     FullPath = fullPath,
                     Captured = true,
                     Skipped = false,
-                    Width = _captureRt.width,
-                    Height = _captureRt.height,
+                    Width = tex.width,
+                    Height = tex.height,
                     SimulatedTimeSeconds = (float)_runner.LatestKpi.TotalSimulatedTime,
-                    UsedFallbackRender = _captureUsedFallback,
+                    UsedFallbackRender = usedFallback,
+                    CaptureMsaaSamples = actualMsaa,
+                    UsedNonMsaaRetry = usedNonMsaaRetry,
+                    CapturePath = capturePath,
+                    CameraClearFlags = _captureCamera.clearFlags.ToString(),
+                    CameraBackgroundHex = bgHex,
                     Pixels = analysis,
                     Warning = warning
                 });
 
                 if (string.IsNullOrEmpty(warning))
                 {
-                    Debug.Log($"[Babinski Studio CLI] Captured '{_activeShotSpec.FileName}' -> {fullPath} (luma {analysis.MinLuminance:F2}..{analysis.MaxLuminance:F2}, mean={analysis.MeanLuminance:F2}).");
+                    Debug.Log(
+                        $"[Babinski Studio CLI] Captured '{_activeShotSpec.FileName}' -> {fullPath} " +
+                        $"(path={capturePath}, msaa={actualMsaa}x, luma {analysis.MinLuminance:F2}..{analysis.MaxLuminance:F2}, mean={analysis.MeanLuminance:F2}).");
                 }
                 else
                 {
-                    Debug.LogWarning($"[Babinski Studio CLI] Captured '{_activeShotSpec.FileName}' with warning: {warning}");
+                    Debug.LogWarning(
+                        $"[Babinski Studio CLI] Captured '{_activeShotSpec.FileName}' with warning (path={capturePath}, msaa={actualMsaa}x): {warning}");
                 }
 
                 _captureCompletedThisShot = true;
             }
             finally
             {
-                RenderTexture.active = prevActive;
                 if (tex != null)
                 {
                     UnityEngine.Object.DestroyImmediate(tex);
-                }
-
-                if (cam != null && cam.targetTexture == _captureRt)
-                {
-                    cam.targetTexture = _savedCameraTarget;
                 }
             }
         }
 
         private static void ReleaseCaptureResources()
         {
-            RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
-            Camera.onPostRender -= OnBuiltInPostRender;
+            _captureArmed = false;
+            _pendingHookCapture = false;
+            _retryWithNonMsaaRequested = false;
 
-            if (_captureCamera != null && _captureRt != null && _captureCamera.targetTexture == _captureRt)
+            if (_captureHook != null)
             {
-                _captureCamera.targetTexture = _savedCameraTarget;
-            }
+                _captureHook.OnLateUpdateCallback = null;
+                if (_captureHook.gameObject != null)
+                {
+                    UnityEngine.Object.DestroyImmediate(_captureHook.gameObject);
+                }
 
-            if (_captureRt != null)
-            {
-                _captureRt.Release();
-                UnityEngine.Object.DestroyImmediate(_captureRt);
-                _captureRt = null;
+                _captureHook = null;
             }
-
-            _savedCameraTarget = null;
         }
 
         private static void CompleteJobSuccessOrFail()
@@ -1188,12 +1465,22 @@ namespace Babinski.Unity.Editor
                 failures.Add("Simulation KPI reported non-finite state.");
             }
 
+            int expectedShotCount = StaticShots.Length + MotionShots.Length;
+            if (_report.Shots.Count < expectedShotCount)
+            {
+                failures.Add($"Captured shot count ({_report.Shots.Count}) is less than expected ({expectedShotCount}).");
+            }
+
             for (int i = 0; i < _report.Shots.Count; i++)
             {
                 CapturedShotReport shot = _report.Shots[i];
                 if (shot.Captured && !string.IsNullOrEmpty(shot.Warning))
                 {
                     failures.Add(shot.Warning);
+                }
+                else if (!shot.Captured && !shot.Skipped)
+                {
+                    failures.Add($"Shot '{shot.ShotId}' was neither captured nor skipped.");
                 }
             }
 
@@ -1234,6 +1521,7 @@ namespace Babinski.Unity.Editor
         private static void FailJob(int exitCode, string errorMessage)
         {
             ReleaseCaptureResources();
+            BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
 
             if (_report == null)
             {
@@ -1288,6 +1576,7 @@ namespace Babinski.Unity.Editor
 
         private static void WriteFailureAndExitNow(CaptureCliOptions opts, bool exitOnComplete, int exitCode, string errorMessage)
         {
+            BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
             VerificationCaptureReport report = CreateInitialReport(opts);
             report.Status = "FAILED";
             report.ExitCode = exitCode;
@@ -1309,6 +1598,7 @@ namespace Babinski.Unity.Editor
 
         private static VerificationCaptureReport CreateInitialReport(in CaptureCliOptions opts)
         {
+            string rpLabel = DescribeActiveRenderPipeline(out bool isSrpActive);
             return new VerificationCaptureReport
             {
                 Status = "RUNNING",
@@ -1318,6 +1608,9 @@ namespace Babinski.Unity.Editor
                 GraphicsDeviceName = SystemInfo.graphicsDeviceName,
                 GraphicsDeviceType = SystemInfo.graphicsDeviceType.ToString(),
                 SupportsComputeShaders = SystemInfo.supportsComputeShaders,
+                ActiveRenderPipeline = rpLabel,
+                IsSrpActive = isSrpActive,
+                ColorSpace = QualitySettings.activeColorSpace.ToString(),
                 ScenePath = opts.SceneAssetPath,
                 OutputDirectory = string.IsNullOrWhiteSpace(opts.OutputDirectory) ? string.Empty : Path.GetFullPath(opts.OutputDirectory),
                 MotionPreset = opts.MotionPreset.ToString(),

@@ -1,9 +1,11 @@
+using System;
 using Babinski.Unity.Editor;
 using Babinski.Unity.Harness;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace Babinski.Unity.Tests
 {
@@ -75,6 +77,9 @@ namespace Babinski.Unity.Tests
             Assert.AreEqual(10.0f, parsed.MotionSampleSeconds, 1e-4f);
             Assert.AreEqual(15.0, parsed.TimeoutSeconds, 1e-4);
             Assert.AreEqual(MotionPreset.SuddenTurn90, parsed.MotionPreset);
+
+            CaptureCliOptions undefinedNumericPreset = BabinskiStudioCli.ParseCommandLineArgs(new[] { "-babinskiMotionPreset=999" });
+            Assert.AreEqual(MotionPreset.SuddenTurn90, undefinedNumericPreset.MotionPreset);
         }
 
         [Test]
@@ -165,6 +170,125 @@ namespace Babinski.Unity.Tests
             }
             finally
             {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [Test]
+        public void ResolveCaptureMsaaSamples_AndRenderPipelineDescription_MatchEnvironmentContracts()
+        {
+            Assert.AreEqual(1, BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 1));
+            Assert.AreEqual(1, BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 0));
+            int msaa4 = BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 4);
+            Assert.IsTrue(msaa4 == 1 || msaa4 == 2 || msaa4 == 4, $"Unexpected resolved MSAA sample count: {msaa4}");
+
+            string rpDesc = BabinskiStudioCli.DescribeActiveRenderPipeline(out bool isSrp);
+            Assert.IsNotEmpty(rpDesc);
+            Assert.AreEqual(GraphicsSettings.currentRenderPipeline != null, isSrp);
+        }
+
+        [Test]
+        public void CaptureCameraToTexture2D_ValidatesArguments()
+        {
+            Assert.Throws<ArgumentNullException>(() =>
+                BabinskiStudioCli.CaptureCameraToTexture2D(null, 128, 72, requestedMsaa: 1, out _));
+
+            GameObject camGo = new GameObject("BabinskiArgCheckCam");
+            try
+            {
+                Camera cam = camGo.AddComponent<Camera>();
+                Assert.Throws<ArgumentOutOfRangeException>(() =>
+                    BabinskiStudioCli.CaptureCameraToTexture2D(cam, 0, 72, requestedMsaa: 1, out _));
+                Assert.Throws<ArgumentOutOfRangeException>(() =>
+                    BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, -1, requestedMsaa: 1, out _));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camGo);
+            }
+        }
+
+        [Test]
+        public void CaptureCameraToTexture2D_MsaaAndNonMsaaBlit_CapturesWhiteClearAndBlackGeometryWithoutFlatBlack()
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+            {
+                Assert.Ignore("GraphicsDeviceType.Null (-nographics) cannot render to RenderTexture.");
+                return;
+            }
+
+            GameObject camGo = null;
+            GameObject quadGo = null;
+            Material blackMat = null;
+            Texture2D tex4x = null;
+            Texture2D tex1x = null;
+            RenderTexture prevActive = RenderTexture.active;
+
+            try
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+                camGo = new GameObject("BabinskiCaptureTestCamera");
+                Camera cam = camGo.AddComponent<Camera>();
+                cam.transform.position = Vector3.zero;
+                cam.transform.rotation = Quaternion.identity;
+                cam.fieldOfView = 60.0f;
+                cam.nearClipPlane = 0.1f;
+                cam.farClipPlane = 20.0f;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = Color.white;
+                cam.allowMSAA = true;
+
+                quadGo = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                quadGo.transform.position = new Vector3(0.0f, 0.0f, 2.0f);
+                quadGo.transform.localScale = new Vector3(1.5f, 1.5f, 1.0f);
+
+                Shader shader = Shader.Find("Sprites/Default");
+                if (shader == null) shader = Shader.Find("Hidden/Internal-Colored");
+                if (shader == null) shader = Shader.Find("Universal Render Pipeline/Unlit");
+                Assert.IsNotNull(shader, "A built-in/URP compatible unlit shader must exist for capture verification.");
+
+                blackMat = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                if (blackMat.HasProperty("_Color")) blackMat.SetColor("_Color", Color.black);
+                if (blackMat.HasProperty("_BaseColor")) blackMat.SetColor("_BaseColor", Color.black);
+                quadGo.GetComponent<Renderer>().sharedMaterial = blackMat;
+
+                // 1. 4x MSAA 要求（Camera.Render 完了後の Resolve + 非 MSAA Blit 経由読み戻し）
+                tex4x = BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, 72, requestedMsaa: 4, out int actual4x);
+                Assert.IsNotNull(tex4x);
+                Assert.AreEqual(128, tex4x.width);
+                Assert.AreEqual(72, tex4x.height);
+                Assert.IsNull(cam.targetTexture, "Camera.targetTexture must be restored after capture.");
+                Assert.IsTrue(cam.allowMSAA, "Camera.allowMSAA must be restored after capture.");
+                Assert.AreEqual(prevActive, RenderTexture.active, "RenderTexture.active must be restored after capture.");
+
+                PixelAnalysisResult analysis4x = BabinskiStudioCli.AnalyzeCapturedPixels(tex4x.GetPixels32());
+                Assert.IsFalse(analysis4x.IsFlatImage, $"4x MSAA ({actual4x}x) capture must not be flat/blank (luma {analysis4x.MinLuminance:F3}..{analysis4x.MaxLuminance:F3}).");
+                Assert.Greater(analysis4x.MaxLuminance, 0.90f, "White clear background must read back bright (not black 0.0).");
+                Assert.Greater(analysis4x.BrightPixelRatio, 0.30f, $"Expected white background ratio > 30%, got {analysis4x.BrightPixelRatio:P2}.");
+                Assert.Greater(analysis4x.DarkPixelRatio, 0.05f, $"Expected black quad foreground ratio > 5%, got {analysis4x.DarkPixelRatio:P2}.");
+
+                // 2. 1x 非 MSAA 直描画（リトライ経路と同一）
+                tex1x = BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, 72, requestedMsaa: 1, out int actual1x);
+                Assert.IsNotNull(tex1x);
+                Assert.AreEqual(1, actual1x);
+                Assert.IsNull(cam.targetTexture);
+                Assert.IsTrue(cam.allowMSAA);
+                Assert.AreEqual(prevActive, RenderTexture.active);
+
+                PixelAnalysisResult analysis1x = BabinskiStudioCli.AnalyzeCapturedPixels(tex1x.GetPixels32());
+                Assert.IsFalse(analysis1x.IsFlatImage, $"1x non-MSAA capture must not be flat/blank (luma {analysis1x.MinLuminance:F3}..{analysis1x.MaxLuminance:F3}).");
+                Assert.Greater(analysis1x.MaxLuminance, 0.90f, "White clear background must read back bright in 1x non-MSAA path.");
+                Assert.Greater(analysis1x.BrightPixelRatio, 0.30f);
+                Assert.Greater(analysis1x.DarkPixelRatio, 0.05f);
+            }
+            finally
+            {
+                if (tex4x != null) UnityEngine.Object.DestroyImmediate(tex4x);
+                if (tex1x != null) UnityEngine.Object.DestroyImmediate(tex1x);
+                if (blackMat != null) UnityEngine.Object.DestroyImmediate(blackMat);
+                if (quadGo != null) UnityEngine.Object.DestroyImmediate(quadGo);
+                if (camGo != null) UnityEngine.Object.DestroyImmediate(camGo);
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             }
         }
