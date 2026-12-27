@@ -193,8 +193,8 @@ namespace Babinski.Physics.Character
                 return report;
             }
 
-            // 逆に 0.01 倍縮小されたケース（cm->m 二重変換など: 身長 0.0108 - 0.0234 m 付近）
-            if (metrics.HeightMeters >= MinHeightMeters * 0.008f && metrics.HeightMeters <= MaxHeightMeters * 0.012f)
+            // 逆に 0.01 倍縮小されたケース（cm->m 二重変換: 100 倍補正で確実に [MinHeightMeters, MaxHeightMeters] へ収まる厳密レンジ）
+            if (metrics.HeightMeters >= MinHeightMeters * 0.01f && metrics.HeightMeters <= MaxHeightMeters * 0.01f)
             {
                 report.ErrorKind = SiScaleErrorKind.TooSmall;
                 report.SuggestedScaleFactor = 100.0f;
