@@ -104,6 +104,14 @@ namespace Babinski.Unity.Character
             _simulationRunner = runner;
         }
 
+        /// <summary>
+        /// 標準テスト動作ドライバ参照を明示的に設定またはクリアする。
+        /// </summary>
+        public void SetHumanoidMotionDriver(HumanoidStandardMotionDriver humanoidMotionDriver)
+        {
+            _humanoidMotionDriver = humanoidMotionDriver;
+        }
+
         public void Configure(
             Hs2CharacterRigBinding rigBinding,
             HumanoidStandardMotionDriver humanoidMotionDriver = null,
@@ -114,7 +122,13 @@ namespace Babinski.Unity.Character
         {
             bool rigChanged = rigBinding != _rigBinding;
             _rigBinding = rigBinding;
-            _humanoidMotionDriver = humanoidMotionDriver;
+
+            // M5: 省略可能引数が null の場合は Awake / Inspector で解決済みの既存参照を保持する
+            if (humanoidMotionDriver != null)
+            {
+                _humanoidMotionDriver = humanoidMotionDriver;
+            }
+
             if (targetCamera != null)
             {
                 _targetCamera = targetCamera;
@@ -142,6 +156,8 @@ namespace Babinski.Unity.Character
             if (rigChanged)
             {
                 _hasCapturedRestPose = false;
+                _leftEyeBone = null;
+                _rightEyeBone = null;
             }
 
             ResolveEyeBones();
@@ -184,6 +200,12 @@ namespace Babinski.Unity.Character
             if (!_hasCapturedRestPose)
             {
                 ResolveEyeBones();
+            }
+
+            // M4: rest 姿勢の取得に失敗したまま identity ベースで首・頭ボーンへ書き込まない
+            if (!_hasCapturedRestPose)
+            {
+                return;
             }
 
             float effectiveWeight = ComputeEffectiveWeight();
@@ -369,8 +391,8 @@ namespace Babinski.Unity.Character
                 _rigBinding.HeadBone.localRotation = baseHead * ToUnityQuat(output.HeadLocalDelta);
             }
 
-            // effectiveWeight == 0（抑止時）は目ボーンへ書き込まず外部駆動／現在姿勢を保護する。
-            // 有効時も外部駆動時は現在姿勢をベースに合成し、外部の目アニメーションを潰さない。
+            // effectiveWeight == 0（抑止時）は外部駆動がある場合は目ボーンへ書き込まず保護し、
+            // 外部駆動がない場合のみ rest 姿勢へ戻して前回 IK 回転の残留を防ぐ。
             if (applyEyeRotation)
             {
                 if (_leftEyeBone != null)
@@ -385,6 +407,11 @@ namespace Babinski.Unity.Character
                     _rightEyeBone.localRotation = baseRightEye * ToUnityQuat(output.RightEyeLocalDelta);
                 }
             }
+            else if (!basePoseDrivenExternally)
+            {
+                if (_leftEyeBone != null) _leftEyeBone.localRotation = _restLeftEyeLocalRot;
+                if (_rightEyeBone != null) _rightEyeBone.localRotation = _restRightEyeLocalRot;
+            }
         }
 
         private bool IsBasePoseDrivenExternally()
@@ -392,6 +419,7 @@ namespace Babinski.Unity.Character
             bool hasMotionDriver = _humanoidMotionDriver != null && _humanoidMotionDriver.enabled;
             bool hasAnimatorController = _rigBinding != null &&
                                          _rigBinding.TargetAnimator != null &&
+                                         _rigBinding.TargetAnimator.isActiveAndEnabled &&
                                          _rigBinding.TargetAnimator.runtimeAnimatorController != null;
             return hasMotionDriver || hasAnimatorController;
         }
@@ -403,19 +431,24 @@ namespace Babinski.Unity.Character
                 return;
             }
 
-            if (_rigBinding == null || _rigBinding.TargetAnimator == null || !_rigBinding.TargetAnimator.isHuman)
+            if (_rigBinding == null || (_rigBinding.NeckBone == null && _rigBinding.HeadBone == null))
             {
                 return;
             }
 
+            // M4: 首・頭の rest 回転は Humanoid 目ボーン解決とは独立して確実に記録する
             if (_rigBinding.NeckBone != null) _restNeckLocalRot = _rigBinding.NeckBone.localRotation;
             if (_rigBinding.HeadBone != null) _restHeadLocalRot = _rigBinding.HeadBone.localRotation;
 
-            _leftEyeBone = _rigBinding.TargetAnimator.GetBoneTransform(HumanBodyBones.LeftEye);
-            _rightEyeBone = _rigBinding.TargetAnimator.GetBoneTransform(HumanBodyBones.RightEye);
+            if (_rigBinding.TargetAnimator != null && _rigBinding.TargetAnimator.isHuman)
+            {
+                _leftEyeBone = _rigBinding.TargetAnimator.GetBoneTransform(HumanBodyBones.LeftEye);
+                _rightEyeBone = _rigBinding.TargetAnimator.GetBoneTransform(HumanBodyBones.RightEye);
 
-            if (_leftEyeBone != null) _restLeftEyeLocalRot = _leftEyeBone.localRotation;
-            if (_rightEyeBone != null) _restRightEyeLocalRot = _rightEyeBone.localRotation;
+                if (_leftEyeBone != null) _restLeftEyeLocalRot = _leftEyeBone.localRotation;
+                if (_rightEyeBone != null) _restRightEyeLocalRot = _rightEyeBone.localRotation;
+            }
+
             _hasCapturedRestPose = true;
         }
 
