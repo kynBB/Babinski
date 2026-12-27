@@ -263,11 +263,12 @@ namespace Babinski.Physics.Character
             while (generated < count && attempt < count * 8)
             {
                 uint h = Hash((uint)attempt ^ seedSalt);
-                float u = (attempt + 0.5f) / (count * 1.45f);
+                // u が 1.0 を超えても frac で頭頂〜後頭部うなじ帯を巡回させ、y < -0.48 への張り付き打ち切りを防ぐ
+                float u = math.frac((attempt + 0.5f) / (count * 1.45f));
                 attempt++;
 
-                // 半球上部〜後頭部うなじまでをカバーする Fibonacci 球面サンプリング
-                float y = math.clamp(1.0f - u * 1.58f, -0.58f, 0.995f);
+                // 半球上部〜後頭部うなじ（-0.46 <= y <= 0.995）をカバーする Fibonacci 球面サンプリング
+                float y = math.clamp(1.0f - u * 1.46f, -0.46f, 0.995f);
                 float ringR = math.sqrt(math.max(0.0f, 1.0f - y * y));
                 float theta = attempt * goldenAngle + (HashToUnitFloat(h) - 0.5f) * 0.12f;
                 float x = math.sin(theta) * ringR;

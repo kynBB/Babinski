@@ -117,7 +117,8 @@ namespace Babinski.Physics.Tests
             Assert.GreaterOrEqual(cluster.Count, 2);
 
             float initialY = cluster.AnchorWorldPos.y;
-            float3 gentleLiftGoal = tie.Position + new float3(0.14f, -0.14f, 0.14f);
+            // initialY (~1.315 m) より +8.5 cm 高い y = 1.40 m へ持ち上げ目標を設定し、アサート (+5 cm) との幾何整合を確保
+            float3 gentleLiftGoal = tie.Position + new float3(0.14f, -0.10f, 0.14f);
             float maxLengthError = 0.0f;
 
             // 1. 届く範囲へ滑らかに持ち上げる -> 全スロット保持したまま持ち上がり、1 本もすり抜けない

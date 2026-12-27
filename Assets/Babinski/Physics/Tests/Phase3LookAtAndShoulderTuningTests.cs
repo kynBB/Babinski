@@ -63,21 +63,23 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(math.all(math.isfinite(nanSafe.LeftEyeLocalDelta.value)));
             Assert.IsTrue(math.all(math.isfinite(nanSafe.RightEyeLocalDelta.value)));
 
-            // 4. M2: クランプ境界付近へ十分到達させた上で、真後ろ（±180°境界）を小刻みに連続スイープしてもフリップしないこと
+            // 4. M2: EyeLeadWeight（0.95 -> 定常合計 98.7°）を踏まえた実効クランプ境界付近へ十分到達させた上で、
+            //    真後ろ（±180°境界）を小刻みに連続スイープしてもフリップしないこと
             float maxCombinedYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees + cfg.MaxEyeYawDegrees;
             float maxHeadNeckYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees;
+            float expectedMaxTotalYaw = maxHeadNeckYaw + math.min(cfg.MaxEyeYawDegrees, (maxCombinedYaw - maxHeadNeckYaw) * cfg.EyeLeadWeight);
             LookAtIkState rearState = LookAtIkState.Zero;
 
-            // +95° -> +175° へ 90 フレームかけて連続到達させ、クランプ境界付近に張り付かせる
-            for (int f = 0; f < 90; f++)
+            // +95° -> +175° へ 120 フレーム（2.0 s）かけて連続到達させ、実効クランプ境界付近に張り付かせる
+            for (int f = 0; f < 120; f++)
             {
-                float azDeg = math.lerp(95.0f, 175.0f, (float)f / 89.0f);
+                float azDeg = math.lerp(95.0f, 175.0f, (float)f / 119.0f);
                 LookAtIkSolver.Step(ref rearState, DirectionFromAzimuthDeg(azDeg), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
             }
 
             float totalBeforeRearCross = rearState.NeckYawDeg + rearState.HeadYawDeg + rearState.EyeYawDeg;
             float headNeckBeforeRearCross = rearState.NeckYawDeg + rearState.HeadYawDeg;
-            Assert.GreaterOrEqual(totalBeforeRearCross, maxCombinedYaw - 2.0f, "State must reach right combined yaw clamp boundary before crossing ±180 deg.");
+            Assert.GreaterOrEqual(totalBeforeRearCross, expectedMaxTotalYaw - 1.5f, $"State must reach right combined yaw clamp boundary (expected >= {expectedMaxTotalYaw - 1.5f:F2}, actual={totalBeforeRearCross:F2}).");
             Assert.GreaterOrEqual(headNeckBeforeRearCross, maxHeadNeckYaw - 2.0f, "Head+Neck must reach right clamp boundary before crossing ±180 deg.");
 
             float[] rearSweepAzimuths = { 175.0f, 177.0f, 179.0f, 179.5f, -179.5f, -179.0f, -177.0f, -175.0f };
@@ -91,7 +93,7 @@ namespace Babinski.Physics.Tests
                     float currTotalYaw = stepOut.NeckYawDeg + stepOut.HeadYawDeg + stepOut.EyeYawDeg;
                     Assert.GreaterOrEqual(
                         currTotalYaw,
-                        maxCombinedYaw - 3.0f,
+                        expectedMaxTotalYaw - 2.5f,
                         $"Crossing ±180 deg at azimuth={rearSweepAzimuths[s]} flipped gaze yaw from right clamp (total={currTotalYaw:F2}).");
                     Assert.Less(
                         math.abs(currTotalYaw - prevSweepTotalYaw),

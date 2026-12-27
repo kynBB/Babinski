@@ -169,9 +169,10 @@ namespace Babinski.Physics.Tests
             SolverConfig config = SolverConfig.Default;
             float dt = config.FixedSubstepDt;
 
-            // 水平テーブル状の広い楕円球 SDF の上に自由垂下ロッドを載せる
+            // 移動量 0.08 m に対して表面傾斜が実質ゼロ（< 0.2°）となる広い水平テーブル状 SDF の上に載せ、
+            // 摩擦ゼロ対照が曲率斜面で滑らない純粋な横摩擦テストにする
             float3 baseCenter = new float3(0.08f, 1.24f, 0.0f);
-            float3 radii = new float3(0.25f, 0.06f, 0.25f);
+            float3 radii = new float3(0.60f, 0.06f, 1.50f);
             TieFrame tie = new TieFrame(new float3(0.0f, 1.38f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
@@ -308,20 +309,32 @@ namespace Babinski.Physics.Tests
             // 重力下で一度静定させる
             solver.StepSubsteps((int)math.round(0.6f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
 
-            // 1. 届く範囲へ優しく引っ張る -> 保持限界（1.5 N）未満なので掴み続け、ターゲット付近へ追従
+            // 1. 届く範囲へ滑らかに（0.4 s かけて）優しく引っ張る -> 初撃のワープ張力ショックを起こさず保持限界（1.5 N）未満で追従
+            float3 tipStart = solver.State.Positions[tipIdx];
             float3 gentleTarget = tie.Position + new float3(0.18f, -0.22f, 0.20f);
-            Stage2Input gentleGrab = Stage2Input.Empty;
-            gentleGrab.SetGrabPin(0, new GrabPinInput
-            {
-                RodIndex = 0,
-                NodeIndex = tipNode,
-                TargetWorldPos = gentleTarget,
-                Compliance = 5.0e-3f,
-                MaxTensionNewtons = 1.5f,
-                Active = true
-            });
+            int gentleSteps = (int)math.round(0.4f / dt);
+            float3 prevTarget = tipStart;
 
-            solver.StepSubsteps((int)math.round(0.4f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, gentleGrab);
+            for (int k = 1; k <= gentleSteps; k++)
+            {
+                float frac = (float)k / gentleSteps;
+                float3 currTarget = math.lerp(tipStart, gentleTarget, frac);
+                Stage2Input gentleGrab = Stage2Input.Empty;
+                gentleGrab.SetGrabPin(0, new GrabPinInput
+                {
+                    RodIndex = 0,
+                    NodeIndex = tipNode,
+                    PrevTargetWorldPos = prevTarget,
+                    TargetWorldPos = currTarget,
+                    InterpolateTarget = true,
+                    Compliance = 5.0e-3f,
+                    MaxTensionNewtons = 1.5f,
+                    Active = true
+                });
+
+                solver.StepSubsteps(1, dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, gentleGrab);
+                prevTarget = currTarget;
+            }
 
             Assert.AreEqual(0, solver.State.GrabPinSlipped[0], "Gentle grab within reach must not slip.");
             Assert.Greater(solver.State.GrabPinTensionsNewtons[0], 0.0f);
@@ -974,10 +987,25 @@ namespace Babinski.Physics.Tests
             int midNode = profile.SegmentsPerRod / 2;
             float3 bundleBefore = ComputeBundleCentroid(solver.State, midNode);
 
+            // 最左ロッド外表面から 5 mm だけ浅く掠める初期接触へ配置し、+X 方向押し返しでなく +Z 接線引きずりを純粋計測する
+            int leftNodeIdx = solver.State.GetNodeIndex(0, midNode);
+            float leftSurfaceX = float.PositiveInfinity;
+            for (int r = 0; r < solver.State.RodCount; r++)
+            {
+                int idx = solver.State.GetNodeIndex(r, midNode);
+                float surfX = solver.State.Positions[idx].x - solver.State.CollisionRadii[idx];
+                if (surfX < leftSurfaceX)
+                {
+                    leftSurfaceX = surfX;
+                    leftNodeIdx = idx;
+                }
+            }
+
+            float3 leftPos = solver.State.Positions[leftNodeIdx];
             const float sphereRadius = 0.045f;
-            float contactOffsetX = sphereRadius + 0.006f;
-            float3 startCenter = bundleBefore + new float3(-contactOffsetX, 0.0f, 0.0f);
-            float3 endCenter = bundleBefore + new float3(-contactOffsetX, 0.0f, 0.06f);
+            const float grazingOverlapMeters = 0.005f;
+            float3 startCenter = new float3(leftSurfaceX - sphereRadius + grazingOverlapMeters, leftPos.y, leftPos.z);
+            float3 endCenter = startCenter + new float3(0.0f, 0.0f, 0.06f);
 
             int sweepSteps = (int)math.round(0.20f / dt);
             float3 prevCenter = startCenter;
