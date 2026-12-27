@@ -86,6 +86,7 @@ namespace Babinski.Physics.Diagnostics
     {
         private const float MinCorrelationForFit = 0.40f;
         private const float MinAmplitudeFloorMeters = 1.0e-6f;
+        private const float DefaultMaxLagSeconds = 0.40f;
 
         /// <summary>
         /// キモグラフ・スナップショットから波動伝播速度・伝播遅延・毛先減衰時間・基本周期を解析する。
@@ -98,7 +99,7 @@ namespace Babinski.Physics.Diagnostics
             KymographSnapshot snapshot,
             int rootArcIndex = -1,
             float onsetThresholdFraction = 0.15f,
-            float maxLagSeconds = 0.40f)
+            float maxLagSeconds = DefaultMaxLagSeconds)
         {
             KymographWaveAnalysis result = new KymographWaveAnalysis
             {
@@ -121,6 +122,10 @@ namespace Babinski.Physics.Diagnostics
             {
                 return result;
             }
+
+            float safeMaxLag = (math.isfinite(maxLagSeconds) && maxLagSeconds >= 0.0f)
+                ? maxLagSeconds
+                : DefaultMaxLagSeconds;
 
             int timeCount = snapshot.TimeCount;
             int arcCount = snapshot.ArcSampleCount;
@@ -171,7 +176,7 @@ namespace Babinski.Physics.Diagnostics
                 dt,
                 onsetThresholdFraction);
 
-            float tipLag = EstimateSubsampleCrossCorrelationLagSeconds(rootSeries, tipSeries, dt, maxLagSeconds, out float tipCorr);
+            float tipLag = EstimateSubsampleCrossCorrelationLagSeconds(rootSeries, tipSeries, dt, safeMaxLag, out float tipCorr);
             result.CrossCorrelationDelaySeconds = tipCorr >= MinCorrelationForFit ? tipLag : float.NaN;
 
             // 全弧長スライス（resolvedRootIndex..tipIndex）で相互相関到達時刻を計測し、
@@ -201,7 +206,7 @@ namespace Babinski.Physics.Diagnostics
                 else
                 {
                     float[] slice = snapshot.ExtractArcTimeSeries(a);
-                    lagSec = EstimateSubsampleCrossCorrelationLagSeconds(rootSeries, slice, dt, maxLagSeconds, out corr);
+                    lagSec = EstimateSubsampleCrossCorrelationLagSeconds(rootSeries, slice, dt, safeMaxLag, out corr);
                 }
 
                 if (math.isfinite(lagSec) && corr >= MinCorrelationForFit)
@@ -382,7 +387,8 @@ namespace Babinski.Physics.Diagnostics
             }
 
             int n = rootSignal.Length;
-            int maxLagSamples = math.clamp((int)math.round(math.max(0.0f, maxLagSeconds) / sampleDt), 0, n - 2);
+            double maxLagRaw = math.isfinite(maxLagSeconds) ? math.max(0.0, (double)maxLagSeconds) / sampleDt : 0.0;
+            int maxLagSamples = maxLagRaw >= (n - 2) ? (n - 2) : math.clamp((int)math.round(maxLagRaw), 0, n - 2);
             double[] corrs = new double[maxLagSamples + 1];
 
             double bestCorr = double.NegativeInfinity;

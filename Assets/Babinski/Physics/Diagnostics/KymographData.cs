@@ -394,7 +394,7 @@ namespace Babinski.Physics.Diagnostics
 
         /// <summary>
         /// 現在の <see cref="PonytailState"/> から弧長に沿った横変位プロファイルを抽出し、Zero-GC で 1 フレーム記録する。
-        /// 非有限値・時間逆行・範囲外ロッド指定・非リング満杯時はバッファを汚染せず false を返す。
+        /// 非有限値・時刻の非単調（同一または逆行）・範囲外ロッド指定・非リング満杯時はバッファを汚染せず false を返す。
         /// </summary>
         public bool RecordSample(PonytailState state, in TieFrame tieFrame, float simTimeSeconds)
         {
@@ -403,7 +403,7 @@ namespace Babinski.Physics.Diagnostics
                 return false;
             }
 
-            if (!math.isfinite(simTimeSeconds) || (_count > 0 && simTimeSeconds < _lastTimestamp))
+            if (!math.isfinite(simTimeSeconds) || (_count > 0 && simTimeSeconds <= _lastTimestamp))
             {
                 return false;
             }
@@ -506,7 +506,7 @@ namespace Babinski.Physics.Diagnostics
                 return false;
             }
 
-            if (!math.isfinite(simTimeSeconds) || (_count > 0 && simTimeSeconds < _lastTimestamp))
+            if (!math.isfinite(simTimeSeconds) || (_count > 0 && simTimeSeconds <= _lastTimestamp))
             {
                 return false;
             }

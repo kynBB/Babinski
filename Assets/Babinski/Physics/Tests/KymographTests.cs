@@ -66,9 +66,10 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(0.00f, fixedSnap.Timestamps[0], 1e-6f);
             Assert.AreEqual(0.07f, fixedSnap.Timestamps[7], 1e-6f);
 
-            // 3. NaN・時間逆行・非正長・範囲外ロッド指定を拒否し、記録済みデータを汚染しないこと
+            // 3. NaN・重複時刻・時間逆行・非正長・範囲外ロッド指定を拒否し、記録済みデータを汚染しないこと
             float[] nanRow = { 0.0f, float.NaN, 0.0f, 0.0f, 0.0f };
             Assert.IsFalse(ringRecorder.RecordRawProfile(nanRow, 0.40f, 0.12f));
+            Assert.IsFalse(ringRecorder.RecordRawProfile(row, 0.40f, 0.11f)); // 同一時刻
             Assert.IsFalse(ringRecorder.RecordRawProfile(row, 0.40f, 0.05f)); // 時間逆行
             Assert.IsFalse(ringRecorder.RecordRawProfile(row, 0.0f, 0.12f));  // 非正長
             Assert.IsFalse(ringRecorder.RecordRawProfile(row, 0.40f, float.NaN));
@@ -270,12 +271,13 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
-        public void KymographAnalyzer_CompareKymographs_MatchesAcrossDifferentRatesAndDetectsShiftAndFlip()
+        public void KymographAnalyzer_CompareKymographs_MatchesAcrossDifferentRatesAndDetectsShiftFlipAndNoOverlap()
         {
-            KymographSnapshot ref240 = BuildTravelingWaveSnapshot(sampleRateHz: 240, arcSamples: 25, waveSpeed: 4.5f, sign: 1.0f, timeShift: 0.0f);
-            KymographSnapshot sim120Same = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 4.5f, sign: 1.0f, timeShift: 0.0f);
-            KymographSnapshot sim120Flipped = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 4.5f, sign: -1.0f, timeShift: 0.0f);
-            KymographSnapshot sim120Delayed = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 3.0f, sign: 1.0f, timeShift: 0.04f);
+            KymographSnapshot ref240 = BuildTravelingWaveSnapshot(sampleRateHz: 240, arcSamples: 25, waveSpeed: 4.5f, sign: 1.0f, timeShift: 0.0f, startTime: 0.0f);
+            KymographSnapshot sim120Same = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 4.5f, sign: 1.0f, timeShift: 0.0f, startTime: 0.0f);
+            KymographSnapshot sim120Flipped = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 4.5f, sign: -1.0f, timeShift: 0.0f, startTime: 0.0f);
+            KymographSnapshot sim120Delayed = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 3.0f, sign: 1.0f, timeShift: 0.04f, startTime: 0.0f);
+            KymographSnapshot disjointWindow = BuildTravelingWaveSnapshot(sampleRateHz: 120, arcSamples: 17, waveSpeed: 4.5f, sign: 1.0f, timeShift: 0.0f, startTime: 2.0f);
 
             // 1. 異なるフレームレート（240Hz vs 120Hz）・異なる弧長分割（25 vs 17）の同一波動は高精度一致
             KymographComparisonResult sameRes = KymographAnalyzer.Compare(sim120Same, ref240);
@@ -297,6 +299,12 @@ namespace Babinski.Physics.Tests
             Assert.Greater(delayedRes.RmsDisplacementErrorMeters, sameRes.RmsDisplacementErrorMeters * 5.0f);
             Assert.Less(delayedRes.NormalizedCorrelation, 0.85f);
             Assert.Less(delayedRes.WaveSpeedDiffMetersPerSec, -1.0f);
+
+            // 4. 時間重複がない 2 スナップショットの比較は IsValid=false かつ NaN を返すこと
+            KymographComparisonResult disjointRes = KymographAnalyzer.Compare(disjointWindow, ref240);
+            Assert.IsFalse(disjointRes.IsValid);
+            Assert.IsTrue(math.isnan(disjointRes.RmsDisplacementErrorMeters));
+            Assert.IsTrue(math.isnan(disjointRes.NormalizedCorrelation));
         }
 
         [Test]
@@ -392,7 +400,7 @@ namespace Babinski.Physics.Tests
             Assert.Throws<ArgumentException>(() =>
                 KymographHeatmapGenerator.RenderRgba32Into(snap, topDownOpts, new byte[reuseBuf.Length - 1], out _, out _, out _));
 
-            // PPM (P6) エンコードのヘッダと全 RGB バイト完全一致
+            // PPM (P6) エンコードのヘッダと全 RGB バイト完全一致、および不正サイズ拒否
             byte[] ppm = KymographHeatmapGenerator.EncodePpmP6(topDownImg.Rgba32Pixels, topDownImg.Width, topDownImg.Height);
             byte[] expectedHeader = Encoding.ASCII.GetBytes("P6\n16 8\n255\n");
             Assert.AreEqual(expectedHeader.Length + 16 * 8 * 3, ppm.Length);
@@ -409,6 +417,9 @@ namespace Babinski.Physics.Tests
                 Assert.AreEqual(topDownImg.Rgba32Pixels[rgbaBase + 1], ppm[ppmBase + 1]);
                 Assert.AreEqual(topDownImg.Rgba32Pixels[rgbaBase + 2], ppm[ppmBase + 2]);
             }
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => KymographHeatmapGenerator.EncodePpmP6(topDownImg.Rgba32Pixels, 0, 8));
+            Assert.Throws<ArgumentException>(() => KymographHeatmapGenerator.EncodePpmP6(new byte[10], 16, 8));
         }
 
         [Test]
@@ -507,7 +518,8 @@ namespace Babinski.Physics.Tests
             int arcSamples,
             float waveSpeed,
             float sign,
-            float timeShift)
+            float timeShift,
+            float startTime)
         {
             const float lengthMeters = 0.40f;
             const float durationSeconds = 0.60f;
@@ -524,11 +536,12 @@ namespace Babinski.Physics.Tests
 
             for (int ti = 0; ti < timeSteps; ti++)
             {
-                float t = ti * dt;
+                float t = startTime + ti * dt;
+                float localT = ti * dt;
                 for (int a = 0; a < arcSamples; a++)
                 {
                     float s = ((float)a / (arcSamples - 1)) * lengthMeters;
-                    float arg = (t - 0.12f - timeShift - s / waveSpeed) / 0.028f;
+                    float arg = (localT - 0.12f - timeShift - s / waveSpeed) / 0.028f;
                     row[a] = sign * 0.04f * math.exp(-0.5f * arg * arg);
                 }
 

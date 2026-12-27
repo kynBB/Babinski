@@ -276,8 +276,15 @@ namespace Babinski.Physics.Diagnostics
                 throw new ArgumentOutOfRangeException(width <= 0 ? nameof(width) : nameof(height), "Image dimensions must be positive.");
             }
 
-            int pixelCount = width * height;
-            int requiredRgba = pixelCount * 4;
+            long pixelCountLong = (long)width * height;
+            long requiredRgbaLong = pixelCountLong * 4L;
+            if (pixelCountLong <= 0 || requiredRgbaLong > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(width), "Image dimensions exceed supported buffer size.");
+            }
+
+            int pixelCount = (int)pixelCountLong;
+            int requiredRgba = (int)requiredRgbaLong;
             if (rgba32Pixels == null || rgba32Pixels.Length < requiredRgba)
             {
                 throw new ArgumentException($"rgba32Pixels length must be at least {requiredRgba} bytes.", nameof(rgba32Pixels));
@@ -285,7 +292,13 @@ namespace Babinski.Physics.Diagnostics
 
             string headerText = string.Format(CultureInfo.InvariantCulture, "P6\n{0} {1}\n255\n", width, height);
             byte[] headerBytes = Encoding.ASCII.GetBytes(headerText);
-            byte[] output = new byte[headerBytes.Length + pixelCount * 3];
+            long totalOutputLong = headerBytes.Length + pixelCountLong * 3L;
+            if (totalOutputLong > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(width), "Encoded PPM size exceeds supported buffer size.");
+            }
+
+            byte[] output = new byte[(int)totalOutputLong];
             Buffer.BlockCopy(headerBytes, 0, output, 0, headerBytes.Length);
 
             int dst = headerBytes.Length;
