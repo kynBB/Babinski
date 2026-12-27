@@ -141,7 +141,7 @@ namespace Babinski.Unity.UI
                 float dt = math.clamp(Time.unscaledDeltaTime, 0.0f, 0.1f);
                 float alpha = 1.0f - math.exp(-_dampingSpeed * dt);
                 _smoothedTarget = Vector3.Lerp(_smoothedTarget, _targetPosition, alpha);
-                _smoothedYaw = math.lerp(_smoothedYaw, _yawDegrees, alpha);
+                _smoothedYaw += Mathf.DeltaAngle(_smoothedYaw, _yawDegrees) * alpha;
                 _smoothedPitch = math.lerp(_smoothedPitch, _pitchDegrees, alpha);
                 _smoothedDistance = math.lerp(_smoothedDistance, _distanceMeters, alpha);
             }

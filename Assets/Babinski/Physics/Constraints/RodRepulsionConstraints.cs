@@ -40,18 +40,12 @@ namespace Babinski.Physics.Constraints
                 state.SpatialHashHeads[b] = -1;
             }
 
-            // 全自由粒子を空間ハッシュへ登録
+            // 固定粒子（InvMass == 0）を含む全粒子を空間ハッシュへ登録し、自由粒子と他ロッド固定粒子間の反発を成立させる
             for (int r = 0; r < state.RodCount; r++)
             {
-                for (int i = 1; i < state.NodesPerRod; i++)
+                for (int i = 0; i < state.NodesPerRod; i++)
                 {
                     int nodeIdx = state.GetNodeIndex(r, i);
-                    if (state.InvMasses[nodeIdx] <= 0.0f)
-                    {
-                        state.SpatialHashNext[nodeIdx] = -1;
-                        continue;
-                    }
-
                     int3 cell = (int3)math.floor(state.Positions[nodeIdx] * invCellSize);
                     state.SpatialHashCellCoords[nodeIdx] = cell;
                     int bucket = HashCell(cell);
@@ -65,18 +59,14 @@ namespace Babinski.Physics.Constraints
             float relax = math.clamp(relaxation, 0.05f, 1.0f);
             int nodesPerRod = state.NodesPerRod;
 
-            // 各自由粒子 A に対し 27 近傍セルを探索し、rodB > rodA のペアのみ 1 回ずつ処理
+            // 全粒子 A に対し 27 近傍セルを探索し、rodB > rodA のペアのみ 1 回ずつ処理
+            // （片側が固定粒子でも自由側を押し戻すため、wA == 0 の粒子も走査対象に含める）
             for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
             {
-                for (int i = 1; i < nodesPerRod; i++)
+                for (int i = 0; i < nodesPerRod; i++)
                 {
                     int idxA = state.GetNodeIndex(rodA, i);
                     float wA = state.InvMasses[idxA];
-                    if (wA <= 0.0f)
-                    {
-                        continue;
-                    }
-
                     int3 baseCell = state.SpatialHashCellCoords[idxA];
 
                     for (int dz = -1; dz <= 1; dz++)
@@ -194,8 +184,15 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
-            state.Positions[idxA] = xA;
-            state.Positions[idxB] = xB;
+            if (wA > 0.0f)
+            {
+                state.Positions[idxA] = xA;
+            }
+
+            if (wB > 0.0f)
+            {
+                state.Positions[idxB] = xB;
+            }
         }
 
         private static int HashCell(int3 cell)

@@ -234,7 +234,7 @@ namespace Babinski.Unity.Visualization
                 return;
             }
 
-            Camera cam = _targetCamera != null ? _targetCamera : Camera.main;
+            Camera cam = ResolveTargetCamera();
             if (cam == null)
             {
                 return;
@@ -244,6 +244,36 @@ namespace Babinski.Unity.Visualization
             cam.backgroundColor = _whiteBackgroundSilhouette
                 ? Color.white
                 : new Color(0.07f, 0.08f, 0.10f, 1.0f);
+        }
+
+        private Camera ResolveTargetCamera()
+        {
+            if (_targetCamera != null)
+            {
+                return _targetCamera;
+            }
+
+            Camera mainCam = Camera.main;
+            if (mainCam != null)
+            {
+                _targetCamera = mainCam;
+                return _targetCamera;
+            }
+
+            if (Camera.allCamerasCount > 0)
+            {
+                Camera[] allCams = Camera.allCameras;
+                for (int i = 0; i < allCams.Length; i++)
+                {
+                    if (allCams[i] != null)
+                    {
+                        _targetCamera = allCams[i];
+                        return _targetCamera;
+                    }
+                }
+            }
+
+            return null;
         }
 
         private void RecordTipTrails(PonytailState state)
@@ -257,7 +287,8 @@ namespace Babinski.Unity.Visualization
                 _trailCount = 0;
             }
 
-            if (_runner.IsPaused && _runner.LatestKpi.LastSubstepCount == 0)
+            // サブステップが未進行のフレーム（一時停止中・低速スローモーションの 0 サブステップ等）は同一点を重複追加しない
+            if (_runner.LatestKpi.LastSubstepCount <= 0)
             {
                 return;
             }
@@ -309,7 +340,7 @@ namespace Babinski.Unity.Visualization
                 Color32 sdfColor = _whiteBackgroundSilhouette
                     ? new Color32(0, 0, 0, 255)
                     : new Color32(70, 195, 225, 180);
-                AppendBodySdf(_runner.LastBodySdfRigPair, sdfColor);
+                AppendBodySdf(_runner.LastBodySdfRigPair, _runner.LastBodySdfEvalTau, sdfColor);
             }
 
             if (_showTieFrame)
@@ -489,13 +520,14 @@ namespace Babinski.Unity.Visualization
             AddLine(center + new Vector3(0.0f, 0.0f, -halfSize), center + new Vector3(0.0f, 0.0f, halfSize), color, color);
         }
 
-        private void AppendBodySdf(in BodySdfRigPair rig, Color32 color)
+        private void AppendBodySdf(in BodySdfRigPair rig, float evalTau, Color32 color)
         {
             int count = math.clamp(rig.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
+            float tau = math.clamp(evalTau, 0.0f, 1.0f);
             for (int i = 0; i < count; i++)
             {
                 BodySdfPrimitivePair prim = rig.GetPrimitive(i);
-                SdfPrimitivePose pose = prim.Curr;
+                SdfPrimitivePose pose = prim.Evaluate(tau);
 
                 switch (prim.Type)
                 {

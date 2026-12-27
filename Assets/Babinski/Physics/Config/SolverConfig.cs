@@ -35,6 +35,9 @@ namespace Babinski.Physics.Config
         public float BodyStaticFriction;
         public float BodyDynamicFriction;
 
+        /// <summary>ボディ SDF の Smooth-Min 合成半径 k [m]（既定: 0.030 m）。</summary>
+        public float SmoothMinK;
+
         /// <summary>ボディ SDF 表面に対する微小クリアランス [m]（既定 0.0、HS2 素体接続時は 0.002 m 推奨）。</summary>
         public float BodySurfaceClearanceMeters;
 
@@ -65,6 +68,7 @@ namespace Babinski.Physics.Config
             DragQuadTangent = 0.10f,
             BodyStaticFriction = 0.45f,
             BodyDynamicFriction = 0.30f,
+            SmoothMinK = 0.030f,
             BodySurfaceClearanceMeters = 0.0f,
             EnableSegmentMidpointSdfProjection = false,
             HairFriction = 0.15f,
@@ -72,6 +76,9 @@ namespace Babinski.Physics.Config
             MaxLinearSpeed = 40.0f,
             MaxAngularSpeed = 250.0f
         };
+
+        /// <summary>根元姿勢拘束コンプライアンスの正の下限（極小値）。</summary>
+        public const float MinRootOrientationCompliance = 1.0e-7f;
 
         /// <summary>
         /// 安全な数値範囲へサニタイズしたコピーを返す。
@@ -82,7 +89,14 @@ namespace Babinski.Physics.Config
             result.FixedSubstepDt = math.clamp(result.FixedSubstepDt, 1.0f / 4800.0f, 1.0f / 60.0f);
             result.MaxSubstepsPerFrame = math.max(1, result.MaxSubstepsPerFrame);
             result.ConstraintIterations = math.max(1, result.ConstraintIterations);
-            result.RootOrientationCompliance = math.max(0.0f, result.RootOrientationCompliance);
+            if (!math.all(math.isfinite(result.Gravity)))
+            {
+                result.Gravity = Default.Gravity;
+            }
+
+            result.RootOrientationCompliance = math.isfinite(result.RootOrientationCompliance)
+                ? math.max(MinRootOrientationCompliance, result.RootOrientationCompliance)
+                : Default.RootOrientationCompliance;
             result.ConstraintDampingBeta = math.max(0.0f, result.ConstraintDampingBeta);
             result.DragLinearNormal = math.max(0.0f, result.DragLinearNormal);
             result.DragLinearTangent = math.max(0.0f, result.DragLinearTangent);
@@ -90,6 +104,7 @@ namespace Babinski.Physics.Config
             result.DragQuadTangent = math.max(0.0f, result.DragQuadTangent);
             result.BodyStaticFriction = math.max(0.0f, result.BodyStaticFriction);
             result.BodyDynamicFriction = math.clamp(result.BodyDynamicFriction, 0.0f, result.BodyStaticFriction);
+            result.SmoothMinK = math.clamp(result.SmoothMinK, 0.0f, 0.08f);
             result.BodySurfaceClearanceMeters = math.clamp(result.BodySurfaceClearanceMeters, 0.0f, 0.015f);
             result.HairFriction = math.max(0.0f, result.HairFriction);
             result.RodRepulsionCompliance = math.max(0.0f, result.RodRepulsionCompliance);

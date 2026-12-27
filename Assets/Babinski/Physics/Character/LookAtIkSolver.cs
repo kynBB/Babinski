@@ -86,6 +86,12 @@ namespace Babinski.Physics.Character
             c.HeadRollCoupleRatio = math.clamp(c.HeadRollCoupleRatio, -0.25f, 0.25f);
             c.NeckShareOfGaze = math.clamp(c.NeckShareOfGaze, 0.0f, 1.0f);
             c.HeadShareOfGaze = math.clamp(c.HeadShareOfGaze, 0.0f, 1.0f);
+            if (c.NeckShareOfGaze + c.HeadShareOfGaze <= 1e-4f)
+            {
+                c.NeckShareOfGaze = Default.NeckShareOfGaze;
+                c.HeadShareOfGaze = Default.HeadShareOfGaze;
+            }
+
             c.EyeLeadWeight = math.clamp(c.EyeLeadWeight, 0.0f, 1.0f);
 
             c.EyeResponsiveness = math.clamp(c.EyeResponsiveness, 1.0f, 80.0f);
@@ -110,6 +116,9 @@ namespace Babinski.Physics.Character
         public float HeadPitchDeg;
         public float EyeYawDeg;
         public float EyePitchDeg;
+
+        /// <summary>背後死角（|rawYaw| > maxCombinedYaw）での保持側符号（-1 / 0 / +1）。</summary>
+        public float LastRearHoldSign;
 
         public static LookAtIkState Zero => default;
     }
@@ -162,7 +171,6 @@ namespace Babinski.Physics.Character
                 float3 dir = math.normalize(targetDirBodyLocal);
                 float horizLen = math.max(1e-5f, math.sqrt(dir.x * dir.x + dir.z * dir.z));
 
-                // 背後（z < 0）へ極端に回り込んだ場合は最大視線角でソフトクランプしフリップを防ぐ
                 float rawYawDeg = math.degrees(math.atan2(dir.x, dir.z));
                 float rawPitchDeg = math.degrees(math.atan2(-dir.y, horizLen));
 
@@ -170,14 +178,50 @@ namespace Babinski.Physics.Character
                 float maxCombinedPitchUp = cfg.MaxNeckPitchUpDegrees + cfg.MaxHeadPitchUpDegrees + cfg.MaxEyePitchUpDegrees;
                 float maxCombinedPitchDown = cfg.MaxNeckPitchDownDegrees + cfg.MaxHeadPitchDownDegrees + cfg.MaxEyePitchDownDegrees;
 
-                desiredTotalYawDeg = math.clamp(rawYawDeg, -maxCombinedYaw, maxCombinedYaw) * w;
+                // 有効視界内（|rawYaw| <= maxCombinedYaw）は反対側の有効角へ必ず到達できるよう直接採用する。
+                // 背後死角（|rawYaw| > maxCombinedYaw）のみ直前の保持側符号（LastRearHoldSign）で片側リミットに連続保持し、
+                // 真後ろ ±180° 境界をまたいでもフリップしないようにする。
+                float targetYawDeg;
+                if (math.abs(rawYawDeg) <= maxCombinedYaw)
+                {
+                    targetYawDeg = rawYawDeg;
+                    if (math.abs(rawYawDeg) > 1.0f)
+                    {
+                        state.LastRearHoldSign = math.sign(rawYawDeg);
+                    }
+                }
+                else
+                {
+                    float currentTotalYawDeg = state.NeckYawDeg + state.HeadYawDeg + state.EyeYawDeg;
+                    float holdSign;
+                    if (math.abs(state.LastRearHoldSign) > 0.5f)
+                    {
+                        holdSign = state.LastRearHoldSign;
+                    }
+                    else if (math.abs(currentTotalYawDeg) > 1.0f)
+                    {
+                        holdSign = math.sign(currentTotalYawDeg);
+                    }
+                    else
+                    {
+                        holdSign = rawYawDeg >= 0.0f ? 1.0f : -1.0f;
+                    }
+
+                    state.LastRearHoldSign = holdSign;
+                    targetYawDeg = holdSign * maxCombinedYaw;
+                }
+
+                desiredTotalYawDeg = targetYawDeg * w;
                 desiredTotalPitchDeg = math.clamp(rawPitchDeg, -maxCombinedPitchUp, maxCombinedPitchDown) * w;
+            }
+            else if (math.abs(state.NeckYawDeg + state.HeadYawDeg + state.EyeYawDeg) < 1.0f)
+            {
+                state.LastRearHoldSign = 0.0f;
             }
 
             // 1. 首と頭の目標配分（解剖学的上限でクランプ）
             float shareSum = math.max(1e-4f, cfg.NeckShareOfGaze + cfg.HeadShareOfGaze);
             float neckRatio = cfg.NeckShareOfGaze / shareSum;
-            float headRatio = cfg.HeadShareOfGaze / shareSum;
 
             float maxHeadNeckYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees;
             float maxHeadNeckPitchUp = cfg.MaxNeckPitchUpDegrees + cfg.MaxHeadPitchUpDegrees;

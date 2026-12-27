@@ -121,6 +121,9 @@ namespace Babinski.Physics.Config
             return math.lerp(rMid, rTip, (u - 0.5f) * 2.0f);
         }
 
+        public const float MinStiffnessScale = 0.2f;
+        public const float MaxStiffnessScale = 3.0f;
+
         /// <summary>
         /// 安全な物理範囲へサニタイズしたコピーを返す。
         /// </summary>
@@ -134,7 +137,9 @@ namespace Babinski.Physics.Config
             result.MassTipRatio = math.clamp(result.MassTipRatio, 0.01f, 1.0f);
             result.BendingStiffnessRoot = math.max(0.0f, result.BendingStiffnessRoot);
             result.BendingStiffnessTip = math.max(0.0f, result.BendingStiffnessTip);
-            result.StiffnessScale = math.max(0.0f, result.StiffnessScale);
+            result.StiffnessScale = math.isfinite(result.StiffnessScale)
+                ? math.clamp(result.StiffnessScale, MinStiffnessScale, MaxStiffnessScale)
+                : 1.0f;
             result.StiffnessDecayLength = math.max(1e-4f, result.StiffnessDecayLength);
             result.TwistToBendRatio = math.max(0.0f, result.TwistToBendRatio);
             result.Wetness = math.clamp(result.Wetness, 0.0f, 1.0f);
@@ -142,6 +147,11 @@ namespace Babinski.Physics.Config
             result.MidRadiusMeters = math.max(0.0f, result.MidRadiusMeters);
             result.TipRadiusMeters = math.max(0.0f, result.TipRadiusMeters);
             result.TieDiskRadiusMeters = math.max(0.0f, result.TieDiskRadiusMeters);
+            if (!math.all(math.isfinite(result.RestDarbouxCurvature)))
+            {
+                result.RestDarbouxCurvature = float3.zero;
+            }
+
             return result;
         }
     }

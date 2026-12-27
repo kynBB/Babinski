@@ -34,6 +34,9 @@ Shader "Babinski/URP/HairRibbon"
         _MinPixelWidth ("Screen Space Min Pixel Width", Range(0.25, 3.0)) = 1.25
         _AlphaFadePower ("Subpixel Alpha Fade Power", Range(0.5, 2.0)) = 1.0
         _Opacity ("Opacity", Range(0.1, 1.0)) = 1.0
+        // ForwardLit は MSAA AlphaToMask On でサブピクセル減衰を活かすため低閾値（既定 0.02）を用い、
+        // AlphaToMask 無効の DepthOnly / ShadowCaster / DepthNormals は硬い輪郭抜けを防ぐため _AlphaCutoff（既定 0.28）を用いる。
+        _ForwardAlphaCutoff ("Forward Alpha-to-Coverage Cutoff", Range(0.0, 0.5)) = 0.02
         _AlphaCutoff ("Depth / Shadow Alpha Cutoff", Range(0.01, 0.9)) = 0.28
     }
 
@@ -96,6 +99,7 @@ Shader "Babinski/URP/HairRibbon"
             float _MinPixelWidth;
             float _AlphaFadePower;
             half _Opacity;
+            half _ForwardAlphaCutoff;
             half _AlphaCutoff;
         CBUFFER_END
 
@@ -143,8 +147,23 @@ Shader "Babinski/URP/HairRibbon"
 
             // インスタンス描画（1インスタンス=1ストランド）と単一プロシージャル描画の両方へ透過対応
             uint rawLocalIdx = instanceID + (vertexID / vertsPerStrand);
-            uint maxLocalIdx = max(_BabinskiActiveStrandCount, 1u) - 1u;
-            uint strandIdx = _BabinskiStrandStartOffset + min(rawLocalIdx, maxLocalIdx);
+            if (_BabinskiActiveStrandCount == 0u || rawLocalIdx >= _BabinskiActiveStrandCount)
+            {
+                // 範囲外 strandIdx は最終ストランドへ丸めて重複描画せず、幅 0 の退化三角形＋カバレッジ 0 で破棄する
+                ExpandedRibbonVertex degenerate;
+                degenerate.positionWS = float3(0.0, 0.0, 0.0);
+                degenerate.tangentWS = float3(0.0, -1.0, 0.0);
+                degenerate.sideWS = float3(1.0, 0.0, 0.0);
+                degenerate.faceNormalWS = float3(0.0, 0.0, 1.0);
+                degenerate.vCoord = 0.0;
+                degenerate.uAcross = 0.5;
+                degenerate.coverageFade = 0.0;
+                degenerate.strandHash = 0.0;
+                degenerate.strandRadialProxy = 0.0;
+                return degenerate;
+            }
+
+            uint strandIdx = _BabinskiStrandStartOffset + rawLocalIdx;
 
             uint localVert = vertexID % vertsPerStrand;
             uint segIdx = min(localVert / 6u, segs - 1u);
@@ -219,6 +238,16 @@ Shader "Babinski/URP/HairRibbon"
             float edgeProfile = saturate(1.0 - crossOffset * crossOffset * 0.55);
             float tipFade = smoothstep(1.0, 0.92, vCoord);
             return saturate((half)(coverageFade * edgeProfile * tipFade) * _Opacity);
+        }
+
+        // リボン幅方向 uAcross in [0, 1] から疑似円柱法線を復元する（ForwardLit / DepthNormals 共通）
+        float3 ComputeCylindricalNormalWS(float3 sideWS, float3 faceNormalWS, float uAcross)
+        {
+            float3 side = SafeNormalize3(sideWS, float3(1.0, 0.0, 0.0));
+            float3 face = SafeNormalize3(faceNormalWS, float3(0.0, 0.0, 1.0));
+            float crossOffset = clamp(uAcross * 2.0 - 1.0, -1.0, 1.0);
+            float cylZ = sqrt(saturate(1.0 - crossOffset * crossOffset));
+            return SafeNormalize3(side * crossOffset + face * cylZ, face);
         }
         ENDHLSL
 
@@ -341,7 +370,8 @@ Shader "Babinski/URP/HairRibbon"
                 float strandRadial = input.radialFog.x;
 
                 half alpha = ComputeStrandCoverageAlpha(coverageFade, uAcross, vCoord);
-                clip(alpha - 0.02);
+                // AlphaToMask On 前提の低閾値（既定 0.02）。深度/影パス（AlphaToMask 無効）は _AlphaCutoff（既定 0.28）を使用。
+                clip(alpha - _ForwardAlphaCutoff);
 
                 // 検証用・白黒シルエットモード（グローバルフラグ1本でライティング全無効・完全黒出力）
                 if (_BabinskiSilhouetteMode > 0.5)
@@ -354,10 +384,8 @@ Shader "Babinski/URP/HairRibbon"
                 float3 sideWS = SafeNormalize3(input.sideWS, float3(1.0, 0.0, 0.0));
                 float3 faceNormalWS = SafeNormalize3(input.faceNormalWS, viewDirWS);
 
-                // リボン幅方向へ疑似円柱法線を復元し、陰影の立体感を高める
-                float crossOffset = uAcross * 2.0 - 1.0;
-                float cylZ = sqrt(saturate(1.0 - crossOffset * crossOffset));
-                float3 cylNormalWS = SafeNormalize3(sideWS * crossOffset + faceNormalWS * cylZ, faceNormalWS);
+                // リボン幅方向へ疑似円柱法線を復元し、陰影の立体感と DepthNormals パスの法線を一致させる
+                float3 cylNormalWS = ComputeCylindricalNormalWS(sideWS, faceNormalWS, uAcross);
 
                 half wetness = saturate(_Wetness);
 
@@ -533,8 +561,9 @@ Shader "Babinski/URP/HairRibbon"
             struct VaryingsDepthNormals
             {
                 float4 positionCS : SV_POSITION;
-                float3 normalWS : TEXCOORD0;
-                float3 uvFade : TEXCOORD1;
+                float3 sideWS : TEXCOORD0;
+                float3 faceNormalWS : TEXCOORD1;
+                float3 uvFade : TEXCOORD2;
             };
 
             VaryingsDepthNormals VertDepthNormals(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
@@ -542,7 +571,8 @@ Shader "Babinski/URP/HairRibbon"
                 ExpandedRibbonVertex v = ExpandRibbonVertex(vertexID, instanceID, float3(0.0, 0.0, 0.0), false);
                 VaryingsDepthNormals o;
                 o.positionCS = TransformWorldToHClip(v.positionWS);
-                o.normalWS = v.faceNormalWS;
+                o.sideWS = v.sideWS;
+                o.faceNormalWS = v.faceNormalWS;
                 o.uvFade = float3(v.uAcross, v.vCoord, v.coverageFade);
                 return o;
             }
@@ -551,7 +581,9 @@ Shader "Babinski/URP/HairRibbon"
             {
                 half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y);
                 clip(alpha - _AlphaCutoff);
-                return half4(NormalizeNormalPerPixel(input.normalWS), 0.0);
+                // ForwardLit と共通の疑似円柱法線を出力し、SSAO 等の画面空間エフェクトとの法線整合性を保つ
+                float3 cylNormalWS = ComputeCylindricalNormalWS(input.sideWS, input.faceNormalWS, input.uvFade.x);
+                return half4(NormalizeNormalPerPixel(cylNormalWS), 0.0);
             }
             ENDHLSL
         }

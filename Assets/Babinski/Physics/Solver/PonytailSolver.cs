@@ -68,6 +68,10 @@ namespace Babinski.Physics.Solver
                 TieFrame frame = math.lengthsq(fallbackResetFrame.Rotation.value) > 0.0f
                     ? fallbackResetFrame
                     : LastEvaluatedTieFrame;
+                TimeAccumulator = 0.0f;
+                TotalSimulatedTime = 0.0;
+                LastSubstepCount = 0;
+                LastEvaluatedTieFrame = frame;
                 State.ResetPose(frame);
             }
             else
@@ -104,6 +108,7 @@ namespace Babinski.Physics.Solver
             in Stage2Input stage2Input)
         {
             EnsureNotDisposed();
+            ValidateTieFramePair(tieFramePair);
 
             if (frameDeltaTime <= 0.0f || !math.isfinite(frameDeltaTime))
             {
@@ -111,29 +116,34 @@ namespace Babinski.Physics.Solver
                 return 0;
             }
 
-            float dt = Config.FixedSubstepDt;
-            TimeAccumulator += frameDeltaTime;
+            double dt = Config.FixedSubstepDt;
+            double accumulated = (double)TimeAccumulator + frameDeltaTime;
 
-            int rawSteps = (int)math.floor((TimeAccumulator + dt * StepCountEpsilon) / dt);
-            if (rawSteps <= 0)
+            // クランプ前に double で比較し、極大な frameDeltaTime による int オーバーフローを防止する
+            double rawStepsDouble = math.floor((accumulated + dt * StepCountEpsilon) / dt);
+            if (rawStepsDouble < 1.0)
             {
+                TimeAccumulator = (float)accumulated;
                 LastSubstepCount = 0;
                 return 0;
             }
 
-            int clampedSteps = math.min(rawSteps, Config.MaxSubstepsPerFrame);
-            if (rawSteps > Config.MaxSubstepsPerFrame)
+            int maxSteps = Config.MaxSubstepsPerFrame;
+            int clampedSteps;
+            if (rawStepsDouble > maxSteps)
             {
+                clampedSteps = maxSteps;
                 // スパイク後の遅延蓄積（spiral of death）を防ぐため残余を1サブステップ未満へ切り捨てる
-                TimeAccumulator = math.min(TimeAccumulator - clampedSteps * dt, dt * 0.999f);
-                TimeAccumulator = math.max(0.0f, TimeAccumulator);
+                double remainder = accumulated - clampedSteps * dt;
+                TimeAccumulator = (float)math.clamp(remainder, 0.0, dt * 0.999);
             }
             else
             {
-                TimeAccumulator = math.max(0.0f, TimeAccumulator - rawSteps * dt);
+                clampedSteps = (int)rawStepsDouble;
+                TimeAccumulator = (float)math.max(0.0, accumulated - clampedSteps * dt);
             }
 
-            StepSubsteps(clampedSteps, dt, tieFramePair, bodySdfRigPair, windField, stage2Input);
+            StepSubsteps(clampedSteps, Config.FixedSubstepDt, tieFramePair, bodySdfRigPair, windField, stage2Input);
             return clampedSteps;
         }
 
@@ -149,6 +159,7 @@ namespace Babinski.Physics.Solver
             in Stage2Input stage2Input)
         {
             EnsureNotDisposed();
+            ValidateTieFramePair(tieFramePair);
 
             if (substepCount <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
@@ -209,8 +220,7 @@ namespace Babinski.Physics.Solver
                 substepTimeOffset);
 
             // Step 3: 根元固定端（第0粒子を補間済み TieFrame 上へ完全固定）
-            bool useCustomOffsets = tieFramePair.RodRootOffsets.IsCreated &&
-                                    tieFramePair.RodRootOffsets.Length >= State.RodCount;
+            bool useCustomOffsets = tieFramePair.RodRootOffsets.IsCreated;
 
             for (int r = 0; r < State.RodCount; r++)
             {
@@ -282,6 +292,16 @@ namespace Babinski.Physics.Solver
             State?.Dispose();
             State = null;
             IsDisposed = true;
+        }
+
+        private void ValidateTieFramePair(in TieFramePair tieFramePair)
+        {
+            if (tieFramePair.RodRootOffsets.IsCreated && tieFramePair.RodRootOffsets.Length < State.RodCount)
+            {
+                throw new ArgumentException(
+                    $"TieFramePair.RodRootOffsets length ({tieFramePair.RodRootOffsets.Length}) must be at least RodCount ({State.RodCount}).",
+                    nameof(tieFramePair));
+            }
         }
 
         private void EnsureNotDisposed()

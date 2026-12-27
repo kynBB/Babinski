@@ -15,7 +15,8 @@ namespace Babinski.Physics.Character
         TooSmall = 4,
         TooLarge = 5,
         InvalidPonytailLength = 6,
-        InvalidAnatomyRatio = 7
+        InvalidAnatomyRatio = 7,
+        PonytailLengthUnmeasured = 8
     }
 
     /// <summary>
@@ -35,17 +36,36 @@ namespace Babinski.Physics.Character
         /// <summary>頭部高さ [m]（想定: 0.16 - 0.28 m）。</summary>
         public float HeadHeightMeters;
 
-        /// <summary>結び目〜毛先長 [m]（インポート時基準レンジ: 0.25 - 0.55 m）。</summary>
+        /// <summary>結び目〜毛先長 [m]（インポート時基準レンジ: 0.25 - 0.55 m）。未実測時は NaN。</summary>
         public float PonytailLengthMeters;
 
+        /// <summary>結び目〜毛先長が実測済みか（既定 false。未実測のまま単一引数 Validate を通過させない）。</summary>
+        public bool HasMeasuredPonytailLength;
+
+        /// <summary>
+        /// 身長 ~1.62 m クラスの標準 HS2 素体参照メトリクス（素体寸法のみ。毛先長は未実測）。
+        /// 実測毛先長を含める場合は <see cref="WithMeasuredPonytailLength"/> を明示呼び出しする。
+        /// </summary>
         public static CharacterScaleMetrics DefaultHs2Reference => new CharacterScaleMetrics
         {
             HeightMeters = 1.62f,
             HeadToShoulderMeters = 0.21f,
             ShoulderWidthMeters = 0.34f,
             HeadHeightMeters = 0.21f,
-            PonytailLengthMeters = 0.40f
+            PonytailLengthMeters = float.NaN,
+            HasMeasuredPonytailLength = false
         };
+
+        /// <summary>
+        /// 実測された結び目〜毛先長 [m] を明示的に付与したコピーを返す。
+        /// </summary>
+        public CharacterScaleMetrics WithMeasuredPonytailLength(float measuredLengthMeters)
+        {
+            CharacterScaleMetrics copy = this;
+            copy.PonytailLengthMeters = measuredLengthMeters;
+            copy.HasMeasuredPonytailLength = true;
+            return copy;
+        }
     }
 
     /// <summary>
@@ -53,7 +73,12 @@ namespace Babinski.Physics.Character
     /// </summary>
     public struct SiUnitValidationReport
     {
+        /// <summary>素体 SI 検証と実測毛先長検証の両方が合格した場合のみ true。</summary>
         public bool IsValid;
+        /// <summary>素体寸法（身長・頭〜肩・肩幅・頭部高さ）の SI 検証が合格したか。</summary>
+        public bool IsBodyScaleValid;
+        /// <summary>結び目〜毛先長が実測値で検証されたか（未実測の場合は false）。</summary>
+        public bool PonytailLengthMeasured;
         public SiScaleErrorKind ErrorKind;
 
         /// <summary>
@@ -95,16 +120,45 @@ namespace Babinski.Physics.Character
         public const float MaxImportPonytailLengthMeters = 0.55f;
 
         /// <summary>
-        /// 計測メトリクスが SI 単位系レンジを満たすかを検証し、異常スケール（cm / mm 事故等）を診断する。
+        /// 計測メトリクスが SI 単位系レンジを満たすかを検証する。
+        /// <see cref="CharacterScaleMetrics.HasMeasuredPonytailLength"/> が false の場合は未実測として扱い、
+        /// 毛先長未検証のまま IsValid=true にならない契約を強制する。
         /// </summary>
         public static SiUnitValidationReport Validate(in CharacterScaleMetrics metrics)
         {
+            return Validate(metrics, metrics.HasMeasuredPonytailLength);
+        }
+
+        /// <summary>
+        /// 髪抜き素体など実測毛先長がまだ取得できない構成向けの素体単独 SI 検証。
+        /// 素体寸法のみ検証し、毛先長は未実測（IsValid=false, ErrorKind=PonytailLengthUnmeasured）として明示する。
+        /// </summary>
+        public static SiUnitValidationReport ValidateBodyOnly(in CharacterScaleMetrics metrics)
+        {
+            return Validate(metrics, hasMeasuredPonytailLength: false);
+        }
+
+        /// <summary>
+        /// 計測メトリクスが SI 単位系レンジを満たすかを検証する。
+        /// hasMeasuredPonytailLength が false の場合、毛先長未実測を「検証済み（IsValid=true）」とは扱わない。
+        /// </summary>
+        public static SiUnitValidationReport Validate(in CharacterScaleMetrics metrics, bool hasMeasuredPonytailLength)
+        {
+            CharacterScaleMetrics normalizedMetrics = metrics;
+            normalizedMetrics.HasMeasuredPonytailLength = hasMeasuredPonytailLength;
+            if (!hasMeasuredPonytailLength)
+            {
+                normalizedMetrics.PonytailLengthMeters = float.NaN;
+            }
+
             SiUnitValidationReport report = new SiUnitValidationReport
             {
                 IsValid = false,
+                IsBodyScaleValid = false,
+                PonytailLengthMeasured = hasMeasuredPonytailLength,
                 ErrorKind = SiScaleErrorKind.None,
                 SuggestedScaleFactor = 1.0f,
-                Measured = metrics,
+                Measured = normalizedMetrics,
                 SummaryMessage = string.Empty
             };
 
@@ -112,7 +166,7 @@ namespace Babinski.Physics.Character
                 !IsFinitePositive(metrics.HeadToShoulderMeters) ||
                 !IsFinitePositive(metrics.ShoulderWidthMeters) ||
                 !IsFinitePositive(metrics.HeadHeightMeters) ||
-                !IsFinitePositive(metrics.PonytailLengthMeters))
+                (hasMeasuredPonytailLength && !IsFinitePositive(metrics.PonytailLengthMeters)))
             {
                 report.ErrorKind = SiScaleErrorKind.NonFinite;
                 report.SummaryMessage =
@@ -139,8 +193,8 @@ namespace Babinski.Physics.Character
                 return report;
             }
 
-            // 逆に 0.01 倍縮小されたケース（cm->m 二重変換など: 身長 0.016 m）
-            if (metrics.HeightMeters >= MinHeightMeters * 0.005f && metrics.HeightMeters <= MaxHeightMeters * 0.025f)
+            // 逆に 0.01 倍縮小されたケース（cm->m 二重変換など: 身長 0.0108 - 0.0234 m 付近）
+            if (metrics.HeightMeters >= MinHeightMeters * 0.008f && metrics.HeightMeters <= MaxHeightMeters * 0.012f)
             {
                 report.ErrorKind = SiScaleErrorKind.TooSmall;
                 report.SuggestedScaleFactor = 100.0f;
@@ -153,7 +207,8 @@ namespace Babinski.Physics.Character
             report.HeadToShoulderOk = InRange(metrics.HeadToShoulderMeters, MinHeadToShoulderMeters, MaxHeadToShoulderMeters);
             report.ShoulderWidthOk = InRange(metrics.ShoulderWidthMeters, MinShoulderWidthMeters, MaxShoulderWidthMeters);
             report.HeadHeightOk = InRange(metrics.HeadHeightMeters, MinHeadHeightMeters, MaxHeadHeightMeters);
-            report.PonytailLengthOk = InRange(metrics.PonytailLengthMeters, MinImportPonytailLengthMeters, MaxImportPonytailLengthMeters);
+            report.PonytailLengthOk = hasMeasuredPonytailLength &&
+                                      InRange(metrics.PonytailLengthMeters, MinImportPonytailLengthMeters, MaxImportPonytailLengthMeters);
 
             if (!report.HeightOk)
             {
@@ -166,19 +221,31 @@ namespace Babinski.Physics.Character
                 return report;
             }
 
-            if (!report.PonytailLengthOk)
-            {
-                report.ErrorKind = SiScaleErrorKind.InvalidPonytailLength;
-                report.SummaryMessage =
-                    $"[Babinski SI Guard] Ponytail tie-to-tip length {metrics.PonytailLengthMeters:F3} m is outside SI import range [{MinImportPonytailLengthMeters:F2}, {MaxImportPonytailLengthMeters:F2}] m.";
-                return report;
-            }
-
             if (!report.HeadToShoulderOk || !report.ShoulderWidthOk || !report.HeadHeightOk)
             {
                 report.ErrorKind = SiScaleErrorKind.InvalidAnatomyRatio;
                 report.SummaryMessage =
                     $"[Babinski SI Guard] Head/shoulder SI anatomy check failed: head-to-shoulder={metrics.HeadToShoulderMeters:F3} m [{MinHeadToShoulderMeters:F2}-{MaxHeadToShoulderMeters:F2}], shoulderWidth={metrics.ShoulderWidthMeters:F3} m [{MinShoulderWidthMeters:F2}-{MaxShoulderWidthMeters:F2}], headHeight={metrics.HeadHeightMeters:F3} m [{MinHeadHeightMeters:F2}-{MaxHeadHeightMeters:F2}].";
+                return report;
+            }
+
+            report.IsBodyScaleValid = true;
+
+            if (!hasMeasuredPonytailLength)
+            {
+                report.IsValid = false;
+                report.ErrorKind = SiScaleErrorKind.PonytailLengthUnmeasured;
+                report.SuggestedScaleFactor = 1.0f;
+                report.SummaryMessage =
+                    $"[Babinski SI Guard] BODY PASS / PONYTAIL UNMEASURED (height={metrics.HeightMeters:F3} m, head-to-shoulder={metrics.HeadToShoulderMeters:F3} m, shoulderWidth={metrics.ShoulderWidthMeters:F3} m, headHeight={metrics.HeadHeightMeters:F3} m; tie-to-tip ponytail length [{MinImportPonytailLengthMeters:F2}-{MaxImportPonytailLengthMeters:F2} m] not measured yet).";
+                return report;
+            }
+
+            if (!report.PonytailLengthOk)
+            {
+                report.ErrorKind = SiScaleErrorKind.InvalidPonytailLength;
+                report.SummaryMessage =
+                    $"[Babinski SI Guard] Ponytail tie-to-tip length {metrics.PonytailLengthMeters:F3} m is outside SI import range [{MinImportPonytailLengthMeters:F2}, {MaxImportPonytailLengthMeters:F2}] m.";
                 return report;
             }
 
