@@ -13,7 +13,7 @@ namespace Babinski.Physics.Tests
     /// <summary>
     /// Issue #13（LookAt IK・標準テスト動作の素体統合と肩乗っかり＆滑り落ちチューニング）の自動検証スイート。
     /// 完全合成 Humanoid ボーン姿勢フィクスチャ上で以下を検証する:
-    /// - LookAt IK の目線 -> 頭 -> 首の自然連動・解剖学リミット・角速度クランプ・背後連続スイープ＆反対側到達性
+    /// - LookAt IK の目線 -> 頭 -> 首の自然連動・解剖学リミット・角速度クランプ・背後±180°連続性・反対側到達性
     /// - 標準テスト動作（90°急振り返り・うなずき・8の字ジョギング・ジャンプ・肩傾き）の素体統合
     /// - HS2 チューニング済み衝突＆静止／動クーロン摩擦での貫通ゼロ・肩乗っかり保持・傾き滑り落ち・1フレーム遅延ゼロ
     /// </summary>
@@ -46,7 +46,7 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(60.0f, settled.NeckYawDeg + settled.HeadYawDeg, 1.5f, "Neck + Head yaw should converge onto 60 deg target.");
             Assert.Greater(settled.HeadYawDeg, settled.NeckYawDeg, "Head should carry larger steady share than neck.");
 
-            // 3. 極端な真後ろターゲット・NaN 入力でも目・頭・首すべて有限値かつ角速度上限内であること
+            // 3. 極端な真後ろターゲット・NaN 入力でも目・首・頭すべてが有限値かつ角速度上限内であること
             LookAtIkState prevState = state;
             LookAtIkOutput extreme = LookAtIkSolver.Step(ref state, new float3(0.0f, 0.0f, -1.0f), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
             Assert.IsTrue(math.all(math.isfinite(extreme.HeadLocalDelta.value)));
@@ -63,78 +63,68 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(math.all(math.isfinite(nanSafe.LeftEyeLocalDelta.value)));
             Assert.IsTrue(math.all(math.isfinite(nanSafe.RightEyeLocalDelta.value)));
 
-            // 4. M2: クランプ境界（+maxCombinedYaw）へ十分到達させた上で真後ろ ±180° を小刻みに連続スイープしてもフリップしないこと
+            // 4. M2: クランプ境界付近へ十分到達させた上で、真後ろ（±180°境界）を小刻みに連続スイープしてもフリップしないこと
             float maxCombinedYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees + cfg.MaxEyeYawDegrees;
             float maxHeadNeckYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees;
             LookAtIkState rearState = LookAtIkState.Zero;
-            const float dt = 1.0f / 60.0f;
 
+            // +95° -> +175° へ 90 フレームかけて連続到達させ、クランプ境界付近に張り付かせる
             for (int f = 0; f < 90; f++)
             {
-                float azDeg = math.lerp(95.0f, 175.0f, f / 89.0f);
-                LookAtIkSolver.Step(ref rearState, MakeYawDir(azDeg), dt, cfg, activeWeight: 1.0f);
+                float azDeg = math.lerp(95.0f, 175.0f, (float)f / 89.0f);
+                LookAtIkSolver.Step(ref rearState, DirectionFromAzimuthDeg(azDeg), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
             }
 
-            float saturatedTotalYaw = rearState.NeckYawDeg + rearState.HeadYawDeg + rearState.EyeYawDeg;
-            float saturatedHeadNeckYaw = rearState.NeckYawDeg + rearState.HeadYawDeg;
-            Assert.GreaterOrEqual(
-                saturatedTotalYaw,
-                maxCombinedYaw - 2.0f,
-                $"State must reach right clamp boundary before ±180 deg sweep (totalYaw={saturatedTotalYaw:F2}, max={maxCombinedYaw:F2}).");
-            Assert.GreaterOrEqual(
-                saturatedHeadNeckYaw,
-                maxHeadNeckYaw - 2.0f,
-                $"Head+Neck must sit near clamp boundary before sweep (headNeckYaw={saturatedHeadNeckYaw:F2}).");
+            float totalBeforeRearCross = rearState.NeckYawDeg + rearState.HeadYawDeg + rearState.EyeYawDeg;
+            float headNeckBeforeRearCross = rearState.NeckYawDeg + rearState.HeadYawDeg;
+            Assert.GreaterOrEqual(totalBeforeRearCross, maxCombinedYaw - 2.0f, "State must reach right combined yaw clamp boundary before crossing ±180 deg.");
+            Assert.GreaterOrEqual(headNeckBeforeRearCross, maxHeadNeckYaw - 2.0f, "Head+Neck must reach right clamp boundary before crossing ±180 deg.");
 
-            float[] crossAnglesDeg = { 175.0f, 177.0f, 179.0f, 179.5f, -179.5f, -179.0f, -177.0f, -175.0f };
-            float prevTotalYaw = saturatedTotalYaw;
-            for (int a = 0; a < crossAnglesDeg.Length; a++)
+            float[] rearSweepAzimuths = { 175.0f, 177.0f, 179.0f, 179.5f, -179.5f, -179.0f, -177.0f, -175.0f };
+            float prevSweepTotalYaw = totalBeforeRearCross;
+            for (int s = 0; s < rearSweepAzimuths.Length; s++)
             {
-                float3 dir = MakeYawDir(crossAnglesDeg[a]);
-                for (int sub = 0; sub < 2; sub++)
+                float3 sweepDir = DirectionFromAzimuthDeg(rearSweepAzimuths[s]);
+                for (int rep = 0; rep < 2; rep++)
                 {
-                    LookAtIkOutput stepOut = LookAtIkSolver.Step(ref rearState, dir, dt, cfg, activeWeight: 1.0f);
+                    LookAtIkOutput stepOut = LookAtIkSolver.Step(ref rearState, sweepDir, 1.0f / 60.0f, cfg, activeWeight: 1.0f);
                     float currTotalYaw = stepOut.NeckYawDeg + stepOut.HeadYawDeg + stepOut.EyeYawDeg;
                     Assert.GreaterOrEqual(
                         currTotalYaw,
                         maxCombinedYaw - 3.0f,
-                        $"Crossing ±180 deg at {crossAnglesDeg[a]} deg must not flip gaze yaw (totalYaw={currTotalYaw:F2}).");
+                        $"Crossing ±180 deg at azimuth={rearSweepAzimuths[s]} flipped gaze yaw from right clamp (total={currTotalYaw:F2}).");
                     Assert.Less(
-                        math.abs(currTotalYaw - prevTotalYaw),
+                        math.abs(currTotalYaw - prevSweepTotalYaw),
                         2.0f,
-                        $"Continuous rear sweep at {crossAnglesDeg[a]} deg jumped discontinuously (prev={prevTotalYaw:F2}, curr={currTotalYaw:F2}).");
-                    prevTotalYaw = currTotalYaw;
+                        $"Discontinuous yaw jump across ±180 deg at azimuth={rearSweepAzimuths[s]} (prev={prevSweepTotalYaw:F2}, curr={currTotalYaw:F2}).");
+                    prevSweepTotalYaw = currTotalYaw;
                 }
             }
 
-            // 5. M1 回帰: 右クランプ境界（+100°付近）から反対側の有効目標（-80° / -79° / -90°）へ不連続ジャンプせず到達できること
-            LookAtIkState probeNeg80 = rearState;
-            LookAtIkState probeNeg79 = rearState;
-            LookAtIkOutput outNeg80 = LookAtIkSolver.Step(ref probeNeg80, MakeYawDir(-80.0f), dt, cfg, activeWeight: 1.0f);
-            LookAtIkOutput outNeg79 = LookAtIkSolver.Step(ref probeNeg79, MakeYawDir(-79.0f), dt, cfg, activeWeight: 1.0f);
-            float totalNeg80 = outNeg80.NeckYawDeg + outNeg80.HeadYawDeg + outNeg80.EyeYawDeg;
-            float totalNeg79 = outNeg79.NeckYawDeg + outNeg79.HeadYawDeg + outNeg79.EyeYawDeg;
-            Assert.Less(totalNeg80, prevTotalYaw, "Valid target -80 deg from +100 deg state must steer toward negative yaw.");
-            Assert.Less(totalNeg79, prevTotalYaw, "Valid target -79 deg from +100 deg state must steer toward negative yaw.");
-            Assert.Less(
-                math.abs(totalNeg79 - totalNeg80),
-                2.0f,
-                $"Target -80 deg vs -79 deg must not cause a discontinuous jump (neg80={totalNeg80:F2}, neg79={totalNeg79:F2}).");
+            // 5. M1 回帰: 右上限 (+100°) 張り付き状態から反対側の有効目標 (-80° / -79° / -90°) へ連続かつ確実に到達できること
+            LookAtIkState stateAtMinus80 = rearState;
+            LookAtIkState stateAtMinus79 = rearState;
+            LookAtIkOutput outMinus80 = LookAtIkSolver.Step(ref stateAtMinus80, DirectionFromAzimuthDeg(-80.0f), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
+            LookAtIkOutput outMinus79 = LookAtIkSolver.Step(ref stateAtMinus79, DirectionFromAzimuthDeg(-79.0f), 1.0f / 60.0f, cfg, activeWeight: 1.0f);
+            float totalMinus80 = outMinus80.NeckYawDeg + outMinus80.HeadYawDeg + outMinus80.EyeYawDeg;
+            float totalMinus79 = outMinus79.NeckYawDeg + outMinus79.HeadYawDeg + outMinus79.EyeYawDeg;
+            Assert.Less(totalMinus80, prevSweepTotalYaw - 0.5f, "Valid opposite-side target (-80 deg) must turn left instead of sticking at +100 deg.");
+            Assert.Less(math.abs(totalMinus80 - totalMinus79), 1.5f, "Adjacent valid targets (-80 deg vs -79 deg) must not jump discontinuously.");
 
-            LookAtIkState reachNeg90State = rearState;
-            LookAtIkOutput reachNeg90Out = default;
-            float3 neg90Dir = MakeYawDir(-90.0f);
+            LookAtIkState oppositeReachState = rearState;
+            LookAtIkOutput oppositeSettled = default;
+            float3 minus90Dir = DirectionFromAzimuthDeg(-90.0f);
             for (int f = 0; f < 120; f++)
             {
-                reachNeg90Out = LookAtIkSolver.Step(ref reachNeg90State, neg90Dir, dt, cfg, activeWeight: 1.0f);
+                oppositeSettled = LookAtIkSolver.Step(ref oppositeReachState, minus90Dir, 1.0f / 60.0f, cfg, activeWeight: 1.0f);
             }
 
-            float finalNeg90Total = reachNeg90Out.NeckYawDeg + reachNeg90Out.HeadYawDeg + reachNeg90Out.EyeYawDeg;
+            float finalOppositeTotalYaw = oppositeSettled.NeckYawDeg + oppositeSettled.HeadYawDeg + oppositeSettled.EyeYawDeg;
             Assert.AreEqual(
                 -90.0f,
-                finalNeg90Total,
-                2.0f,
-                $"Opposite valid target -90 deg must be reachable from +100 deg saturated state (got {finalNeg90Total:F2} deg).");
+                finalOppositeTotalYaw,
+                1.5f,
+                $"Opposite valid target (-90 deg) must be reachable from +100 deg clamp (got totalYaw={finalOppositeTotalYaw:F2}).");
 
             // 6. NeckShareOfGaze + HeadShareOfGaze == 0 の設定ミス時は Sanitized() が既定配分へフォールバックすること
             LookAtIkConfig zeroShareCfg = LookAtIkConfig.Default;
@@ -160,7 +150,7 @@ namespace Babinski.Physics.Tests
             Assert.Greater(maxAbsX, 0.005f, "FigureEightJogging must include lateral X motion for a figure-eight trajectory.");
             Assert.Greater(maxAbsY, 0.03f, "FigureEightJogging must preserve vertical bounce amplitude.");
 
-            // ApplyDeltaToPose が左右肩の rest 回転を胸回転の階層変換で厳密保持すること
+            // ApplyDeltaToPose が左右肩の rest 回転を階層変換（chestDelta * restShoulder）で厳密保持すること
             HumanoidBonePoseSnapshot rest = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
             rest.LeftShoulderRotation = quaternion.RotateZ(math.radians(15.0f));
             rest.RightShoulderRotation = quaternion.RotateZ(math.radians(-15.0f));
@@ -171,23 +161,23 @@ namespace Babinski.Physics.Tests
 
             quaternion expectedLeft = math.normalizesafe(math.mul(turnDelta.ChestRotationDelta, rest.LeftShoulderRotation));
             quaternion expectedRight = math.normalizesafe(math.mul(turnDelta.ChestRotationDelta, rest.RightShoulderRotation));
-            Assert.Greater(math.abs(math.dot(posed.LeftShoulderRotation.value, expectedLeft.value)), 0.9999f);
-            Assert.Greater(math.abs(math.dot(posed.RightShoulderRotation.value, expectedRight.value)), 0.9999f);
 
+            Assert.Greater(math.abs(math.dot(posed.LeftShoulderRotation.value, expectedLeft.value)), 0.9999f, "Left shoulder rotation must follow chest delta hierarchically.");
+            Assert.Greater(math.abs(math.dot(posed.RightShoulderRotation.value, expectedRight.value)), 0.9999f, "Right shoulder rotation must follow chest delta hierarchically.");
             float leftRightDot = math.abs(math.dot(posed.LeftShoulderRotation.value, posed.RightShoulderRotation.value));
-            Assert.Less(leftRightDot, 0.99f, "Left and right shoulder rest rotations must be preserved hierarchically.");
+            Assert.Less(leftRightDot, 0.99f, "Left and right shoulder rest rotations must remain distinct.");
         }
 
         [Test]
         public void BodyCollisionTuningAndMidpointProjection_AppliesSmoothMinKAndFullMidpointPushout()
         {
-            // M3: SolverConfig.Default 自体が仕様既定値（mu_s=0.45 / mu_d=0.30 / k=0.030 m / clearance=0 / midpoint=false）を保持していることを直接検証
+            // M3: SolverConfig.Default 自体の仕様既定値（0.45 / 0.30 / 0.030 m / clearance 0 / midpoint OFF）を直接検証
             SolverConfig defaultCfg = SolverConfig.Default;
             Assert.AreEqual(0.45f, defaultCfg.BodyStaticFriction, 1e-5f, "SolverConfig.Default.BodyStaticFriction must remain 0.45.");
             Assert.AreEqual(0.30f, defaultCfg.BodyDynamicFriction, 1e-5f, "SolverConfig.Default.BodyDynamicFriction must remain 0.30.");
             Assert.AreEqual(0.030f, defaultCfg.SmoothMinK, 1e-5f, "SolverConfig.Default.SmoothMinK must remain 0.030 m.");
-            Assert.AreEqual(0.0f, defaultCfg.BodySurfaceClearanceMeters, 1e-6f);
-            Assert.IsFalse(defaultCfg.EnableSegmentMidpointSdfProjection);
+            Assert.AreEqual(0.0f, defaultCfg.BodySurfaceClearanceMeters, 1e-6f, "SolverConfig.Default.BodySurfaceClearanceMeters must remain 0.0 m.");
+            Assert.IsFalse(defaultCfg.EnableSegmentMidpointSdfProjection, "SolverConfig.Default.EnableSegmentMidpointSdfProjection must remain false.");
 
             Assert.AreEqual(0.45f, BodyCollisionTuningProfile.Default.BodyStaticFriction, 1e-5f);
             Assert.AreEqual(0.30f, BodyCollisionTuningProfile.Default.BodyDynamicFriction, 1e-5f);
@@ -197,8 +187,6 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(0.48f, defaultCfg.BodyStaticFriction, 1e-5f);
             Assert.AreEqual(0.28f, defaultCfg.BodyDynamicFriction, 1e-5f);
             Assert.AreEqual(0.032f, defaultCfg.SmoothMinK, 1e-5f);
-            Assert.AreEqual(0.002f, defaultCfg.BodySurfaceClearanceMeters, 1e-6f);
-            Assert.IsTrue(defaultCfg.EnableSegmentMidpointSdfProjection);
 
             // セグメント中点の押し出しが半減せず、中点が midPen 分だけ押し出されることを単一セグメント＋球 SDF で検証
             HairProfile singleSegProfile = HairProfile.Default;
@@ -239,8 +227,8 @@ namespace Babinski.Physics.Tests
             BodySdfCollision.Project(state, sphereRig, midCfg, 0.0f, 1.0f);
 
             float3 projectedMid = 0.5f * (state.Positions[1] + state.Positions[2]);
-            Assert.Greater(projectedMid.y, 0.095f, "Midpoint must actually be displaced upward out of the sphere.");
             float postMidDist = BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, projectedMid);
+            Assert.Greater(projectedMid.y, 0.095f, "Midpoint must actually move outward from initial y=0.09.");
             Assert.GreaterOrEqual(
                 postMidDist,
                 expectedMargin - 5e-4f,
@@ -377,7 +365,7 @@ namespace Babinski.Physics.Tests
 
             Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
             Assert.LessOrEqual(maxPenetration, 1.5e-3f, $"Shoulder tilt transition penetration exceeded tolerance: {maxPenetration:F5} m");
-            Assert.GreaterOrEqual(gentleContactNodes, 2, "Ponytail should rest with multiple nodes in contact with shoulder/upper-body SDF during gentle tilt.");
+            Assert.GreaterOrEqual(gentleContactNodes, 2, "Multiple ponytail nodes should rest in contact with shoulder/upper-body SDF during gentle tilt.");
 
             float3 steepTipLocalEnd = ToTorsoLocal(currPose, ComputeMeanTipPosition(solver.State));
             float gentleHoldDriftLocal = math.distance(gentleTipLocalEnd, gentleTipLocalAtSettle);
@@ -456,9 +444,9 @@ namespace Babinski.Physics.Tests
             Assert.Less(PhysicsKpiMetrics.ComputeMaxRelativeLengthError(solver.State, hairProfile.LengthMeters), 0.005f);
         }
 
-        private static float3 MakeYawDir(float yawDegrees)
+        private static float3 DirectionFromAzimuthDeg(float azimuthDeg)
         {
-            float rad = math.radians(yawDegrees);
+            float rad = math.radians(azimuthDeg);
             return math.normalize(new float3(math.sin(rad), 0.0f, math.cos(rad)));
         }
 

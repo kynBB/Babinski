@@ -117,9 +117,7 @@ namespace Babinski.Physics.Character
         public float EyeYawDeg;
         public float EyePitchDeg;
 
-        /// <summary>
-        /// 背後死角（|rawYaw| > maxCombinedYaw）での左右フリップ防止用保持側符号（-1 / 0 / +1）。
-        /// </summary>
+        /// <summary>背後死角（|rawYaw| > maxCombinedYaw）での保持側符号（-1 / 0 / +1）。</summary>
         public float LastRearHoldSign;
 
         public static LookAtIkState Zero => default;
@@ -180,10 +178,9 @@ namespace Babinski.Physics.Character
                 float maxCombinedPitchUp = cfg.MaxNeckPitchUpDegrees + cfg.MaxHeadPitchUpDegrees + cfg.MaxEyePitchUpDegrees;
                 float maxCombinedPitchDown = cfg.MaxNeckPitchDownDegrees + cfg.MaxHeadPitchDownDegrees + cfg.MaxEyePitchDownDegrees;
 
-                // 有効視界内（[-maxCombinedYaw, +maxCombinedYaw]）は等価目標角へ直接追従させ、
-                // 反対側の有効目標への到達不能や -80°->-79° の不連続ジャンプを防ぐ。
-                // 背後死角（|rawYawDeg| > maxCombinedYaw）のみ直前の保持側符号（LastRearHoldSign）で
-                // 片側リミットへ連続保持し、真後ろ ±180° 境界横断時のフリップを防止する。
+                // 有効視界内（|rawYaw| <= maxCombinedYaw）は反対側の有効角へ必ず到達できるよう直接採用する。
+                // 背後死角（|rawYaw| > maxCombinedYaw）のみ直前の保持側符号（LastRearHoldSign）で片側リミットに連続保持し、
+                // 真後ろ ±180° 境界をまたいでもフリップしないようにする。
                 float targetYawDeg;
                 if (math.abs(rawYawDeg) <= maxCombinedYaw)
                 {
@@ -217,12 +214,9 @@ namespace Babinski.Physics.Character
                 desiredTotalYawDeg = targetYawDeg * w;
                 desiredTotalPitchDeg = math.clamp(rawPitchDeg, -maxCombinedPitchUp, maxCombinedPitchDown) * w;
             }
-            else if (w <= 1e-4f)
+            else if (math.abs(state.NeckYawDeg + state.HeadYawDeg + state.EyeYawDeg) < 1.0f)
             {
-                if (math.abs(state.NeckYawDeg + state.HeadYawDeg + state.EyeYawDeg) < 1.0f)
-                {
-                    state.LastRearHoldSign = 0.0f;
-                }
+                state.LastRearHoldSign = 0.0f;
             }
 
             // 1. 首と頭の目標配分（解剖学的上限でクランプ）

@@ -104,9 +104,6 @@ namespace Babinski.Unity.Character
             _simulationRunner = runner;
         }
 
-        /// <summary>
-        /// 標準テスト動作ドライバ参照を明示的に設定またはクリアする。
-        /// </summary>
         public void SetHumanoidMotionDriver(HumanoidStandardMotionDriver humanoidMotionDriver)
         {
             _humanoidMotionDriver = humanoidMotionDriver;
@@ -122,8 +119,6 @@ namespace Babinski.Unity.Character
         {
             bool rigChanged = rigBinding != _rigBinding;
             _rigBinding = rigBinding;
-
-            // M5: 省略可能引数が null の場合は Awake / Inspector で解決済みの既存参照を保持する
             if (humanoidMotionDriver != null)
             {
                 _humanoidMotionDriver = humanoidMotionDriver;
@@ -200,12 +195,10 @@ namespace Babinski.Unity.Character
             if (!_hasCapturedRestPose)
             {
                 ResolveEyeBones();
-            }
-
-            // M4: rest 姿勢の取得に失敗したまま identity ベースで首・頭ボーンへ書き込まない
-            if (!_hasCapturedRestPose)
-            {
-                return;
+                if (!_hasCapturedRestPose)
+                {
+                    return;
+                }
             }
 
             float effectiveWeight = ComputeEffectiveWeight();
@@ -391,8 +384,8 @@ namespace Babinski.Unity.Character
                 _rigBinding.HeadBone.localRotation = baseHead * ToUnityQuat(output.HeadLocalDelta);
             }
 
-            // effectiveWeight == 0（抑止時）は外部駆動がある場合は目ボーンへ書き込まず保護し、
-            // 外部駆動がない場合のみ rest 姿勢へ戻して前回 IK 回転の残留を防ぐ。
+            // effectiveWeight == 0（抑止時）は外部駆動中なら目ボーンへ書き込まず外部アニメを保護し、
+            // 外部駆動が無い構成では前回の IK 回転が残らないよう静止基準姿勢へ戻す。
             if (applyEyeRotation)
             {
                 if (_leftEyeBone != null)
@@ -426,17 +419,17 @@ namespace Babinski.Unity.Character
 
         private void ResolveEyeBones()
         {
-            if (_hasCapturedRestPose)
+            if (_hasCapturedRestPose || _rigBinding == null)
             {
                 return;
             }
 
-            if (_rigBinding == null || (_rigBinding.NeckBone == null && _rigBinding.HeadBone == null))
+            if (_rigBinding.NeckBone == null && _rigBinding.HeadBone == null)
             {
                 return;
             }
 
-            // M4: 首・頭の rest 回転は Humanoid 目ボーン解決とは独立して確実に記録する
+            // 首・頭の静止基準姿勢は Humanoid 目ボーン解決とは独立して確実に記録する
             if (_rigBinding.NeckBone != null) _restNeckLocalRot = _rigBinding.NeckBone.localRotation;
             if (_rigBinding.HeadBone != null) _restHeadLocalRot = _rigBinding.HeadBone.localRotation;
 
