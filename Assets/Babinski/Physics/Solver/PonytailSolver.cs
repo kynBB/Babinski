@@ -38,7 +38,7 @@ namespace Babinski.Physics.Solver
     public sealed class PonytailSolver : IDisposable
     {
         private const float StepCountEpsilon = 1.0e-5f;
-        private const int ElasticSubIterationsPerConstraintIteration = 4;
+        private const int ElasticSubIterationsPerConstraintIteration = 6;
         private const float StrictPolishRodTriggerRelError = 0.0045f;
         private const float StrictPolishSegmentTriggerRelError = 0.050f;
         private const float FinalSdfViolationToleranceMeters = 5.0e-4f;
@@ -269,11 +269,13 @@ namespace Babinski.Physics.Solver
             }
 
             // Step 4: XPBD 制約射影ループ
-            // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（O(N) 三重対角 Bend-Twist/Root →
-            // Root-to-Tip Stretch-Shear → O(N) 三重対角 Axial Stretch）→ 動的インタラクション球 → ボディ SDF 衝突の順で射影する。
-            // 1D 鎖の曲げ・伸縮を Thomas 直接法で一括収束させることで、タイムステップ収束性と高減衰比安定性を両立する。
+            // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（Root-to-Tip Stretch-Shear →
+            // O(N) 三重対角 Axial Stretch → 完全 3x3 ブロック対称 SPD Bend-Twist/Root）→ 動的インタラクション球 → ボディ SDF 衝突。
+            // 臨界減衰比 zeta ~ beta * sqrt(k) を硬さスライダー全域で一定に保つため、実効減衰比を 1 / sqrt(StiffnessScale) で正規化する
+            // （標準 StiffnessScale = 1.0 では完全不変）。
             int iterations = Config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
+            float effectiveDampingBeta = Config.ConstraintDampingBeta / math.sqrt(math.max(HairProfile.MinStiffnessScale, Profile.StiffnessScale));
 
             for (int iter = 0; iter < iterations; iter++)
             {
@@ -284,16 +286,16 @@ namespace Babinski.Physics.Solver
                 {
                     for (int r = 0; r < State.RodCount; r++)
                     {
+                        CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
+                        CosseratRodConstraints.SolveAxialStretchTridiagonal(State, r);
                         CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
                             State,
                             r,
                             currTie.Rotation,
                             prevTie.Rotation,
                             Config.RootOrientationCompliance,
-                            Config.ConstraintDampingBeta,
+                            effectiveDampingBeta,
                             dt);
-                        CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
-                        CosseratRodConstraints.SolveAxialStretchTridiagonal(State, r);
                     }
                 }
 

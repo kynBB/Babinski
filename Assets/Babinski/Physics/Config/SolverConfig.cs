@@ -22,7 +22,7 @@ namespace Babinski.Physics.Config
         /// <summary>根元固定端クォータニオン拘束の極小コンプライアンス。</summary>
         public float RootOrientationCompliance;
 
-        /// <summary>Bend-Twist 制約内粘性減衰比 beta_bt [s]（既定: 0.045 s）。</summary>
+        /// <summary>Bend-Twist 制約内粘性減衰比 beta_bt [s]（既定: 0.024 s）。</summary>
         public float ConstraintDampingBeta;
 
         /// <summary>異方性空気抵抗（単位質量あたり：低速線形 [1/s]・高速二次 [1/m]）。</summary>
@@ -61,7 +61,7 @@ namespace Babinski.Physics.Config
             ConstraintIterations = 2,
             Gravity = new float3(0.0f, -9.81f, 0.0f),
             RootOrientationCompliance = 1.0e-5f,
-            ConstraintDampingBeta = 0.045f,
+            ConstraintDampingBeta = 0.024f,
             DragLinearNormal = 0.45f,
             DragLinearTangent = 0.06f,
             DragQuadNormal = 0.80f,
@@ -108,7 +108,9 @@ namespace Babinski.Physics.Config
                 result.RootOrientationCompliance = Default.RootOrientationCompliance;
             }
 
-            result.ConstraintDampingBeta = math.max(0.0f, result.ConstraintDampingBeta);
+            result.ConstraintDampingBeta = math.isfinite(result.ConstraintDampingBeta)
+                ? math.max(0.0f, result.ConstraintDampingBeta)
+                : Default.ConstraintDampingBeta;
             result.DragLinearNormal = math.max(0.0f, result.DragLinearNormal);
             result.DragLinearTangent = math.max(0.0f, result.DragLinearTangent);
             result.DragQuadNormal = math.max(0.0f, result.DragQuadNormal);

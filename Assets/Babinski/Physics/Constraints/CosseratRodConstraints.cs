@@ -25,15 +25,18 @@ namespace Babinski.Physics.Constraints
     /// <summary>
     /// XPBD + Cosserat Rod の基本弾性制約群（UnityEngine 非依存・Zero-GC・Burst 互換）。
     /// - Stretch-Shear: 必ず Root-to-Tip 一方向 Gauss-Seidel、コンプライアンス 0
-    /// - Axial Stretch Tridiagonal: 1D 鎖の軸方向距離制約を O(N) Thomas 直接法で一括収束
-    /// - Bend-Twist / Root Orientation: 離散ダルブーベクトル＋指数剛性勾配＋XPBD 制約内粘性減衰（GS および O(N) Thomas 直接法）
+    /// - Axial Stretch Tridiagonal: 1D 鎖の軸方向距離制約を倍精度 O(N) Thomas 直接法（特異時 GS フォールバック付き）で一括収束
+    /// - Bend-Twist / Root Orientation: 離散ダルブーベクトル＋指数剛性勾配＋XPBD 制約内粘性減衰（GS および完全 3x3 ブロック対称 SPD Thomas 直接法）
     /// - Strict Distance Polish: 大せん断・急旋回・衝突押し出し後に全セグメント長を厳密に自然長 l へ収束（SDF 非貫通ガード付き）
     /// </summary>
     public static class CosseratRodConstraints
     {
         private const float DenomEpsilon = 1.0e-20f;
-        private const float TridiagonalPivotRelFloor = 1.0e-7f;
-        private const float MaxRootOrientationDampingBeta = 0.004f;
+        private const double DoublePivotAbsFloor = 1.0e-24;
+        private const double DoublePivotRelFloor = 1.0e-12;
+        private const double BlockDetAbsFloor = 1.0e-36;
+        private const double BlockDetRelFloor = 1.0e-18;
+        private const double MinSafeDt = 1.0e-6;
         private const float DistanceDegenerateSq = 1.0e-12f;
         private const float StrictDistanceToleranceRatio = 1.0e-6f;
         private const float StrictFabrikConvergeRelTolerance = 2.0e-5f;
@@ -110,7 +113,9 @@ namespace Babinski.Physics.Constraints
 
         /// <summary>
         /// 1D ロッド全セグメントの軸方向距離制約 C_j = |x_{j+1} - x_j| - l = 0 を
-        /// 対称三重対角直接法（O(N) Thomas 法、Zero-GC）で一括収束させ、運動量保存で位置を更新する。
+        /// 倍精度対称三重対角直接法（O(N) Thomas 法、Zero-GC）で一括収束させ、運動量保存で位置を更新する。
+        /// 質量比の大きい有効系（例: w0=0, w1=1e8, w2=1）を誤って特異棄却しないよう倍精度＋行列スケール床を使用し、
+        /// 真に特異・非有限ピボットが生じた場合は黙って行をゼロ化せず Root-to-Tip Gauss-Seidel 軸距離射影へフォールバックする。
         /// </summary>
         public static void SolveAxialStretchTridiagonal(PonytailState state, int rodIndex)
         {
@@ -126,26 +131,27 @@ namespace Babinski.Physics.Constraints
             }
 
             // Pass 1: 対称三重対角系 (-w_j (u_{j-1}·u_j)) dλ_{j-1} + (w_j + w_{j+1}) dλ_j - w_{j+1} (u_j·u_{j+1}) dλ_{j+1} = -(L_j - l) を構築
+            double maxActiveDiag = 0.0;
             for (int j = 0; j < segCount; j++)
             {
                 int nodeA = state.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                float wA = state.InvMasses[nodeA];
-                float wB = state.InvMasses[nodeB];
-                float wSum = wA + wB;
+                double wA = state.InvMasses[nodeA];
+                double wB = state.InvMasses[nodeB];
+                double wSum = wA + wB;
 
                 float3 delta = state.Positions[nodeB] - state.Positions[nodeA];
                 float distSq = math.lengthsq(delta);
-                float dist;
+                double dist;
                 float3 dir;
                 if (distSq > DistanceDegenerateSq && math.isfinite(distSq))
                 {
-                    dist = math.sqrt(distSq);
-                    dir = delta / dist;
+                    dist = math.sqrt((double)distSq);
+                    dir = delta / (float)dist;
                 }
                 else
                 {
-                    dist = 0.0f;
+                    dist = 0.0;
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
                     dir = math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdx]), new float3(0.0f, 0.0f, 1.0f));
                 }
@@ -153,68 +159,98 @@ namespace Babinski.Physics.Constraints
                 state.StretchScratchDirs[j] = dir;
                 if (wSum <= DenomEpsilon)
                 {
-                    state.StretchScratchDiag[j] = 1.0f;
-                    state.StretchScratchRhs[j] = 0.0f;
+                    // 両端固定セグメント（wA == 0 && wB == 0）は独立単位行として分離
+                    state.StretchScratchDiag[j] = 1.0;
+                    state.StretchScratchRhs[j] = 0.0;
                 }
                 else
                 {
                     state.StretchScratchDiag[j] = wSum;
                     state.StretchScratchRhs[j] = -(dist - segmentLength);
+                    if (wSum > maxActiveDiag)
+                    {
+                        maxActiveDiag = wSum;
+                    }
                 }
+            }
+
+            if (maxActiveDiag <= DenomEpsilon)
+            {
+                return;
             }
 
             for (int j = 0; j < segCount - 1; j++)
             {
                 int sharedNode = state.GetNodeIndex(rodIndex, j + 1);
-                float wShared = state.InvMasses[sharedNode];
+                double wShared = state.InvMasses[sharedNode];
                 state.StretchScratchUpper[j] = wShared > DenomEpsilon
-                    ? -wShared * math.dot(state.StretchScratchDirs[j], state.StretchScratchDirs[j + 1])
-                    : 0.0f;
+                    ? -wShared * (double)math.dot(state.StretchScratchDirs[j], state.StretchScratchDirs[j + 1])
+                    : 0.0;
             }
 
-            state.StretchScratchUpper[segCount - 1] = 0.0f;
+            state.StretchScratchUpper[segCount - 1] = 0.0;
 
-            // Pass 2: Thomas 前進消去（対称行列のため lower[j] == prevRawUpper）
-            float prevRawUpper = 0.0f;
+            // Pass 2: 倍精度 Thomas 前進消去（行列全体スケール基準のピボット床を使用し、高質量比の有効ピボットを保持）
+            double pivotFloor = math.max(DoublePivotAbsFloor, maxActiveDiag * DoublePivotRelFloor);
+            double prevRawUpper = 0.0;
+            bool solverValid = true;
+
             for (int j = 0; j < segCount; j++)
             {
-                float rawDiag = state.StretchScratchDiag[j];
-                float rawUpper = state.StretchScratchUpper[j];
-                float rhs = state.StretchScratchRhs[j];
+                double rawDiag = state.StretchScratchDiag[j];
+                double rawUpper = state.StretchScratchUpper[j];
+                double rhs = state.StretchScratchRhs[j];
 
-                float denom = rawDiag;
+                double denom = rawDiag;
                 if (j > 0)
                 {
                     denom -= prevRawUpper * state.StretchScratchUpper[j - 1];
                     rhs -= prevRawUpper * state.StretchScratchRhs[j - 1];
                 }
 
-                float pivotFloor = math.max(DenomEpsilon, rawDiag * TridiagonalPivotRelFloor);
                 if (!math.isfinite(denom) || denom <= pivotFloor)
                 {
-                    state.StretchScratchUpper[j] = 0.0f;
-                    state.StretchScratchRhs[j] = 0.0f;
-                }
-                else
-                {
-                    float invDenom = 1.0f / denom;
-                    state.StretchScratchUpper[j] = rawUpper * invDenom;
-                    state.StretchScratchRhs[j] = rhs * invDenom;
+                    solverValid = false;
+                    break;
                 }
 
+                double invDenom = 1.0 / denom;
+                state.StretchScratchUpper[j] = rawUpper * invDenom;
+                state.StretchScratchRhs[j] = rhs * invDenom;
                 prevRawUpper = rawUpper;
             }
 
-            // Pass 3: 後退代入
-            for (int j = segCount - 2; j >= 0; j--)
+            // Pass 3: 後退代入＋全解有限検証
+            if (solverValid)
             {
-                state.StretchScratchRhs[j] -= state.StretchScratchUpper[j] * state.StretchScratchRhs[j + 1];
+                for (int j = segCount - 2; j >= 0; j--)
+                {
+                    double val = state.StretchScratchRhs[j] - state.StretchScratchUpper[j] * state.StretchScratchRhs[j + 1];
+                    if (!math.isfinite(val))
+                    {
+                        solverValid = false;
+                        break;
+                    }
+
+                    state.StretchScratchRhs[j] = val;
+                }
+
+                if (solverValid && !math.isfinite(state.StretchScratchRhs[segCount - 1]))
+                {
+                    solverValid = false;
+                }
             }
 
-            // Pass 4: 運動量保存による位置更新および LambdaStretchShear 累積
+            if (!solverValid)
+            {
+                ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                return;
+            }
+
+            // Pass 4: 全解検証済みのため運動量保存で位置更新および LambdaStretchShear 累積
             for (int j = 0; j < segCount; j++)
             {
-                float dLambda = state.StretchScratchRhs[j];
+                float dLambda = (float)state.StretchScratchRhs[j];
                 if (!math.isfinite(dLambda) || dLambda == 0.0f)
                 {
                     continue;
@@ -241,12 +277,68 @@ namespace Babinski.Physics.Constraints
             }
         }
 
+        private static void ProjectAxialStretchGaussSeidelFallback(PonytailState state, int rodIndex)
+        {
+            float segmentLength = state.SegmentLength;
+            for (int j = 0; j < state.SegmentsPerRod; j++)
+            {
+                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeB = nodeA + 1;
+                float wA = state.InvMasses[nodeA];
+                float wB = state.InvMasses[nodeB];
+                float wSum = wA + wB;
+                if (wSum <= DenomEpsilon)
+                {
+                    continue;
+                }
+
+                float3 delta = state.Positions[nodeB] - state.Positions[nodeA];
+                float distSq = math.lengthsq(delta);
+                float dist;
+                float3 dir;
+                if (distSq > DistanceDegenerateSq && math.isfinite(distSq))
+                {
+                    dist = math.sqrt(distSq);
+                    dir = delta / dist;
+                }
+                else
+                {
+                    dist = 0.0f;
+                    int segIdxFallback = state.GetSegmentIndex(rodIndex, j);
+                    dir = math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdxFallback]), new float3(0.0f, 0.0f, 1.0f));
+                }
+
+                float dLambda = -(dist - segmentLength) / wSum;
+                if (!math.isfinite(dLambda) || dLambda == 0.0f)
+                {
+                    continue;
+                }
+
+                int segIdx = state.GetSegmentIndex(rodIndex, j);
+                float3 dLambdaVec = dir * dLambda;
+                state.LambdaStretchShear[segIdx] += dLambdaVec;
+                if (wA > 0.0f)
+                {
+                    state.Positions[nodeA] -= wA * dLambdaVec;
+                }
+
+                if (wB > 0.0f)
+                {
+                    state.Positions[nodeB] += wB * dLambdaVec;
+                }
+            }
+        }
+
         /// <summary>
         /// 根元固定端（スロット 0）および全 Bend-Twist 関節（スロット 1..N-1）を
-        /// O(N) 三重対角直接法（Thomas 法、Zero-GC）で 3 軸同時に一括収束させる。
-        /// 高減衰比（gamma = beta_bt / dt）でも対角優位行列を 1 パスで厳密解決し、タイムステップ依存の収束劣化を防ぐ。
-        /// 根元固定端の減衰比は急旋回時の粘性ロックを防ぐため MaxRootOrientationDampingBeta (0.004 s) で上限管理する。
-        /// NaN / -Infinity コンプライアンスは既存制約と同様に ArgumentException を送出し、負の有限値は 0 へ安全クランプする。
+        /// 倍精度・完全 3x3 ブロック対称 SPD 三重対角直接法（O(N) Block Thomas 法、Zero-GC）で一括収束させる。
+        /// - スロット 0 契約: <paramref name="rootCompliance"/> が有限（<c>rootActive == true</c>）なら、スロット 0 は
+        ///   根元姿勢制約として共有セグメント seg0 を介しスロット 1 と対称結合（<c>L[1] = transpose(U[0])</c>）される。
+        ///   <see cref="float.PositiveInfinity"/>（自由ヒンジ）ならスロット 0 は単位行列へ分離され結合項はゼロとなる。
+        /// - 完全 3x3 結合: 隣接参照フレーム間の全 3x3 回転行列 <c>R_rel = R_{k-1}^T R_k</c> を用い、曲げ軸間・曲げ-ねじれ結合を正確に保持する。
+        /// - 対称性・原子性: 同一の減衰比 <c>gamma</c> を用いて対称 SPD ブロック系を構成し、万一ブロック反転や回転更新量に
+        ///   非有限・特異が生じた場合はラグランジュ乗数・姿勢を一切部分更新せず既存の GS 制約射影へ安全フォールバックする。
+        /// - NaN / -Infinity コンプライアンスの検証は <paramref name="dt"/> やスクラッチ検査より前に必ず実行する。
         /// </summary>
         public static void SolveBendTwistAndRootTridiagonal(
             PonytailState state,
@@ -257,22 +349,13 @@ namespace Babinski.Physics.Constraints
             float dampingBeta,
             float dt)
         {
+            // 1. コンプライアンス契約検証を最優先で実行（dt <= 0 やスクラッチ未確保でも NaN / -Infinity を無言スキップしない）
             if (math.isnan(rootCompliance) || float.IsNegativeInfinity(rootCompliance))
             {
                 throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(rootCompliance));
             }
 
             int segCount = state.SegmentsPerRod;
-            if (segCount <= 0 ||
-                dt <= 0.0f ||
-                !math.isfinite(dt) ||
-                !state.BendScratchDiag.IsCreated ||
-                state.BendScratchDiag.Length < segCount)
-            {
-                return;
-            }
-
-            // コンプライアンス検証を先行実施（NaN / -Infinity を無言スキップしない既存契約を維持）
             int jointCount = segCount - 1;
             for (int j = 0; j < jointCount; j++)
             {
@@ -290,57 +373,71 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
-            float invDt = 1.0f / dt;
-            float invDtSq = invDt * invDt;
-            float safeBeta = math.max(0.0f, dampingBeta);
-            float gammaBt = safeBeta * invDt;
-            float gammaRoot = math.min(safeBeta, MaxRootOrientationDampingBeta) * invDt;
-            float onePlusGammaBt = 1.0f + gammaBt;
-            float onePlusGammaRoot = 1.0f + gammaRoot;
+            if (segCount <= 0 ||
+                dt <= 0.0f ||
+                !math.isfinite(dt) ||
+                !state.BendScratchDiag.IsCreated ||
+                state.BendScratchDiag.Length < segCount ||
+                !state.BendScratchDeltaThetas.IsCreated ||
+                state.BendScratchDeltaThetas.Length < segCount)
+            {
+                return;
+            }
+
+            // 2. dt・dampingBeta の有限安全クランプ（極小 dt での invDtSq = Inf や NaN dampingBeta による Inf*0=NaN を防止）
+            double safeDt = math.max((double)dt, MinSafeDt);
+            double invDt = 1.0 / safeDt;
+            double invDtSq = invDt * invDt;
+            double safeBeta = math.isfinite(dampingBeta) ? math.max(0.0, (double)dampingBeta) : 0.0;
+            double gamma = safeBeta * invDt;
+            double onePlusGamma = 1.0 + gamma;
 
             quaternion qTie = math.normalizesafe(targetRotation, quaternion.identity);
             quaternion qPrevTie = math.normalizesafe(prevTargetRotation, quaternion.identity);
 
-            // Pass 1: 対角・RHS・参照フレームを全スロット（0: RootOrientation, 1..N-1: Bend-Twist）に構築
-            // スロット 0（RootOrientation）
+            // Pass 1: 全スロット（0: RootOrientation, 1..N-1: Bend-Twist）の対角 3x3 ブロック・RHS・参照回転を構築
             int seg0 = state.GetSegmentIndex(rodIndex, 0);
-            float wQ0 = state.InvInertias[seg0];
+            double wQ0 = state.InvInertias[seg0];
             bool rootActive = !float.IsPositiveInfinity(rootCompliance) && wQ0 > DenomEpsilon;
+
             state.BendScratchRefRotations[0] = qTie;
-            state.BendScratchLower[0] = float3.zero;
-            state.BendScratchUpper[0] = float3.zero;
+            state.BendScratchLower[0] = double3x3.zero;
+            state.BendScratchUpper[0] = double3x3.zero;
 
             if (rootActive)
             {
-                float safeRootComp = math.max(0.0f, rootCompliance);
-                float alphaTildeRoot = safeRootComp * invDtSq;
-                float denomRoot = onePlusGammaRoot * wQ0 + alphaTildeRoot;
-                if (denomRoot > DenomEpsilon)
+                double safeRootComp = math.max(0.0, (double)rootCompliance);
+                double alphaTildeRoot = safeRootComp * invDtSq;
+                double denomRoot = onePlusGamma * wQ0 + alphaTildeRoot;
+                if (math.isfinite(denomRoot) && denomRoot > DenomEpsilon)
                 {
-                    quaternion q0 = state.Orientations[seg0];
+                    quaternion q0 = math.normalizesafe(state.Orientations[seg0], quaternion.identity);
+                    quaternion prevQ0 = math.normalizesafe(state.PrevOrientations[seg0], quaternion.identity);
                     float3 c0 = CosseratMath.ComputeDarbouxError(qTie, q0, 0.0f, float3.zero);
-                    float3 c0Prev = gammaRoot > 0.0f
-                        ? CosseratMath.ComputeDarbouxError(qPrevTie, state.PrevOrientations[seg0], 0.0f, float3.zero)
+                    float3 c0Prev = gamma > 0.0
+                        ? CosseratMath.ComputeDarbouxError(qPrevTie, prevQ0, 0.0f, float3.zero)
                         : c0;
                     float3 lambda0 = state.LambdaRootOrientation[rodIndex];
 
-                    state.BendScratchDiag[0] = new float3(denomRoot, denomRoot, denomRoot);
-                    state.BendScratchRhs[0] = -(c0 + alphaTildeRoot * lambda0 + gammaRoot * (c0 - c0Prev));
+                    state.BendScratchDiag[0] = MakeDiagDouble3x3(denomRoot, denomRoot, denomRoot);
+                    state.BendScratchRhs[0] = new double3(
+                        -(c0.x + alphaTildeRoot * lambda0.x + gamma * (c0.x - c0Prev.x)),
+                        -(c0.y + alphaTildeRoot * lambda0.y + gamma * (c0.y - c0Prev.y)),
+                        -(c0.z + alphaTildeRoot * lambda0.z + gamma * (c0.z - c0Prev.z)));
                 }
                 else
                 {
                     rootActive = false;
-                    state.BendScratchDiag[0] = new float3(1.0f, 1.0f, 1.0f);
-                    state.BendScratchRhs[0] = float3.zero;
+                    state.BendScratchDiag[0] = double3x3.identity;
+                    state.BendScratchRhs[0] = double3.zero;
                 }
             }
             else
             {
-                state.BendScratchDiag[0] = new float3(1.0f, 1.0f, 1.0f);
-                state.BendScratchRhs[0] = float3.zero;
+                state.BendScratchDiag[0] = double3x3.identity;
+                state.BendScratchRhs[0] = double3.zero;
             }
 
-            // スロット k = j + 1（Bend-Twist 関節 j = 0..segCount-2）
             float segmentLength = state.SegmentLength;
             for (int j = 0; j < jointCount; j++)
             {
@@ -349,233 +446,355 @@ namespace Babinski.Physics.Constraints
                 int segB = segA + 1;
 
                 quaternion qA = math.normalizesafe(state.Orientations[segA], quaternion.identity);
+                quaternion qB = math.normalizesafe(state.Orientations[segB], quaternion.identity);
                 state.BendScratchRefRotations[slot] = qA;
-                state.BendScratchLower[slot] = float3.zero;
-                state.BendScratchUpper[slot] = float3.zero;
+                state.BendScratchLower[slot] = double3x3.zero;
+                state.BendScratchUpper[slot] = double3x3.zero;
 
                 float alphaBend = state.BendCompliances[segA];
                 float alphaTwist = state.TwistCompliances[segA];
                 bool hasBend = !float.IsPositiveInfinity(alphaBend);
                 bool hasTwist = !float.IsPositiveInfinity(alphaTwist);
-                float wA = state.InvInertias[segA];
-                float wB = state.InvInertias[segB];
-                float wSum = wA + wB;
+                double wA = state.InvInertias[segA];
+                double wB = state.InvInertias[segB];
+                double wSum = wA + wB;
 
                 if ((!hasBend && !hasTwist) || wSum <= DenomEpsilon)
                 {
-                    state.BendScratchDiag[slot] = new float3(1.0f, 1.0f, 1.0f);
-                    state.BendScratchRhs[slot] = float3.zero;
+                    state.BendScratchDiag[slot] = double3x3.identity;
+                    state.BendScratchRhs[slot] = double3.zero;
                     continue;
                 }
 
-                quaternion qB = state.Orientations[segB];
                 float3 restDarboux = state.RestDarboux[segA];
                 float3 c = CosseratMath.ComputeDarbouxError(qA, qB, segmentLength, restDarboux);
-                float3 cPrev = gammaBt > 0.0f
-                    ? CosseratMath.ComputeDarbouxError(state.PrevOrientations[segA], state.PrevOrientations[segB], segmentLength, restDarboux)
-                    : c;
-                float3 lambda = state.LambdaBendTwist[segA];
-                float effectiveW = onePlusGammaBt * wSum;
+                float3 cPrev;
+                if (gamma > 0.0)
+                {
+                    quaternion prevA = math.normalizesafe(state.PrevOrientations[segA], quaternion.identity);
+                    quaternion prevB = math.normalizesafe(state.PrevOrientations[segB], quaternion.identity);
+                    cPrev = CosseratMath.ComputeDarbouxError(prevA, prevB, segmentLength, restDarboux);
+                }
+                else
+                {
+                    cPrev = c;
+                }
 
-                float3 diag = new float3(1.0f, 1.0f, 1.0f);
-                float3 rhs = float3.zero;
+                float3 lambda = state.LambdaBendTwist[segA];
+                double effectiveW = onePlusGamma * wSum;
+
+                double dX = 1.0;
+                double dY = 1.0;
+                double dZ = 1.0;
+                double rX = 0.0;
+                double rY = 0.0;
+                double rZ = 0.0;
 
                 if (hasBend)
                 {
-                    float alphaTildeBend = math.max(0.0f, alphaBend) * invDtSq;
-                    float denomBend = effectiveW + alphaTildeBend;
-                    if (denomBend > DenomEpsilon)
+                    double alphaTildeBend = math.max(0.0, (double)alphaBend) * invDtSq;
+                    double denomBend = effectiveW + alphaTildeBend;
+                    if (math.isfinite(denomBend) && denomBend > DenomEpsilon)
                     {
-                        diag.x = denomBend;
-                        diag.y = denomBend;
-                        rhs.x = -(c.x + alphaTildeBend * lambda.x + gammaBt * (c.x - cPrev.x));
-                        rhs.y = -(c.y + alphaTildeBend * lambda.y + gammaBt * (c.y - cPrev.y));
+                        dX = denomBend;
+                        dY = denomBend;
+                        rX = -(c.x + alphaTildeBend * lambda.x + gamma * (c.x - cPrev.x));
+                        rY = -(c.y + alphaTildeBend * lambda.y + gamma * (c.y - cPrev.y));
                     }
                 }
 
                 if (hasTwist)
                 {
-                    float alphaTildeTwist = math.max(0.0f, alphaTwist) * invDtSq;
-                    float denomTwist = effectiveW + alphaTildeTwist;
-                    if (denomTwist > DenomEpsilon)
+                    double alphaTildeTwist = math.max(0.0, (double)alphaTwist) * invDtSq;
+                    double denomTwist = effectiveW + alphaTildeTwist;
+                    if (math.isfinite(denomTwist) && denomTwist > DenomEpsilon)
                     {
-                        diag.z = denomTwist;
-                        rhs.z = -(c.z + alphaTildeTwist * lambda.z + gammaBt * (c.z - cPrev.z));
+                        dZ = denomTwist;
+                        rZ = -(c.z + alphaTildeTwist * lambda.z + gamma * (c.z - cPrev.z));
                     }
                 }
 
-                state.BendScratchDiag[slot] = diag;
-                state.BendScratchRhs[slot] = rhs;
+                state.BendScratchDiag[slot] = MakeDiagDouble3x3(dX, dY, dZ);
+                state.BendScratchRhs[slot] = new double3(rX, rY, rZ);
             }
 
-            // Pass 2: 隣接スロット間の共有セグメント（slot k-1 と slot k は segment k-1 を共有）結合を設定
+            // Pass 2: 隣接スロット間の共有セグメント（slot k-1 と slot k は segment k-1 を共有）に対する完全 3x3 対称結合を構築
             for (int k = 1; k < segCount; k++)
             {
                 int sharedSegIdx = state.GetSegmentIndex(rodIndex, k - 1);
-                float wShared = state.InvInertias[sharedSegIdx];
+                double wShared = state.InvInertias[sharedSegIdx];
                 if (wShared <= DenomEpsilon)
                 {
                     continue;
                 }
 
-                bool prevBendActive = (k == 1)
-                    ? rootActive
-                    : (!float.IsPositiveInfinity(state.BendCompliances[state.GetSegmentIndex(rodIndex, k - 2)]) &&
-                       state.InvInertias[state.GetSegmentIndex(rodIndex, k - 2)] + wShared > DenomEpsilon);
-                bool prevTwistActive = (k == 1)
-                    ? rootActive
-                    : (!float.IsPositiveInfinity(state.TwistCompliances[state.GetSegmentIndex(rodIndex, k - 2)]) &&
-                       state.InvInertias[state.GetSegmentIndex(rodIndex, k - 2)] + wShared > DenomEpsilon);
+                bool prevBendActive;
+                bool prevTwistActive;
+                if (k == 1)
+                {
+                    prevBendActive = rootActive;
+                    prevTwistActive = rootActive;
+                }
+                else
+                {
+                    int prevSegA = state.GetSegmentIndex(rodIndex, k - 2);
+                    bool prevWSumOk = (state.InvInertias[prevSegA] + wShared) > DenomEpsilon;
+                    prevBendActive = prevWSumOk && !float.IsPositiveInfinity(state.BendCompliances[prevSegA]);
+                    prevTwistActive = prevWSumOk && !float.IsPositiveInfinity(state.TwistCompliances[prevSegA]);
+                }
 
-                int currSegA = sharedSegIdx;
-                bool currBendActive = !float.IsPositiveInfinity(state.BendCompliances[currSegA]) &&
-                                      (wShared + state.InvInertias[currSegA + 1] > DenomEpsilon);
-                bool currTwistActive = !float.IsPositiveInfinity(state.TwistCompliances[currSegA]) &&
-                                       (wShared + state.InvInertias[currSegA + 1] > DenomEpsilon);
+                bool currWSumOk = (wShared + state.InvInertias[sharedSegIdx + 1]) > DenomEpsilon;
+                bool currBendActive = currWSumOk && !float.IsPositiveInfinity(state.BendCompliances[sharedSegIdx]);
+                bool currTwistActive = currWSumOk && !float.IsPositiveInfinity(state.TwistCompliances[sharedSegIdx]);
 
-                if ((!prevBendActive || !currBendActive) && (!prevTwistActive || !currTwistActive))
+                if ((!prevBendActive && !prevTwistActive) || (!currBendActive && !currTwistActive))
                 {
                     continue;
                 }
 
-                // 共有セグメントを挟む2つの参照フレーム間の回転行列対角成分 s = (R_{k-1}^T R_k)_{aa} in [-1, 1]
+                // R_rel = R_{k-1}^T * R_k（完全 3x3 回転行列）に対し、無効軸の行・列をマスクして対称性 L[k] = transpose(U[k-1]) を厳密維持
                 quaternion qRel = math.mul(
                     math.conjugate(state.BendScratchRefRotations[k - 1]),
                     state.BendScratchRefRotations[k]);
-                float4 qv = qRel.value;
-                float xx = qv.x * qv.x;
-                float yy = qv.y * qv.y;
-                float zz = qv.z * qv.z;
-                float3 axisDots = new float3(
-                    math.clamp(1.0f - 2.0f * (yy + zz), -1.0f, 1.0f),
-                    math.clamp(1.0f - 2.0f * (xx + zz), -1.0f, 1.0f),
-                    math.clamp(1.0f - 2.0f * (xx + yy), -1.0f, 1.0f));
+                double3x3 rRel = QuaternionToDouble3x3(qRel);
+                double scale = -onePlusGamma * wShared;
 
-                float prevOnePlusGamma = (k == 1) ? onePlusGammaRoot : onePlusGammaBt;
-                float3 uPrev = state.BendScratchUpper[k - 1];
-                float3 lCurr = state.BendScratchLower[k];
+                double3 prevMask = new double3(prevBendActive ? 1.0 : 0.0, prevBendActive ? 1.0 : 0.0, prevTwistActive ? 1.0 : 0.0);
+                double3 currMask = new double3(currBendActive ? 1.0 : 0.0, currBendActive ? 1.0 : 0.0, currTwistActive ? 1.0 : 0.0);
 
-                if (prevBendActive && currBendActive)
-                {
-                    uPrev.x = -prevOnePlusGamma * wShared * axisDots.x;
-                    uPrev.y = -prevOnePlusGamma * wShared * axisDots.y;
-                    lCurr.x = -onePlusGammaBt * wShared * axisDots.x;
-                    lCurr.y = -onePlusGammaBt * wShared * axisDots.y;
-                }
+                // U[k-1]_{ij} = scale * prevMask[i] * R_rel_{ij} * currMask[j]
+                double3 col0 = (rRel.c0 * prevMask) * (scale * currMask.x);
+                double3 col1 = (rRel.c1 * prevMask) * (scale * currMask.y);
+                double3 col2 = (rRel.c2 * prevMask) * (scale * currMask.z);
+                double3x3 uBlock = new double3x3(col0, col1, col2);
 
-                if (prevTwistActive && currTwistActive)
-                {
-                    uPrev.z = -prevOnePlusGamma * wShared * axisDots.z;
-                    lCurr.z = -onePlusGammaBt * wShared * axisDots.z;
-                }
-
-                state.BendScratchUpper[k - 1] = uPrev;
-                state.BendScratchLower[k] = lCurr;
+                state.BendScratchUpper[k - 1] = uBlock;
+                state.BendScratchLower[k] = math.transpose(uBlock);
             }
 
-            // Pass 3: 3 軸独立 Thomas 前進消去
-            float3 prevUPrime = float3.zero;
-            float3 prevRPrime = float3.zero;
+            // Pass 3: 倍精度 3x3 ブロック Thomas 前進消去（Schur 補行列の反転失敗時は部分コミットせず GS フォールバック）
+            bool solverValid = true;
             for (int k = 0; k < segCount; k++)
             {
-                float3 l = state.BendScratchLower[k];
-                float3 d = state.BendScratchDiag[k];
-                float3 u = state.BendScratchUpper[k];
-                float3 r = state.BendScratchRhs[k];
+                double3x3 schur = (k == 0)
+                    ? state.BendScratchDiag[0]
+                    : state.BendScratchDiag[k] - math.mul(state.BendScratchLower[k], state.BendScratchUpper[k - 1]);
+                double3 rhs = (k == 0)
+                    ? state.BendScratchRhs[0]
+                    : state.BendScratchRhs[k] - math.mul(state.BendScratchLower[k], state.BendScratchRhs[k - 1]);
 
-                float3 uPrime;
-                float3 rPrime;
-
-                float denomX = d.x - l.x * prevUPrime.x;
-                if (!math.isfinite(denomX) || denomX <= math.max(DenomEpsilon, d.x * TridiagonalPivotRelFloor))
+                if (!TryInvertDouble3x3(schur, out double3x3 schurInv))
                 {
-                    uPrime.x = 0.0f;
-                    rPrime.x = 0.0f;
-                }
-                else
-                {
-                    float invX = 1.0f / denomX;
-                    uPrime.x = u.x * invX;
-                    rPrime.x = (r.x - l.x * prevRPrime.x) * invX;
+                    solverValid = false;
+                    break;
                 }
 
-                float denomY = d.y - l.y * prevUPrime.y;
-                if (!math.isfinite(denomY) || denomY <= math.max(DenomEpsilon, d.y * TridiagonalPivotRelFloor))
+                double3 rPrime = math.mul(schurInv, rhs);
+                if (!math.all(math.isfinite(rPrime)))
                 {
-                    uPrime.y = 0.0f;
-                    rPrime.y = 0.0f;
-                }
-                else
-                {
-                    float invY = 1.0f / denomY;
-                    uPrime.y = u.y * invY;
-                    rPrime.y = (r.y - l.y * prevRPrime.y) * invY;
+                    solverValid = false;
+                    break;
                 }
 
-                float denomZ = d.z - l.z * prevUPrime.z;
-                if (!math.isfinite(denomZ) || denomZ <= math.max(DenomEpsilon, d.z * TridiagonalPivotRelFloor))
-                {
-                    uPrime.z = 0.0f;
-                    rPrime.z = 0.0f;
-                }
-                else
-                {
-                    float invZ = 1.0f / denomZ;
-                    uPrime.z = u.z * invZ;
-                    rPrime.z = (r.z - l.z * prevRPrime.z) * invZ;
-                }
-
-                state.BendScratchUpper[k] = uPrime;
                 state.BendScratchRhs[k] = rPrime;
-                prevUPrime = uPrime;
-                prevRPrime = rPrime;
+                if (k < segCount - 1)
+                {
+                    double3x3 uPrime = math.mul(schurInv, state.BendScratchUpper[k]);
+                    if (!IsFiniteDouble3x3(uPrime))
+                    {
+                        solverValid = false;
+                        break;
+                    }
+
+                    state.BendScratchUpper[k] = uPrime;
+                }
+                else
+                {
+                    state.BendScratchUpper[k] = double3x3.zero;
+                }
             }
 
-            // Pass 4: 3 軸独立後退代入
-            for (int k = segCount - 2; k >= 0; k--)
+            // Pass 4: ブロック後退代入
+            if (solverValid)
             {
-                state.BendScratchRhs[k] -= state.BendScratchUpper[k] * state.BendScratchRhs[k + 1];
+                for (int k = segCount - 2; k >= 0; k--)
+                {
+                    double3 sol = state.BendScratchRhs[k] - math.mul(state.BendScratchUpper[k], state.BendScratchRhs[k + 1]);
+                    if (!math.all(math.isfinite(sol)))
+                    {
+                        solverValid = false;
+                        break;
+                    }
+
+                    state.BendScratchRhs[k] = sol;
+                }
             }
 
-            // Pass 5: ラグランジュ乗数更新と各セグメントへの合成回転適用
-            float3 dLambdaWorldPrev = float3.zero;
+            // Pass 5a: 全セグメントの合成回転増分 dThetaWorld を事前計算し、状態コミット前に全要素の有限性を検証する
+            if (solverValid)
+            {
+                float3 dLambdaWorldPrev = float3.zero;
+                if (rootActive)
+                {
+                    float3 dLambda0 = (float3)state.BendScratchRhs[0];
+                    if (!math.all(math.isfinite(dLambda0)))
+                    {
+                        solverValid = false;
+                    }
+                    else
+                    {
+                        dLambdaWorldPrev = math.mul(state.BendScratchRefRotations[0], dLambda0);
+                    }
+                }
+
+                for (int j = 0; j < segCount && solverValid; j++)
+                {
+                    int segIdx = state.GetSegmentIndex(rodIndex, j);
+                    float3 dLambdaWorldNext = float3.zero;
+
+                    if (j < jointCount)
+                    {
+                        float3 dLambdaJoint = (float3)state.BendScratchRhs[j + 1];
+                        if (!math.all(math.isfinite(dLambdaJoint)))
+                        {
+                            solverValid = false;
+                            break;
+                        }
+
+                        dLambdaWorldNext = math.mul(state.BendScratchRefRotations[j + 1], dLambdaJoint);
+                    }
+
+                    float wQ = state.InvInertias[segIdx];
+                    float3 dThetaWorld = wQ > 0.0f ? wQ * (dLambdaWorldPrev - dLambdaWorldNext) : float3.zero;
+                    if (!math.all(math.isfinite(dThetaWorld)))
+                    {
+                        solverValid = false;
+                        break;
+                    }
+
+                    state.BendScratchDeltaThetas[j] = dThetaWorld;
+                    dLambdaWorldPrev = dLambdaWorldNext;
+                }
+            }
+
+            if (!solverValid)
+            {
+                // 特異・非有限発生時はラグランジュ乗数・姿勢を一切汚染せず、既存 GS 射影へ安全フォールバック
+                float safeBetaFloat = (float)safeBeta;
+                ProjectRootOrientation(state, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
+                ProjectBendTwistRootToTip(state, rodIndex, dt, safeBetaFloat);
+                return;
+            }
+
+            // Pass 5b: 全検証通過後にのみラグランジュ乗数と各セグメント姿勢を原子的にコミット
             if (rootActive)
             {
-                float3 dLambda0 = state.BendScratchRhs[0];
-                if (math.all(math.isfinite(dLambda0)) && math.lengthsq(dLambda0) > 0.0f)
+                float3 dLambda0 = (float3)state.BendScratchRhs[0];
+                if (math.lengthsq(dLambda0) > 0.0f)
                 {
                     state.LambdaRootOrientation[rodIndex] += dLambda0;
-                    dLambdaWorldPrev = math.mul(state.BendScratchRefRotations[0], dLambda0);
                 }
             }
 
             for (int j = 0; j < segCount; j++)
             {
                 int segIdx = state.GetSegmentIndex(rodIndex, j);
-                float3 dLambdaWorldNext = float3.zero;
-
                 if (j < jointCount)
                 {
-                    float3 dLambdaJoint = state.BendScratchRhs[j + 1];
-                    if (math.all(math.isfinite(dLambdaJoint)) && math.lengthsq(dLambdaJoint) > 0.0f)
+                    float3 dLambdaJoint = (float3)state.BendScratchRhs[j + 1];
+                    if (math.lengthsq(dLambdaJoint) > 0.0f)
                     {
                         state.LambdaBendTwist[segIdx] += dLambdaJoint;
-                        dLambdaWorldNext = math.mul(state.BendScratchRefRotations[j + 1], dLambdaJoint);
                     }
                 }
 
-                float wQ = state.InvInertias[segIdx];
-                if (wQ > 0.0f)
+                float3 dThetaWorld = state.BendScratchDeltaThetas[j];
+                if (math.lengthsq(dThetaWorld) > 0.0f)
                 {
-                    float3 dThetaWorld = wQ * (dLambdaWorldPrev - dLambdaWorldNext);
-                    if (math.all(math.isfinite(dThetaWorld)) && math.lengthsq(dThetaWorld) > 0.0f)
-                    {
-                        state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(state.Orientations[segIdx], dThetaWorld);
-                    }
+                    quaternion qCurr = math.normalizesafe(state.Orientations[segIdx], quaternion.identity);
+                    state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(qCurr, dThetaWorld);
                 }
-
-                dLambdaWorldPrev = dLambdaWorldNext;
             }
+        }
+
+        private static double3x3 MakeDiagDouble3x3(double d0, double d1, double d2)
+        {
+            return new double3x3(
+                new double3(d0, 0.0, 0.0),
+                new double3(0.0, d1, 0.0),
+                new double3(0.0, 0.0, d2));
+        }
+
+        private static double3x3 QuaternionToDouble3x3(quaternion qRaw)
+        {
+            quaternion q = math.normalizesafe(qRaw, quaternion.identity);
+            double x = q.value.x;
+            double y = q.value.y;
+            double z = q.value.z;
+            double w = q.value.w;
+
+            double xx = x * x;
+            double yy = y * y;
+            double zz = z * z;
+            double xy = x * y;
+            double xz = x * z;
+            double yz = y * z;
+            double xw = x * w;
+            double yw = y * w;
+            double zw = z * w;
+
+            // 列優先（double3x3(c0, c1, c2)）
+            return new double3x3(
+                new double3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + zw), 2.0 * (xz - yw)),
+                new double3(2.0 * (xy - zw), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + xw)),
+                new double3(2.0 * (xz + yw), 2.0 * (yz - xw), 1.0 - 2.0 * (xx + yy)));
+        }
+
+        private static bool IsFiniteDouble3x3(in double3x3 m)
+        {
+            return math.all(math.isfinite(m.c0)) &&
+                   math.all(math.isfinite(m.c1)) &&
+                   math.all(math.isfinite(m.c2));
+        }
+
+        private static bool TryInvertDouble3x3(in double3x3 m, out double3x3 inv)
+        {
+            inv = double3x3.zero;
+            if (!IsFiniteDouble3x3(m))
+            {
+                return false;
+            }
+
+            double a00 = m.c0.x, a01 = m.c1.x, a02 = m.c2.x;
+            double a10 = m.c0.y, a11 = m.c1.y, a12 = m.c2.y;
+            double a20 = m.c0.z, a21 = m.c1.z, a22 = m.c2.z;
+
+            double c00 = a11 * a22 - a12 * a21;
+            double c01 = a12 * a20 - a10 * a22;
+            double c02 = a10 * a21 - a11 * a20;
+
+            double det = a00 * c00 + a01 * c01 + a02 * c02;
+            double diagScale = math.max(math.abs(a00), math.max(math.abs(a11), math.abs(a22)));
+            double detFloor = math.max(BlockDetAbsFloor, diagScale * diagScale * diagScale * BlockDetRelFloor);
+
+            if (!math.isfinite(det) || math.abs(det) <= detFloor)
+            {
+                return false;
+            }
+
+            double invDet = 1.0 / det;
+            double c10 = a02 * a21 - a01 * a22;
+            double c11 = a00 * a22 - a02 * a20;
+            double c12 = a01 * a20 - a00 * a21;
+            double c20 = a01 * a12 - a02 * a11;
+            double c21 = a02 * a10 - a00 * a12;
+            double c22 = a00 * a11 - a01 * a10;
+
+            inv = new double3x3(
+                new double3(c00 * invDet, c01 * invDet, c02 * invDet),
+                new double3(c10 * invDet, c11 * invDet, c12 * invDet),
+                new double3(c20 * invDet, c21 * invDet, c22 * invDet));
+            return IsFiniteDouble3x3(inv);
         }
 
         /// <summary>
