@@ -1195,7 +1195,10 @@ namespace Babinski.Physics.Tests
                 BodySdfRigPair triggerRig = BodySdfRigPair.Empty;
                 triggerRig.SmoothMinK = 0.0f;
                 float segLen2 = longChain.LengthMeters / longChain.SegmentsPerRod;
-                SdfPrimitivePose triggerPose = new SdfPrimitivePose(tie.Position + new float3(-0.018f, 0.0f, segLen2), quaternion.identity, new float3(0.020f, 0.020f, 0.020f));
+                int node1Idx = solver2.State.GetNodeIndex(0, 1);
+                float node1Radius = solver2.State.CollisionRadii[node1Idx] + singleIterConfig.BodySurfaceClearanceMeters;
+                float triggerOffsetX = -(0.020f + node1Radius - 0.0048f);
+                SdfPrimitivePose triggerPose = new SdfPrimitivePose(tie.Position + new float3(triggerOffsetX, 0.0f, segLen2), quaternion.identity, new float3(0.020f, 0.020f, 0.020f));
                 triggerRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = triggerPose, Curr = triggerPose });
 
                 for (int k = 0; k < 1440; k++)
