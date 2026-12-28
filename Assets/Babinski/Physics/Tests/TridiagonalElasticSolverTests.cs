@@ -63,7 +63,7 @@ namespace Babinski.Physics.Tests
                 float curvedBefore = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(state, profile.LengthMeters);
                 Assert.Greater(curvedBefore, 0.08f);
 
-                // ウォームアップ後に Zero-GC 計測
+                // ウォームアップ後に Zero-GC 計測（計測区間内は Assert・文字列補間を一切呼ばない）
                 CosseratRodConstraints.SolveAxialStretchTridiagonal(state, 0);
                 float curvedAfter = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(state, profile.LengthMeters);
                 Assert.Less(curvedAfter, 5.0e-3f, $"Curved stretched chain should drop below 0.5% in 1 Thomas pass (after={curvedAfter:P4}).");
@@ -141,7 +141,7 @@ namespace Babinski.Physics.Tests
                 float errBefore = ComputeTotalDarbouxErrorNorm(triState, 0, tie.Rotation);
                 Assert.Greater(errBefore, 0.50f);
 
-                // 物理的 1 ステップ（コンプライアンス 0 相当の高剛性極限で 1 パス直接収束と GS の差を明確に検証）
+                // 高剛性極限（compliance = 1e-7 -> alphaTilde << w）で 1 パス線形化厳密解と単発 GS の差を直接比較
                 for (int j = 0; j < triState.SegmentsPerRod - 1; j++)
                 {
                     triState.BendCompliances[j] = 1.0e-7f;
@@ -164,6 +164,7 @@ namespace Babinski.Physics.Tests
 
                 float triErrAfter = ComputeTotalDarbouxErrorNorm(triState, 0, tie.Rotation);
                 float gsErrAfter = ComputeTotalDarbouxErrorNorm(gsState, 0, tie.Rotation);
+                // 小角線形化（1 Newton ステップ）でも非線形残差は初期誤差の 25% 未満へ縮小し、単発 GS の半分以下になる
                 Assert.Less(
                     triErrAfter,
                     errBefore * 0.25f,
@@ -217,7 +218,7 @@ namespace Babinski.Physics.Tests
                 Assert.Throws<ArgumentException>(() =>
                     CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, 1e-5f, 0.024f, dt));
 
-                // 4a. 負の有限 rootCompliance 単独での 0 クランプ検証（Bend/Twist は無効化）
+                // 4a. 負の有限 rootCompliance 単独での 0 クランプ検証（Bend/Twist は無効化、0 クランプなので 1 発で 90% 超収束）
                 guardState.ApplyProfileParameters(profile);
                 for (int j = 0; j < guardState.SegmentsPerRod; j++)
                 {
@@ -234,7 +235,7 @@ namespace Babinski.Physics.Tests
                 float rootAfter = math.length(CosseratMath.ComputeDarbouxError(tie.Rotation, guardState.Orientations[0], 0.0f, float3.zero));
                 Assert.Less(rootAfter, rootBefore * 0.1f, "Negative finite rootCompliance must clamp to 0 and strongly clamp root segment.");
 
-                // 4b. 負の有限 BendCompliance 単独での 0 クランプ検証（Root は +Infinity で無効化）
+                // 4b. 負の有限 BendCompliance 単独での 0 クランプ検証（Root は +Infinity で無効化、0 クランプなので 1 発で 90% 超収束）
                 guardState.ApplyProfileParameters(profile);
                 guardState.ResetPose(tie);
                 guardState.BendCompliances[0] = -1.0e-2f;
@@ -257,7 +258,7 @@ namespace Babinski.Physics.Tests
             TieFrame tie = new TieFrame(new float3(0.0f, 1.50f, 0.0f), quaternion.identity);
             TieFramePair stationary = TieFramePair.Stationary(tie);
 
-            // 1. 高 gamma（beta = 0.10 s, dt = 1/1920 s => gamma = 192）での単調減衰・符号反転なし・Zero-GC 検証
+            // 1. 高 gamma（beta = 0.10 s, dt = 1/1920 s => gamma = 192）での単調減衰・全関節符号反転なし・Zero-GC 検証
             using (var highGammaState = new PonytailState(profile, Allocator.Temp))
             {
                 highGammaState.ResetPose(tie);
@@ -272,12 +273,19 @@ namespace Babinski.Physics.Tests
                 float initialSignedRootX = CosseratMath.ComputeDarbouxError(tie.Rotation, highGammaState.Orientations[0], 0.0f, float3.zero).x;
                 Assert.Greater(initialSignedRootX, 0.0f);
 
-                // ウォームアップ 1 ステップ
+                // ウォームアップ 1 ステップ（JIT・初回初期化を計測外へ分離）
                 CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
                     highGammaState, 0, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.10f, dtFine);
                 float afterFirstErr = ComputeTotalDarbouxErrorNorm(highGammaState, 0, tie.Rotation);
                 Assert.LessOrEqual(afterFirstErr, prevErr, "High-gamma step 1 must not amplify curvature error.");
                 prevErr = afterFirstErr;
+
+                // Zero-GC 計測区間内は Assert・補間文字列評価を一切行わず値型ローカル変数へ記録する
+                bool amplified = false;
+                float worstDeltaErr = 0.0f;
+                int worstDeltaStep = -1;
+                float minSignedCurvatureX = float.PositiveInfinity;
+                int minSignedStep = -1;
 
                 long allocBefore = GC.GetAllocatedBytesForCurrentThread();
                 for (int k = 0; k < 8; k++)
@@ -292,14 +300,48 @@ namespace Babinski.Physics.Tests
                         highGammaState, 0, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.10f, dtFine);
 
                     float currErr = ComputeTotalDarbouxErrorNorm(highGammaState, 0, tie.Rotation);
-                    Assert.LessOrEqual(currErr, prevErr + 1.0e-5f, $"High-gamma substep {k} must monotonically damp without amplification.");
-                    float signedRootX = CosseratMath.ComputeDarbouxError(tie.Rotation, highGammaState.Orientations[0], 0.0f, float3.zero).x;
-                    Assert.GreaterOrEqual(signedRootX, -1.0e-4f, $"High-gamma substep {k} must not overshoot/sign-flip root curvature.");
+                    float deltaErr = currErr - prevErr;
+                    if (deltaErr > worstDeltaErr)
+                    {
+                        worstDeltaErr = deltaErr;
+                        worstDeltaStep = k;
+                    }
+
+                    if (deltaErr > 1.0e-5f)
+                    {
+                        amplified = true;
+                    }
+
+                    // 根元および全関節 j=0..N-2 の曲げ X 成分の符号反転（オーバーシュート）有無を追跡
+                    float rootX = CosseratMath.ComputeDarbouxError(tie.Rotation, highGammaState.Orientations[0], 0.0f, float3.zero).x;
+                    if (rootX < minSignedCurvatureX)
+                    {
+                        minSignedCurvatureX = rootX;
+                        minSignedStep = k;
+                    }
+
+                    for (int j = 0; j < highGammaState.SegmentsPerRod - 1; j++)
+                    {
+                        float jointX = CosseratMath.ComputeDarbouxError(
+                            highGammaState.Orientations[j],
+                            highGammaState.Orientations[j + 1],
+                            highGammaState.SegmentLength,
+                            highGammaState.RestDarboux[j]).x;
+                        if (jointX < minSignedCurvatureX)
+                        {
+                            minSignedCurvatureX = jointX;
+                            minSignedStep = k;
+                        }
+                    }
+
                     prevErr = currErr;
                 }
 
                 long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
                 Assert.AreEqual(0L, allocAfter - allocBefore, "SolveBendTwistAndRootTridiagonal hot path must allocate 0 managed bytes.");
+                Assert.IsFalse(amplified, $"High-gamma substep {worstDeltaStep} amplified curvature error by {worstDeltaErr:E3}.");
+                Assert.GreaterOrEqual(minSignedCurvatureX, -1.0e-4f, $"High-gamma substep {minSignedStep} overshot/sign-flipped curvature X to {minSignedCurvatureX:F6}.");
                 Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(highGammaState));
                 for (int j = 0; j < highGammaState.SegmentsPerRod; j++)
                 {
@@ -315,17 +357,18 @@ namespace Babinski.Physics.Tests
             SolverConfig defaultDampCfg = SolverConfig.Default; // 0.024f
 
             float decayLow = Measure30DegReleaseDecaySeconds(profile, lowDampCfg, tie, stationary);
-            PonytailKpiReport defaultKpi = PhysicsKpiMeasurer.MeasureStandardPonytailKpis(profile, defaultDampCfg, Allocator.Temp);
+            PonytailKpiReport defaultKpi = PhysicsKpiMeasurer.MeasureStandardPonytailKpis(profile, defaultDampCfg);
 
-            Assert.IsTrue(defaultKpi.AllFinite);
+            Assert.IsTrue(defaultKpi.IsAllFinite);
             Assert.IsTrue(math.isfinite(decayLow));
-            Assert.IsTrue(math.isfinite(defaultKpi.FundamentalPeriodSeconds));
+            Assert.IsTrue(math.isfinite(defaultKpi.NaturalPeriodSeconds));
             Assert.IsTrue(math.isfinite(defaultKpi.DecayTimeTo10PercentSeconds));
-            Assert.IsTrue(math.isfinite(defaultKpi.PropagationDelaySeconds));
+            Assert.IsTrue(math.isfinite(defaultKpi.OnsetPropagationDelaySeconds));
 
-            Assert.That(defaultKpi.FundamentalPeriodSeconds, Is.InRange(0.80f, 1.05f), $"T1 out of §4.2 range: {defaultKpi.FundamentalPeriodSeconds:F4}s.");
+            Assert.That(defaultKpi.NaturalPeriodSeconds, Is.InRange(0.80f, 1.05f), $"T1 out of §4.2 range: {defaultKpi.NaturalPeriodSeconds:F4}s.");
             Assert.That(defaultKpi.DecayTimeTo10PercentSeconds, Is.InRange(2.0f, 3.5f), $"10% decay out of §4.2 range: {defaultKpi.DecayTimeTo10PercentSeconds:F4}s.");
-            Assert.That(defaultKpi.PropagationDelaySeconds, Is.InRange(0.040f, 0.100f), $"Propagation delay out of §4.2 range: {defaultKpi.PropagationDelaySeconds * 1000f:F2}ms.");
+            Assert.That(defaultKpi.OnsetPropagationDelaySeconds, Is.InRange(0.040f, 0.100f), $"Propagation delay out of §4.2 range: {defaultKpi.OnsetPropagationDelaySeconds * 1000f:F2}ms.");
+            // 旧値 0.004 s（~6.0 s）から §4.2 上限 3.5 s 以下へ 1.0 s 超の明確な減衰短縮を検証
             Assert.Less(
                 defaultKpi.DecayTimeTo10PercentSeconds,
                 decayLow - 1.0f,
