@@ -87,7 +87,7 @@ namespace Babinski.Physics.Tests
             }
 
             // 4. §7 回帰: 大きな質量比（w0=0, w1=1e8, w2=1, u0·u1=1）の 2 セグメント根元固定鎖でも
-            //    有効ピボット（denom = 1.0）を誤って特異棄却せず厳密に自然長へ収束させること
+            //    有効ピボット（denom = 1.0）を誤って特異棄却・float32 桁落ちさせず厳密に自然長へ収束させること
             HairProfile twoSegProfile = HairProfile.Default;
             twoSegProfile.RodCount = 1;
             twoSegProfile.SegmentsPerRod = 2;
@@ -202,6 +202,7 @@ namespace Babinski.Physics.Tests
 
             // 3. NaN / -Infinity コンプライアンスの例外契約（dt <= 0 でも先行検証されること）
             using (var guardState = new PonytailState(profile, Allocator.Temp))
+            using (var zeroRefState = new PonytailState(profile, Allocator.Temp))
             {
                 guardState.ResetPose(tie);
                 Assert.Throws<ArgumentException>(() =>
@@ -218,36 +219,76 @@ namespace Babinski.Physics.Tests
                 Assert.Throws<ArgumentException>(() =>
                     CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, 1e-5f, 0.024f, dt));
 
-                // 4a. 負の有限 rootCompliance 単独での 0 クランプ検証（Bend/Twist は無効化、0 クランプなので 1 発で 90% 超収束）
+                // 4a. 負の有限 rootCompliance 単独での 0 クランプ検証（Bend/Twist は無効化）
+                //     (i) 無減衰（beta = 0）で 1 パス 90% 超収束（剛クランプ）すること
+                //     (ii) 減衰あり（beta = 0.024）でも compliance = -1e-2f が compliance = 0.0f と厳密一致すること
                 guardState.ApplyProfileParameters(profile);
+                zeroRefState.ApplyProfileParameters(profile);
                 for (int j = 0; j < guardState.SegmentsPerRod; j++)
                 {
                     guardState.BendCompliances[j] = float.PositiveInfinity;
                     guardState.TwistCompliances[j] = float.PositiveInfinity;
+                    zeroRefState.BendCompliances[j] = float.PositiveInfinity;
+                    zeroRefState.TwistCompliances[j] = float.PositiveInfinity;
                 }
 
-                guardState.Orientations[0] = quaternion.RotateX(math.radians(20.0f));
-                guardState.PrevOrientations[0] = guardState.Orientations[0];
+                quaternion tilted20 = quaternion.RotateX(math.radians(20.0f));
+                guardState.ResetPose(tie);
+                guardState.Orientations[0] = tilted20;
+                guardState.PrevOrientations[0] = tilted20;
                 float rootBefore = math.length(CosseratMath.ComputeDarbouxError(tie.Rotation, guardState.Orientations[0], 0.0f, float3.zero));
                 Assert.DoesNotThrow(() =>
-                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, -1.0e-2f, 0.024f, dt));
+                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, -1.0e-2f, dampingBeta: 0.0f, dt: dt));
                 Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(guardState));
                 float rootAfter = math.length(CosseratMath.ComputeDarbouxError(tie.Rotation, guardState.Orientations[0], 0.0f, float3.zero));
-                Assert.Less(rootAfter, rootBefore * 0.1f, "Negative finite rootCompliance must clamp to 0 and strongly clamp root segment.");
+                Assert.Less(rootAfter, rootBefore * 0.1f, "Negative finite rootCompliance must clamp to 0 and strongly clamp root segment at beta=0.");
 
-                // 4b. 負の有限 BendCompliance 単独での 0 クランプ検証（Root は +Infinity で無効化、0 クランプなので 1 発で 90% 超収束）
+                guardState.ResetPose(tie);
+                zeroRefState.ResetPose(tie);
+                guardState.Orientations[0] = tilted20;
+                guardState.PrevOrientations[0] = tilted20;
+                zeroRefState.Orientations[0] = tilted20;
+                zeroRefState.PrevOrientations[0] = tilted20;
+                CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, -1.0e-2f, dampingBeta: 0.024f, dt: dt);
+                CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(zeroRefState, 0, tie.Rotation, tie.Rotation, 0.0f, dampingBeta: 0.024f, dt: dt);
+                Assert.Greater(
+                    math.abs(math.dot(guardState.Orientations[0].value, zeroRefState.Orientations[0].value)),
+                    0.999999f,
+                    "Negative finite rootCompliance with damping must match exact 0.0f compliance.");
+
+                // 4b. 負の有限 BendCompliance 単独での 0 クランプ検証（Root は +Infinity で無効化）
                 guardState.ApplyProfileParameters(profile);
+                zeroRefState.ApplyProfileParameters(profile);
                 guardState.ResetPose(tie);
                 guardState.BendCompliances[0] = -1.0e-2f;
-                guardState.Orientations[1] = quaternion.RotateX(math.radians(20.0f));
-                guardState.PrevOrientations[1] = guardState.Orientations[1];
+                guardState.Orientations[1] = tilted20;
+                guardState.PrevOrientations[1] = tilted20;
                 float bendBefore = math.length(CosseratMath.ComputeDarbouxError(guardState.Orientations[0], guardState.Orientations[1], guardState.SegmentLength, float3.zero));
 
                 Assert.DoesNotThrow(() =>
-                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, float.PositiveInfinity, 0.024f, dt));
+                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, float.PositiveInfinity, dampingBeta: 0.0f, dt: dt));
                 Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(guardState));
                 float bendAfter = math.length(CosseratMath.ComputeDarbouxError(guardState.Orientations[0], guardState.Orientations[1], guardState.SegmentLength, float3.zero));
-                Assert.Less(bendAfter, bendBefore * 0.1f, "Negative finite BendCompliance must clamp to 0 independently of root constraint.");
+                Assert.Less(bendAfter, bendBefore * 0.1f, "Negative finite BendCompliance must clamp to 0 independently of root constraint at beta=0.");
+
+                guardState.ResetPose(tie);
+                zeroRefState.ResetPose(tie);
+                guardState.BendCompliances[0] = -1.0e-2f;
+                zeroRefState.BendCompliances[0] = 0.0f;
+                guardState.Orientations[1] = tilted20;
+                guardState.PrevOrientations[1] = tilted20;
+                zeroRefState.Orientations[1] = tilted20;
+                zeroRefState.PrevOrientations[1] = tilted20;
+                CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(guardState, 0, tie.Rotation, tie.Rotation, float.PositiveInfinity, dampingBeta: 0.024f, dt: dt);
+                CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(zeroRefState, 0, tie.Rotation, tie.Rotation, float.PositiveInfinity, dampingBeta: 0.024f, dt: dt);
+                Assert.Greater(
+                    math.abs(math.dot(guardState.Orientations[0].value, zeroRefState.Orientations[0].value)),
+                    0.999999f,
+                    "Negative finite BendCompliance with damping must match exact 0.0f compliance on seg 0.");
+                Assert.Greater(
+                    math.abs(math.dot(guardState.Orientations[1].value, zeroRefState.Orientations[1].value)),
+                    0.999999f,
+                    "Negative finite BendCompliance with damping must match exact 0.0f compliance on seg 1.");
             }
         }
 

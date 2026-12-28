@@ -114,7 +114,8 @@ namespace Babinski.Physics.Constraints
         /// <summary>
         /// 1D ロッド全セグメントの軸方向距離制約 C_j = |x_{j+1} - x_j| - l = 0 を
         /// 倍精度対称三重対角直接法（O(N) Thomas 法、Zero-GC）で一括収束させ、運動量保存で位置を更新する。
-        /// 質量比の大きい有効系（例: w0=0, w1=1e8, w2=1）を誤って特異棄却しないよう倍精度＋行列スケール床を使用し、
+        /// 質量比の大きい有効系（例: w0=0, w1=1e8, w2=1）を誤って特異棄却・桁落ちさせないよう、
+        /// 倍精度＋行列スケール床およびノード単位の double3 ネット力積合算を使用し、
         /// 真に特異・非有限ピボットが生じた場合は黙って行をゼロ化せず Root-to-Tip Gauss-Seidel 軸距離射影へフォールバックする。
         /// </summary>
         public static void SolveAxialStretchTridiagonal(PonytailState state, int rodIndex)
@@ -247,32 +248,43 @@ namespace Babinski.Physics.Constraints
                 return;
             }
 
-            // Pass 4: 全解検証済みのため運動量保存で位置更新および LambdaStretchShear 累積
+            // Pass 4: ノード単位の倍精度ネット力積合算による位置更新および LambdaStretchShear 累積
+            // 高質量比（例: w1=1e8, w2=1）で隣接セグメントの力積がほぼ相殺する際の float32 桁落ち（catastrophic cancellation）を防ぐため、
+            // 必ず double3 で (u_{i-1}*dλ_{i-1} - u_i*dλ_i) を合算してから w_i を乗じて位置へ反映する。
             for (int j = 0; j < segCount; j++)
             {
                 float dLambda = (float)state.StretchScratchRhs[j];
-                if (!math.isfinite(dLambda) || dLambda == 0.0f)
+                if (math.isfinite(dLambda) && dLambda != 0.0f)
+                {
+                    int segIdx = state.GetSegmentIndex(rodIndex, j);
+                    state.LambdaStretchShear[segIdx] += state.StretchScratchDirs[j] * dLambda;
+                }
+            }
+
+            for (int i = 0; i <= segCount; i++)
+            {
+                int nodeIdx = state.GetNodeIndex(rodIndex, i);
+                double w = state.InvMasses[nodeIdx];
+                if (w <= 0.0)
                 {
                     continue;
                 }
 
-                int nodeA = state.GetNodeIndex(rodIndex, j);
-                int nodeB = nodeA + 1;
-                int segIdx = state.GetSegmentIndex(rodIndex, j);
-                float3 dLambdaVec = state.StretchScratchDirs[j] * dLambda;
-
-                state.LambdaStretchShear[segIdx] += dLambdaVec;
-
-                float wA = state.InvMasses[nodeA];
-                float wB = state.InvMasses[nodeB];
-                if (wA > 0.0f)
+                double3 netImpulse = double3.zero;
+                if (i > 0)
                 {
-                    state.Positions[nodeA] -= wA * dLambdaVec;
+                    netImpulse += (double3)state.StretchScratchDirs[i - 1] * state.StretchScratchRhs[i - 1];
                 }
 
-                if (wB > 0.0f)
+                if (i < segCount)
                 {
-                    state.Positions[nodeB] += wB * dLambdaVec;
+                    netImpulse -= (double3)state.StretchScratchDirs[i] * state.StretchScratchRhs[i];
+                }
+
+                double3 deltaPos = w * netImpulse;
+                if (math.all(math.isfinite(deltaPos)) && math.lengthsq(deltaPos) > 0.0)
+                {
+                    state.Positions[nodeIdx] += (float3)deltaPos;
                 }
             }
         }
