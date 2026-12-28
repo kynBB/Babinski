@@ -74,6 +74,20 @@ namespace Babinski.Physics.Tests
             Assert.IsFalse(ringRecorder.RecordRawProfile(row, 0.0f, 0.12f));  // 非正長
             Assert.IsFalse(ringRecorder.RecordRawProfile(row, 0.40f, float.NaN));
 
+            // 不正入力後もリングバッファ内の Timestamps / Displacements / FrameTotalLengths が完全に不変であること
+            KymographSnapshot afterInvalidSnap = ringRecorder.BuildSnapshot();
+            Assert.AreEqual(ringSnap.TimeCount, afterInvalidSnap.TimeCount);
+            Assert.AreEqual(ringSnap.ArcSampleCount, afterInvalidSnap.ArcSampleCount);
+            for (int t = 0; t < ringSnap.TimeCount; t++)
+            {
+                Assert.AreEqual(ringSnap.Timestamps[t], afterInvalidSnap.Timestamps[t], 1e-7f);
+                Assert.AreEqual(ringSnap.GetFrameTotalLengthMeters(t), afterInvalidSnap.GetFrameTotalLengthMeters(t), 1e-7f);
+                for (int a = 0; a < ringSnap.ArcSampleCount; a++)
+                {
+                    Assert.AreEqual(ringSnap.GetDisplacement(t, a), afterInvalidSnap.GetDisplacement(t, a), 1e-7f);
+                }
+            }
+
             KymographConfig badRodCfg = ringCfg;
             badRodCfg.RodIndex = 5; // RodCount = 1 に対して範囲外
             KymographRecorder badRodRecorder = new KymographRecorder(badRodCfg);
@@ -141,6 +155,186 @@ namespace Babinski.Physics.Tests
                 float u = snap.NormalizedArcCoords[a];
                 Assert.AreEqual(0.08f * u, snap.GetDisplacement(0, a), 1e-4f, $"Arc resample mismatch at u={u:F3}.");
             }
+        }
+
+        [Test]
+        public void KymographRecorder_LargeRodOver64Nodes_PreallocatedScratchAndRawProfileAreZeroGc()
+        {
+            // M-1: NodesPerRod > 64 (81 節点) でも事前確保すれば初回 RecordSample から 0 B GC Alloc であること
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 80; // NodesPerRod = 81 > 64
+            profile.LengthMeters = 0.40f;
+
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.50f, 0.0f), quaternion.identity);
+            using var state = new PonytailState(profile, Allocator.Temp);
+            state.ResetPose(tie);
+
+            for (int i = 0; i < state.NodesPerRod; i++)
+            {
+                float u = (float)i / state.SegmentsPerRod;
+                int idx = state.GetNodeIndex(0, i);
+                state.Positions[idx] = tie.Position + new float3(0.05f * u, 0.0f, profile.LengthMeters * u);
+            }
+
+            KymographConfig cfg = KymographConfig.Default;
+            cfg.MaxTimeSamples = 32;
+            cfg.ArcLengthSamples = 21;
+            cfg.AxisMode = KymographAxisMode.TieLocalX;
+
+            // コンストラクタ初期容量指定経路
+            KymographRecorder ctorPreallocRecorder = new KymographRecorder(cfg, initialNodeCapacity: state.NodesPerRod);
+            Assert.GreaterOrEqual(ctorPreallocRecorder.NodeScratchCapacity, state.NodesPerRod);
+
+            // JIT ウォームアップは別レコーダで済ませ、対象レコーダの初回記録から Zero-GC を検証
+            KymographRecorder warmupRecorder = new KymographRecorder(cfg, initialNodeCapacity: state.NodesPerRod);
+            Assert.IsTrue(warmupRecorder.RecordSample(state, tie, 0.0f));
+
+            long allocBeforeCtor = GC.GetAllocatedBytesForCurrentThread();
+            bool okFirst = ctorPreallocRecorder.RecordSample(state, tie, 0.0f);
+            for (int k = 1; k <= 10; k++)
+            {
+                ctorPreallocRecorder.RecordSample(state, tie, k * 0.01f);
+            }
+            long allocAfterCtor = GC.GetAllocatedBytesForCurrentThread();
+            Assert.IsTrue(okFirst);
+            Assert.AreEqual(0L, allocAfterCtor - allocBeforeCtor, "Pre-allocated KymographRecorder must allocate 0 bytes from the very first RecordSample when NodesPerRod > 64.");
+
+            // EnsureNodeScratchCapacity API 経路
+            KymographRecorder apiPreallocRecorder = new KymographRecorder(cfg);
+            apiPreallocRecorder.EnsureNodeScratchCapacity(state.NodesPerRod);
+            Assert.GreaterOrEqual(apiPreallocRecorder.NodeScratchCapacity, state.NodesPerRod);
+
+            long allocBeforeApi = GC.GetAllocatedBytesForCurrentThread();
+            bool okApi = apiPreallocRecorder.RecordSample(state, tie, 0.0f);
+            long allocAfterApi = GC.GetAllocatedBytesForCurrentThread();
+            Assert.IsTrue(okApi);
+            Assert.AreEqual(0L, allocAfterApi - allocBeforeApi, "EnsureNodeScratchCapacity must prevent allocation on first RecordSample when NodesPerRod > 64.");
+
+            // Minor 10: RecordRawProfile ホットパスの Zero-GC 検証（入力分割数 != 出力分割数のリサンプリング含む）
+            KymographRecorder rawRecorder = new KymographRecorder(cfg);
+            float[] rawProfile = new float[13];
+            for (int i = 0; i < rawProfile.Length; i++)
+            {
+                rawProfile[i] = 0.02f * i / (rawProfile.Length - 1);
+            }
+
+            Assert.IsTrue(rawRecorder.RecordRawProfile(rawProfile, 0.40f, 0.0f));
+            long allocBeforeRaw = GC.GetAllocatedBytesForCurrentThread();
+            for (int k = 1; k <= 20; k++)
+            {
+                rawRecorder.RecordRawProfile(rawProfile, 0.40f, k * 0.01f);
+            }
+            long allocAfterRaw = GC.GetAllocatedBytesForCurrentThread();
+            Assert.AreEqual(0L, allocAfterRaw - allocBeforeRaw, "RecordRawProfile hot path must allocate 0 managed bytes.");
+        }
+
+        [Test]
+        public void KymographRecorder_PerFrameLengthsImmutabilityShortArraysAndAxisSanitize_MatchContracts()
+        {
+            // M-2: フレームごとに全長が変化しても各フレームの物理弧長が保持されること
+            KymographConfig cfg = KymographConfig.Default;
+            cfg.MaxTimeSamples = 16;
+            cfg.ArcLengthSamples = 5;
+            cfg.UseRingBuffer = false;
+
+            KymographRecorder recorder = new KymographRecorder(cfg);
+            float[] row = { 0.0f, 0.01f, 0.02f, 0.03f, 0.04f };
+            float[] expectedLengths = { 0.30f, 0.40f, 0.50f };
+
+            for (int t = 0; t < expectedLengths.Length; t++)
+            {
+                Assert.IsTrue(recorder.RecordRawProfile(row, expectedLengths[t], t * 0.02f));
+            }
+
+            KymographSnapshot snap = recorder.BuildSnapshot();
+            Assert.IsTrue(snap.IsValid);
+            Assert.AreEqual(0.50f, snap.TotalLengthMeters, 1e-6f);
+            Assert.AreEqual(0.40f, snap.MeanTotalLengthMeters, 1e-6f);
+            Assert.AreEqual(expectedLengths.Length, snap.FrameTotalLengths.Length);
+            for (int t = 0; t < expectedLengths.Length; t++)
+            {
+                Assert.AreEqual(expectedLengths[t], snap.GetFrameTotalLengthMeters(t), 1e-6f);
+                Assert.AreEqual(expectedLengths[t], snap.FrameTotalLengths[t], 1e-6f);
+                Assert.AreEqual(expectedLengths[t] * 0.5f, snap.GetPhysicalArcMeters(t, 2), 1e-6f);
+                Assert.AreEqual(expectedLengths[t], snap.GetPhysicalArcMeters(t, 4), 1e-6f);
+            }
+
+            // KymographAnalyzer.Analyze の EffectiveSpanMeters が最終フレーム長ではなくフレーム別全長平均（0.40 m）を使うこと
+            KymographWaveAnalysis analysis = KymographAnalyzer.Analyze(snap, rootArcIndex: 0);
+            Assert.IsTrue(analysis.IsValid);
+            Assert.AreEqual(0.40f, analysis.EffectiveSpanMeters, 1e-5f);
+
+            // Minor 2: public コンストラクタは入力配列を防御コピーし、外部書き換えに影響されない不変スナップショットであること
+            float[] srcTimes = { 0.0f, 0.1f };
+            float[] srcArcs = { 0.0f, 1.0f };
+            float[] srcDisp = { 0.01f, 0.02f, 0.03f, 0.04f };
+            float[] srcLens = { 0.35f, 0.45f };
+            KymographSnapshot immutableSnap = new KymographSnapshot(2, 2, 0.45f, 0.1f, KymographAxisMode.TieLocalX, srcTimes, srcArcs, srcDisp, srcLens);
+            srcTimes[0] = 999.0f;
+            srcArcs[1] = 999.0f;
+            srcDisp[3] = 999.0f;
+            srcLens[0] = 999.0f;
+            Assert.AreEqual(0.0f, immutableSnap.Timestamps[0], 1e-6f);
+            Assert.AreEqual(1.0f, immutableSnap.NormalizedArcCoords[1], 1e-6f);
+            Assert.AreEqual(0.04f, immutableSnap.GetDisplacement(1, 1), 1e-6f);
+            Assert.AreEqual(0.35f, immutableSnap.GetFrameTotalLengthMeters(0), 1e-6f);
+
+            // Minor 1: 配列長不足の不正スナップショットでも公開メソッドが例外落ちせず安全に返ること
+            KymographSnapshot shortSnap = new KymographSnapshot(
+                timeCount: 4,
+                arcSampleCount: 4,
+                totalLengthMeters: 0.40f,
+                sampleDtSeconds: 0.01f,
+                axisMode: KymographAxisMode.TieLocalX,
+                timestamps: new[] { 0.0f, 0.01f },
+                normalizedArcCoords: new[] { 0.0f, 0.5f },
+                displacements: new[] { 0.01f, 0.02f },
+                frameTotalLengths: new[] { 0.40f });
+            Assert.IsFalse(shortSnap.IsValid);
+            Assert.IsFalse(shortSnap.AreAllValuesFinite());
+            Assert.AreEqual(0.0f, shortSnap.SampleBilinear(0.5f, 0.5f), 1e-6f);
+            Assert.AreEqual(0.0f, shortSnap.SampleAtTimeAndArc(0.005f, 0.5f), 1e-6f);
+            Assert.AreEqual(0.0f, shortSnap.GetDisplacement(3, 3), 1e-6f);
+            Assert.AreEqual(4, shortSnap.ExtractArcTimeSeries(2).Length);
+
+            // Minor 3: 未定義の AxisMode enum 値は Sanitized() で既定値 TieLocalX へサニタイズされること
+            KymographConfig badAxisCfg = KymographConfig.Default;
+            badAxisCfg.AxisMode = (KymographAxisMode)99;
+            KymographConfig sanitized = badAxisCfg.Sanitized();
+            Assert.AreEqual(KymographAxisMode.TieLocalX, sanitized.AxisMode);
+        }
+
+        [Test]
+        public void KymographSnapshot_BilinearAndPhysicalTimeSampling_MatchAnalyticInterpolation()
+        {
+            // Minor 11: 双線形補間と物理時刻二分探索サンプリング（非等間隔時刻・境界クランプ含む）の直接検証
+            // 関数 f(t, u) = 2 * t + 10 * u（線形関数なので双線形補間が厳密一致する）
+            float[] times = { 0.10f, 0.30f, 0.90f }; // 非等間隔
+            float[] arcs = { 0.0f, 0.5f, 1.0f };
+            float[] disp = new float[times.Length * arcs.Length];
+            for (int ti = 0; ti < times.Length; ti++)
+            {
+                for (int ai = 0; ai < arcs.Length; ai++)
+                {
+                    disp[ti * arcs.Length + ai] = 2.0f * times[ti] + 10.0f * arcs[ai];
+                }
+            }
+
+            KymographSnapshot snap = new KymographSnapshot(3, 3, 0.40f, 0.40f, KymographAxisMode.TieLocalX, times, arcs, disp);
+            Assert.IsTrue(snap.IsValid);
+
+            // SampleBilinear(uTime = 0.25 -> t index 0.5 -> average of row0(t=0.1) and row1(t=0.3), uArc = 0.75)
+            float expectedBilinear = 0.5f * (2.0f * 0.10f + 2.0f * 0.30f) + 10.0f * 0.75f;
+            Assert.AreEqual(expectedBilinear, snap.SampleBilinear(0.25f, 0.75f), 1e-5f);
+
+            // SampleAtTimeAndArc: 非等間隔区間 [0.30, 0.90] の中間時刻 t = 0.45 s（wt = 0.25）
+            Assert.AreEqual(2.0f * 0.45f + 10.0f * 0.35f, snap.SampleAtTimeAndArc(0.45f, 0.35f), 1e-5f);
+            // 境界外時刻クランプ（下限 t=0.10 / 上限 t=0.90）
+            Assert.AreEqual(2.0f * 0.10f + 10.0f * 0.50f, snap.SampleAtTimeAndArc(-1.0f, 0.50f), 1e-5f);
+            Assert.AreEqual(2.0f * 0.90f + 10.0f * 0.50f, snap.SampleAtTimeAndArc(5.0f, 0.50f), 1e-5f);
+            // 非有限時刻は 0 を安全返却
+            Assert.AreEqual(0.0f, snap.SampleAtTimeAndArc(float.NaN, 0.50f), 1e-6f);
         }
 
         [Test]
@@ -300,11 +494,15 @@ namespace Babinski.Physics.Tests
             Assert.Less(delayedRes.NormalizedCorrelation, 0.85f);
             Assert.Less(delayedRes.WaveSpeedDiffMetersPerSec, -1.0f);
 
-            // 4. 時間重複がない 2 スナップショットの比較は IsValid=false かつ NaN を返すこと
+            // 4. 時間重複がない 2 スナップショットの比較は IsValid=false かつ全指標フィールドが NaN を返すこと（Minor 13）
             KymographComparisonResult disjointRes = KymographAnalyzer.Compare(disjointWindow, ref240);
             Assert.IsFalse(disjointRes.IsValid);
             Assert.IsTrue(math.isnan(disjointRes.RmsDisplacementErrorMeters));
+            Assert.IsTrue(math.isnan(disjointRes.MaxAbsDisplacementErrorMeters));
             Assert.IsTrue(math.isnan(disjointRes.NormalizedCorrelation));
+            Assert.IsTrue(math.isnan(disjointRes.OnsetDelayDiffSeconds));
+            Assert.IsTrue(math.isnan(disjointRes.WaveSpeedDiffMetersPerSec));
+            Assert.IsTrue(math.isnan(disjointRes.DecayTimeDiffSeconds));
         }
 
         [Test]
@@ -420,6 +618,68 @@ namespace Babinski.Physics.Tests
 
             Assert.Throws<ArgumentOutOfRangeException>(() => KymographHeatmapGenerator.EncodePpmP6(topDownImg.Rgba32Pixels, 0, 8));
             Assert.Throws<ArgumentException>(() => KymographHeatmapGenerator.EncodePpmP6(new byte[10], 16, 8));
+        }
+
+        [Test]
+        public void KymographHeatmapGenerator_FixedScaleGammaNonFiniteAndInPlaceZeroGc_MatchContracts()
+        {
+            // Minor 12: 固定対称スケーリング・ガンマ変換・非有限値入力の安全フォールバック
+            float[] times = { 0.0f, 0.01f };
+            float[] arcs = { 0.0f, 1.0f };
+            float[] disp = { 0.025f, 0.025f, 0.025f, 0.025f };
+            KymographSnapshot snap = new KymographSnapshot(2, 2, 0.40f, 0.01f, KymographAxisMode.TieLocalX, times, arcs, disp);
+
+            // 固定スケール 0.10 m -> normalized = +0.25
+            KymographHeatmapOptions linearOpts = KymographHeatmapOptions.Default;
+            linearOpts.OutputWidth = 4;
+            linearOpts.OutputHeight = 4;
+            linearOpts.Colormap = KymographColormap.GrayscaleSigned;
+            linearOpts.MaxAbsDisplacementMeters = 0.10f;
+            linearOpts.Gamma = 1.0f;
+
+            KymographHeatmapOptions brightGammaOpts = linearOpts;
+            brightGammaOpts.Gamma = 0.5f; // 0.25^0.5 = 0.50 -> より強く表示
+
+            KymographHeatmapOptions darkGammaOpts = linearOpts;
+            darkGammaOpts.Gamma = 2.0f; // 0.25^2.0 = 0.0625 -> 弱く表示
+
+            KymographHeatmapImage linearImg = KymographHeatmapGenerator.GenerateRgba32(snap, linearOpts);
+            KymographHeatmapImage brightImg = KymographHeatmapGenerator.GenerateRgba32(snap, brightGammaOpts);
+            KymographHeatmapImage darkImg = KymographHeatmapGenerator.GenerateRgba32(snap, darkGammaOpts);
+
+            Assert.AreEqual(0.10f, linearImg.EffectiveScaleMeters, 1e-6f);
+            Assert.Greater(brightImg.Rgba32Pixels[0], linearImg.Rgba32Pixels[0], "Gamma < 1 must boost mid-amplitude contrast.");
+            Assert.Less(darkImg.Rgba32Pixels[0], linearImg.Rgba32Pixels[0], "Gamma > 1 must compress mid-amplitude contrast.");
+
+            // 非有限値（NaN / Inf）を含むスナップショットでも破綻せず、非有限画素はゼロ色（白）へフォールバックすること
+            float[] nonFiniteDisp = { float.NaN, 0.05f, float.PositiveInfinity, -0.05f };
+            KymographSnapshot nonFiniteSnap = new KymographSnapshot(2, 2, 0.40f, 0.01f, KymographAxisMode.TieLocalX, times, arcs, nonFiniteDisp);
+            KymographHeatmapOptions bwrOpts = KymographHeatmapOptions.Default;
+            bwrOpts.OutputWidth = 2;
+            bwrOpts.OutputHeight = 2;
+            bwrOpts.Colormap = KymographColormap.BlueWhiteRed;
+
+            KymographHeatmapImage nfImg = KymographHeatmapGenerator.GenerateRgba32(nonFiniteSnap, bwrOpts);
+            Assert.IsTrue(nfImg.IsValid);
+            Assert.AreEqual(0.05f, nfImg.EffectiveScaleMeters, 1e-5f);
+            // (x=0, y=0) は NaN -> 白 (255, 255, 255)
+            Assert.AreEqual(255, nfImg.Rgba32Pixels[0]);
+            Assert.AreEqual(255, nfImg.Rgba32Pixels[1]);
+            Assert.AreEqual(255, nfImg.Rgba32Pixels[2]);
+            // (x=0, y=1) は +0.05 -> 赤
+            int posIdx = 2 * 4;
+            Assert.Greater(nfImg.Rgba32Pixels[posIdx], nfImg.Rgba32Pixels[posIdx + 2] + 100);
+
+            // Minor 10: RenderRgba32Into のインプレース描画が Zero-GC であること
+            byte[] reuseBuf = new byte[linearImg.Width * linearImg.Height * 4];
+            KymographHeatmapGenerator.RenderRgba32Into(snap, linearOpts, reuseBuf, out _, out _, out _);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int k = 0; k < 20; k++)
+            {
+                KymographHeatmapGenerator.RenderRgba32Into(snap, linearOpts, reuseBuf, out _, out _, out _);
+            }
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.AreEqual(0L, allocAfter - allocBefore, "RenderRgba32Into hot path must allocate 0 managed bytes.");
         }
 
         [Test]
