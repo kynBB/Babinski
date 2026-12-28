@@ -1191,9 +1191,17 @@ namespace Babinski.Physics.Tests
                 float maxSingleSubstepTipVelJump2 = 0.0f;
                 int strictPolishFireSubsteps = 0;
 
+                // O(N) 三重対角直接法は自由落下のみでは伸びを残さないため、初回サブステップのみ根元隣接節点へ横方向(+X)の微小 SDF 外乱を与え Step 4.5 を確実に発火させる
+                BodySdfRigPair triggerRig = BodySdfRigPair.Empty;
+                triggerRig.SmoothMinK = 0.0f;
+                float segLen2 = longChain.LengthMeters / longChain.SegmentsPerRod;
+                SdfPrimitivePose triggerPose = new SdfPrimitivePose(tie.Position + new float3(-0.018f, 0.0f, segLen2), quaternion.identity, new float3(0.020f, 0.020f, 0.020f));
+                triggerRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = triggerPose, Curr = triggerPose });
+
                 for (int k = 0; k < 1440; k++)
                 {
-                    solver2.StepSubsteps(1, singleIterConfig.FixedSubstepDt, stationary, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                    BodySdfRigPair substepRig = k == 0 ? triggerRig : BodySdfRigPair.Empty;
+                    solver2.StepSubsteps(1, singleIterConfig.FixedSubstepDt, stationary, substepRig, WindField.Calm, Stage2Input.Empty);
                     Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver2.State));
                     maxTipY2 = math.max(maxTipY2, solver2.State.Positions[tipIdx2].y);
 
