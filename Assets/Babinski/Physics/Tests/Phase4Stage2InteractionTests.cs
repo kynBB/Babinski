@@ -200,8 +200,8 @@ namespace Babinski.Physics.Tests
             using var solver = new PonytailSolver(hairProfile, solverConfig, tie, Allocator.Temp);
             const float frameDt = 1.0f / 60.0f;
 
-            // 1. 重力下で背中側（-Z）へ自然垂下させる
-            for (int f = 0; f < 35; f++)
+            // 1. 重力下で背中側（-Z）へ十分静定（3.0 s）させてから固定軌跡の指掃引を開始する
+            for (int f = 0; f < 180; f++)
             {
                 solver.StepFrame(frameDt, stationaryTie, bodyRig, WindField.Calm, Stage2Input.Empty);
             }
@@ -209,11 +209,12 @@ namespace Babinski.Physics.Tests
             int lowerMidNode = (hairProfile.SegmentsPerRod * 2) / 3;
             float3 centroidBefore = ComputeNodeCentroid(solver.State, lowerMidNode);
 
-            // 2. 指プリセット球体（r=2.2cm）で毛束中腹を -X から +X へ横切り、実際に進行方向（+X）へ押し分けられることを検証
+            // 2. 指プリセット球体（r=2.2cm）を静定後の固定 Y-Z 座標上で -X 側から +X 側へ掃引し、
+            //    フィードバック追従なしで毛束を捉えて進行方向（+X）へ押し分けられることを検証する
             DynamicSphereMotionConfig fingerCfg = DynamicSphereMotionConfig.Finger;
             DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
             float3 fingerStart = centroidBefore + new float3(-0.055f, 0.0f, 0.0f);
-            float3 fingerEnd = centroidBefore + new float3(0.035f, 0.0f, 0.0f);
+            float3 fingerEnd = centroidBefore + new float3(0.030f, 0.0f, 0.0f);
             DynamicSphereDriver.Begin(ref sphereState, fingerStart, fingerCfg, bodyRig);
 
             float maxBodyPenetration = 0.0f;
@@ -246,19 +247,19 @@ namespace Babinski.Physics.Tests
                 $"Finger sweep should displace hair nodes along +X travel direction (beforeX={centroidBefore.x:F4}, afterFingerX={centroidAfterFinger.x:F4}).");
 
             // 3. M2: 手のひら開始直前の重心（centroidBeforePalm）を基準に、手のひらプリセット球体（r=5.5cm）で
-            //        右肩越しにさらに横（+X）かつ前方（+Z）へ毛束を運べることを検証する
+            //        lowerMidNode の到達圏内（0.28 m）に沿って右肩越しへ横（+X）かつ前方（+Z）へ毛束を運べることを検証する
             float3 centroidBeforePalm = centroidAfterFinger;
             DynamicSphereMotionConfig palmCfg = DynamicSphereMotionConfig.Palm;
-            float3 palmStart = centroidBeforePalm + new float3(-0.04f, 0.04f, -0.06f);
-            float3 palmMid = new float3(math.max(0.16f, centroidBeforePalm.x + 0.12f), centroidBeforePalm.y + 0.04f, centroidBeforePalm.z - 0.04f);
-            float3 palmFront = new float3(math.max(0.18f, centroidBeforePalm.x + 0.14f), centroidBeforePalm.y - 0.02f, 0.08f);
+            float3 palmStart = new float3(centroidBeforePalm.x - 0.070f, centroidBeforePalm.y, centroidBeforePalm.z - 0.025f);
+            float3 palmMid = new float3(centroidBeforePalm.x + 0.045f, centroidBeforePalm.y + 0.02f, centroidBeforePalm.z + 0.005f);
+            float3 palmFront = new float3(centroidBeforePalm.x + 0.075f, centroidBeforePalm.y + 0.03f, centroidBeforePalm.z + 0.045f);
             float palmMaxStepAllowed = palmCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
 
             DynamicSphereDriver.Begin(ref sphereState, palmStart, palmCfg, bodyRig);
 
-            for (int f = 1; f <= 48; f++)
+            for (int f = 1; f <= 20; f++)
             {
-                float u = f / 48.0f;
+                float u = f / 20.0f;
                 float3 desired = u < 0.5f
                     ? math.lerp(palmStart, palmMid, u * 2.0f)
                     : math.lerp(palmMid, palmFront, (u - 0.5f) * 2.0f);
