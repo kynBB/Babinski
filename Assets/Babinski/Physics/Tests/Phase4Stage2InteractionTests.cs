@@ -97,8 +97,8 @@ namespace Babinski.Physics.Tests
             using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
             const float frameDt = 1.0f / 60.0f;
 
-            // 重力下で静定
-            for (int f = 0; f < 30; f++)
+            // 重力下で十分静定（1.5 s）させてから摘み持ち上げを開始し、落下途中の初撃過張力による誤スリップを防ぐ
+            for (int f = 0; f < 90; f++)
             {
                 solver.StepFrame(frameDt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
             }
@@ -117,15 +117,15 @@ namespace Babinski.Physics.Tests
             Assert.GreaterOrEqual(cluster.Count, 2);
 
             float initialY = cluster.AnchorWorldPos.y;
-            // initialY (~1.315 m) より +8.5 cm 高い y = 1.40 m へ持ち上げ目標を設定し、アサート (+5 cm) との幾何整合を確保
+            // initialY (~1.29 m) より +11 cm 高い y = 1.40 m へ、保持限界（1.5 N）内で滑らかに持ち上げる
             float3 gentleLiftGoal = tie.Position + new float3(0.14f, -0.10f, 0.14f);
             float maxLengthError = 0.0f;
 
-            // 1. 届く範囲へ滑らかに持ち上げる -> 全スロット保持したまま持ち上がり、1 本もすり抜けない
-            for (int f = 0; f < 28; f++)
+            // 1. 届く範囲へ滑らかに（0.7 m/s）持ち上げる -> 全スロット保持したまま持ち上がり、1 本もすり抜けない
+            for (int f = 0; f < 40; f++)
             {
                 cluster.PrevAnchorWorldPos = cluster.AnchorWorldPos;
-                cluster.AnchorWorldPos = Stage2RayPicker.StepGrabAnchor(cluster.AnchorWorldPos, gentleLiftGoal, frameDt, maxSpeedMetersPerSec: 3.5f);
+                cluster.AnchorWorldPos = Stage2RayPicker.StepGrabAnchor(cluster.AnchorWorldPos, gentleLiftGoal, frameDt, maxSpeedMetersPerSec: 0.7f);
 
                 Stage2Input stage2 = Stage2Input.Empty;
                 cluster.WriteToStage2Input(ref stage2, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
