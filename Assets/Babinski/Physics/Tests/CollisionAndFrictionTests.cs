@@ -98,10 +98,13 @@ namespace Babinski.Physics.Tests
             float dt = config.FixedSubstepDt;
 
             // ダミーの首＋肩 Smooth-Min SDF（緩傾斜 10° < 24.2° なので静止摩擦で肩の上に留まる）
-            BodySdfRigPair gentleShoulder = CreateTiltedNeckShoulderRig(tiltDegrees: 10.0f);
-            BodySdfRigPair steepShoulder = CreateTiltedNeckShoulderRig(tiltDegrees: 42.0f);
+            // 本テスト専用ヘルパー CreateShoulderRidgeRig を使用して他テストへの影響範囲を完全分離する
+            BodySdfRigPair gentleShoulder = CreateShoulderRidgeRig(tiltDegrees: 10.0f);
+            BodySdfRigPair steepShoulder = CreateShoulderRidgeRig(tiltDegrees: 42.0f);
 
-            TieFrame tie = new TieFrame(new float3(-0.10f, 1.43f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
+            // 肩の稜線（+Z 前方）に沿って毛束を載せる配置とすることで、傾斜方向（+X）への横滑りが
+            // 非伸縮拘束の張り切りで塞がれず、静止摩擦（10° 保持 vs mu=0 滑落 vs 42° 滑落）を純粋分離検証する
+            TieFrame tie = new TieFrame(new float3(0.03f, 1.415f, -0.04f), quaternion.identity);
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
             // 1. 緩傾斜の肩へ自然落下させ、貫通ゼロかつ肩上に留まることを確認
@@ -581,9 +584,17 @@ namespace Babinski.Physics.Tests
             singleRod.TipRadiusMeters = 0.01f;
 
             using var directState = new PonytailState(singleRod, Allocator.Temp);
+            int node0 = directState.GetNodeIndex(0, 0);
             int node1 = directState.GetNodeIndex(0, 1);
+            int node2 = directState.GetNodeIndex(0, 2);
+            // 隣接ノード node0/node2 を球の上方遠方へ配置して線分が球中心を串刺しにしないようにし、
+            // node1 単体の +Y 押し出し (pen = 0.002 m) と +Z 動摩擦ドラッグを純粋に検証する
+            directState.Positions[node0] = new float3(-0.20f, 1.20f, 0.0f);
+            directState.PrevPositions[node0] = directState.Positions[node0];
             directState.Positions[node1] = new float3(0.0f, 1.058f, 0.0f);
             directState.PrevPositions[node1] = new float3(0.0f, 1.058f, 0.0f);
+            directState.Positions[node2] = new float3(0.20f, 1.20f, 0.0f);
+            directState.PrevPositions[node2] = directState.Positions[node2];
 
             Stage2Input directSphere = Stage2Input.Empty;
             directSphere.SetDynamicSphere(0, new DynamicSphereInput
@@ -794,14 +805,14 @@ namespace Babinski.Physics.Tests
                 $"Dynamic friction drop to mu_d=0.30 must slide farther than mu_d=0.45 (mu_d=0.30: {slideAt29Deg:F4}m vs mu_d=0.45: {slideAt29DegHighDynamic:F4}m).");
         }
 
-        private static BodySdfRigPair CreateTiltedNeckShoulderRig(float tiltDegrees)
+        private static BodySdfRigPair CreateShoulderRidgeRig(float tiltDegrees)
         {
             BodySdfRigPair rig = BodySdfRigPair.Empty;
             rig.SmoothMinK = 0.03f;
 
             // 首カプセル（左側 x = -0.14）
             SdfPrimitivePose neckPose = new SdfPrimitivePose(
-                new float3(-0.14f, 1.44f, 0.0f),
+                new float3(-0.14f, 1.44f, 0.06f),
                 quaternion.identity,
                 new float3(0.05f, 0.08f, 0.0f));
 
@@ -812,11 +823,11 @@ namespace Babinski.Physics.Tests
                 Curr = neckPose
             });
 
-            // 広い肩楕円球（Z 軸まわりに -tiltDegrees 回転 → +X 方向へ下り傾斜）
+            // 前後方向（+Z）に長く、Z 軸まわりに -tiltDegrees 回転して +X 方向へ下り傾斜する肩楕円球
             SdfPrimitivePose shoulderPose = new SdfPrimitivePose(
-                new float3(0.02f, 1.32f, 0.0f),
+                new float3(0.02f, 1.32f, 0.08f),
                 quaternion.RotateZ(math.radians(-tiltDegrees)),
-                new float3(0.16f, 0.06f, 0.16f));
+                new float3(0.16f, 0.06f, 0.28f));
 
             rig.SetPrimitive(1, new BodySdfPrimitivePair
             {
@@ -978,36 +989,34 @@ namespace Babinski.Physics.Tests
             out float maxPenetration)
         {
             float dt = config.FixedSubstepDt;
-            TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            // TieFrame を +X 向きにして毛束を z = 0 対称面（X-Y 平面）へ垂らし、下側の支持球（法線 +Y）上へ
+            // 重力垂直抗力で載せた状態で純粋な +Z 接線掃引のみを行う（+X 押込の混入を完全排除）
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
+            const float sphereRadius = 0.30f;
+            float3 startCenter = new float3(0.10f, 1.42f - sphereRadius, 0.0f);
+            float3 endCenter = startCenter + new float3(0.0f, 0.0f, 0.08f);
+
             using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
-            solver.StepSubsteps((int)math.round(0.4f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+
+            // 1. 摩擦あり／なし対照が厳密に同一の着地姿勢から開始するよう、静止支持球（mu=0）上で 0.6 s 静定させる
+            Stage2Input settleSphere = Stage2Input.Empty;
+            settleSphere.SetDynamicSphere(0, new DynamicSphereInput
+            {
+                PrevCenter = startCenter,
+                CurrCenter = startCenter,
+                Radius = sphereRadius,
+                Friction = 0.0f,
+                Active = true
+            });
+            solver.StepSubsteps((int)math.round(0.6f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, settleSphere);
 
             int midNode = profile.SegmentsPerRod / 2;
             float3 bundleBefore = ComputeBundleCentroid(solver.State, midNode);
 
-            // 最左ロッド外表面から 5 mm だけ浅く掠める初期接触へ配置し、+X 方向押し返しでなく +Z 接線引きずりを純粋計測する
-            int leftNodeIdx = solver.State.GetNodeIndex(0, midNode);
-            float leftSurfaceX = float.PositiveInfinity;
-            for (int r = 0; r < solver.State.RodCount; r++)
-            {
-                int idx = solver.State.GetNodeIndex(r, midNode);
-                float surfX = solver.State.Positions[idx].x - solver.State.CollisionRadii[idx];
-                if (surfX < leftSurfaceX)
-                {
-                    leftSurfaceX = surfX;
-                    leftNodeIdx = idx;
-                }
-            }
-
-            float3 leftPos = solver.State.Positions[leftNodeIdx];
-            const float sphereRadius = 0.045f;
-            const float grazingOverlapMeters = 0.005f;
-            float3 startCenter = new float3(leftSurfaceX - sphereRadius + grazingOverlapMeters, leftPos.y, leftPos.z);
-            float3 endCenter = startCenter + new float3(0.0f, 0.0f, 0.06f);
-
-            int sweepSteps = (int)math.round(0.20f / dt);
+            // 2. 支持球を純粋に +Z 方向のみへ 0.08 m（0.25 s）掃引し、接線摩擦ドラッグと全サブステップ貫通量を計測する
+            int sweepSteps = (int)math.round(0.25f / dt);
             float3 prevCenter = startCenter;
             maxPenetration = 0.0f;
 
