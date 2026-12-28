@@ -584,9 +584,17 @@ namespace Babinski.Physics.Tests
             singleRod.TipRadiusMeters = 0.01f;
 
             using var directState = new PonytailState(singleRod, Allocator.Temp);
+            int node0 = directState.GetNodeIndex(0, 0);
             int node1 = directState.GetNodeIndex(0, 1);
+            int node2 = directState.GetNodeIndex(0, 2);
+            // 隣接ノード node0/node2 を球の上方遠方へ配置して線分が球中心を串刺しにしないようにし、
+            // node1 単体の +Y 押し出し (pen = 0.002 m) と +Z 動摩擦ドラッグを純粋に検証する
+            directState.Positions[node0] = new float3(-0.20f, 1.20f, 0.0f);
+            directState.PrevPositions[node0] = directState.Positions[node0];
             directState.Positions[node1] = new float3(0.0f, 1.058f, 0.0f);
             directState.PrevPositions[node1] = new float3(0.0f, 1.058f, 0.0f);
+            directState.Positions[node2] = new float3(0.20f, 1.20f, 0.0f);
+            directState.PrevPositions[node2] = directState.Positions[node2];
 
             Stage2Input directSphere = Stage2Input.Empty;
             directSphere.SetDynamicSphere(0, new DynamicSphereInput
