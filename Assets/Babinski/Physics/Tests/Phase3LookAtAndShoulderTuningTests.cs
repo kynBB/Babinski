@@ -327,6 +327,24 @@ namespace Babinski.Physics.Tests
             int gentleContactNodes = 0;
             float maxPenetration = 0.0f;
 
+            // 水平 ResetPose から 8° 緩傾斜の肩・上背部 Smooth-Min SDF 上へ全ロッドが確実に接地・静定するまで事前静定（1.5 s）する
+            // （高減衰 beta=0.024 s では未静定のまま開始すると f=72 時点で一部ロッドが空中降下中のままになるため）
+            TieFramePair initialStationaryTie = TieFramePair.Stationary(prevTie);
+            BodySdfRigPair initialStationarySdf = BodySdfBoneRigBuilder.BuildRigPair(prevPose, prevPose, fit);
+            for (int f = 0; f < 90; f++)
+            {
+                solver.StepFrame(frameDt, initialStationaryTie, initialStationarySdf, WindField.Calm, Stage2Input.Empty);
+                for (int r = 0; r < solver.State.RodCount; r++)
+                {
+                    for (int i = 1; i < solver.State.NodesPerRod; i++)
+                    {
+                        int idx = solver.State.GetNodeIndex(r, i);
+                        float d = BodySdfEvaluator.EvaluateDistance(initialStationarySdf, 1.0f, solver.State.Positions[idx]);
+                        maxPenetration = math.max(maxPenetration, solver.State.CollisionRadii[idx] - d);
+                    }
+                }
+            }
+
             // t = 0.0..1.8s (108 frames): 8° 緩傾斜で肩・上背部 Smooth-Min SDF 上へ静定・保持
             // t = 1.8..2.6s (48 frames):  8° -> 42° へ連続遷移
             // t = 2.6..4.0s (84 frames): 42° 急傾斜で静止摩擦コーンを超えて肩から相対滑り落ち
