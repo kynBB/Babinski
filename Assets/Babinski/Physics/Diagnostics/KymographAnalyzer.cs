@@ -23,7 +23,7 @@ namespace Babinski.Physics.Diagnostics
         /// <summary>伝播追跡の終端弧長インデックス（毛先）。</summary>
         public int TipArcIndex;
 
-        /// <summary>追跡開始スライスから毛先までの弧長スパン [m]。</summary>
+        /// <summary>追跡開始スライスから毛先までの弧長スパン [m]（フレーム別全長の時間平均に基づく）。</summary>
         public float EffectiveSpanMeters;
 
         /// <summary>開始スライス→毛先の立ち上がり伝播遅延 [s]（測定不能時は NaN）。</summary>
@@ -126,6 +126,12 @@ namespace Babinski.Physics.Diagnostics
                 return result;
             }
 
+            float effectiveTotalLengthMeters = snapshot.MeanTotalLengthMeters;
+            if (!math.isfinite(effectiveTotalLengthMeters) || effectiveTotalLengthMeters <= 0.0f)
+            {
+                return result;
+            }
+
             float safeMaxLag = (math.isfinite(maxLagSeconds) && maxLagSeconds >= 0.0f)
                 ? maxLagSeconds
                 : DefaultMaxLagSeconds;
@@ -134,6 +140,9 @@ namespace Babinski.Physics.Diagnostics
             int arcCount = snapshot.ArcSampleCount;
             float dt = snapshot.SampleDtSeconds;
 
+            ReadOnlySpan<float> displacements = snapshot.Displacements;
+            ReadOnlySpan<float> normalizedArcCoords = snapshot.NormalizedArcCoords;
+
             float[] spatialPeaks = new float[arcCount];
             float globalMaxAbs = 0.0f;
             for (int a = 0; a < arcCount; a++)
@@ -141,7 +150,7 @@ namespace Babinski.Physics.Diagnostics
                 float peak = 0.0f;
                 for (int t = 0; t < timeCount; t++)
                 {
-                    peak = math.max(peak, math.abs(snapshot.Displacements[t * arcCount + a]));
+                    peak = math.max(peak, math.abs(displacements[t * arcCount + a]));
                 }
 
                 spatialPeaks[a] = peak;
@@ -167,8 +176,8 @@ namespace Babinski.Physics.Diagnostics
                 return result;
             }
 
-            float rootArcMeters = snapshot.NormalizedArcCoords[resolvedRootIndex] * snapshot.TotalLengthMeters;
-            float tipArcMeters = snapshot.NormalizedArcCoords[tipIndex] * snapshot.TotalLengthMeters;
+            float rootArcMeters = normalizedArcCoords[resolvedRootIndex] * effectiveTotalLengthMeters;
+            float tipArcMeters = normalizedArcCoords[tipIndex] * effectiveTotalLengthMeters;
             float spanMeters = tipArcMeters - rootArcMeters;
             result.EffectiveSpanMeters = spanMeters;
 
@@ -197,7 +206,7 @@ namespace Babinski.Physics.Diagnostics
                     continue;
                 }
 
-                float sRel = (snapshot.NormalizedArcCoords[a] - snapshot.NormalizedArcCoords[resolvedRootIndex]) * snapshot.TotalLengthMeters;
+                float sRel = (normalizedArcCoords[a] - normalizedArcCoords[resolvedRootIndex]) * effectiveTotalLengthMeters;
                 float lagSec;
                 float corr;
 
