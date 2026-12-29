@@ -280,7 +280,7 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
-            // Pass 4a: 状態コミット前に全 dLambda(float)・全ノード変位(float3)・更新後座標(float3)の有限性を一括検証
+            // Pass 4a: 状態コミット前に全 dLambda(float)・累積後 LambdaStretchShear(float3)・全ノード変位(float3)・更新後座標(float3)の有限性を一括検証
             // 高質量比（例: w1=1e8, w2=1）で隣接セグメントの力積がほぼ相殺する際の float32 桁落ち（catastrophic cancellation）を防ぐため、
             // 必ず double3 で (u_{i-1}*dλ_{i-1} - u_i*dλ_i) を合算してから w_i を乗じ、float3 キャスト後まで有限性を検査する。
             if (solverValid)
@@ -292,6 +292,18 @@ namespace Babinski.Physics.Constraints
                     {
                         solverValid = false;
                         break;
+                    }
+
+                    if (dLambdaCheck != 0.0f)
+                    {
+                        int segIdx = state.GetSegmentIndex(rodIndex, j);
+                        float3 deltaLambdaVec = state.StretchScratchDirs[j] * dLambdaCheck;
+                        float3 nextLambda = state.LambdaStretchShear[segIdx] + deltaLambdaVec;
+                        if (!math.all(math.isfinite(deltaLambdaVec)) || !math.all(math.isfinite(nextLambda)))
+                        {
+                            solverValid = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -344,7 +356,8 @@ namespace Babinski.Physics.Constraints
                 if (dLambda != 0.0f)
                 {
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    state.LambdaStretchShear[segIdx] += state.StretchScratchDirs[j] * dLambda;
+                    float3 deltaLambdaVec = state.StretchScratchDirs[j] * dLambda;
+                    state.LambdaStretchShear[segIdx] = state.LambdaStretchShear[segIdx] + deltaLambdaVec;
                 }
             }
 
@@ -456,7 +469,11 @@ namespace Babinski.Physics.Constraints
                 if (math.all(math.isfinite(dLambdaVecF)))
                 {
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    state.LambdaStretchShear[segIdx] += dLambdaVecF;
+                    float3 nextLambda = state.LambdaStretchShear[segIdx] + dLambdaVecF;
+                    if (math.all(math.isfinite(nextLambda)))
+                    {
+                        state.LambdaStretchShear[segIdx] = nextLambda;
+                    }
                 }
 
                 if (wA > 0.0)

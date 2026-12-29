@@ -457,6 +457,10 @@ namespace Babinski.Physics.Tests
 
                 // Bend-Twist スクラッチ欠落時も GS フォールバックで曲率誤差を低減すること
                 state.ResetPose(tie);
+                // HairProfile.Default 既定値では 1 サブステップ (dt=1/960) で本線 Block Thomas ですら 0.6820 となるため、
+                // 高剛性コンプライアンスを設定して 1 パスでのフォールバック収束を検証する
+                state.BendCompliances[0] = 1.0e-7f;
+                state.TwistCompliances[0] = 1.0e-7f;
                 quaternion tilted = quaternion.RotateX(math.radians(20.0f));
                 state.Orientations[0] = tilted;
                 state.PrevOrientations[0] = tilted;
@@ -481,11 +485,11 @@ namespace Babinski.Physics.Tests
                 float bendErrAfter = ComputeTotalDarbouxErrorNorm(state, 0, tie.Rotation);
                 Assert.Less(bendErrAfter, bendErrBefore * 0.6f, $"Missing BendScratchUpper must fall back to GS and reduce curvature error (before={bendErrBefore:F4}, after={bendErrAfter:F4}).");
 
-                // float wA + wB が +Infinity になる極大逆質量（1e38 + 1e38）でも倍精度 GS フォールバックがスキップせず収束すること
+                // float wA + wB が +Infinity になる極大逆質量（2e38 + 3e38 > float.MaxValue; 等質量 1 パス GS は解析値ちょうど 10% となるため毛先側を軽く設定）でも倍精度 GS フォールバックがスキップせず収束すること
                 state.ResetPose(tie);
                 state.InvMasses[0] = 0.0f;
-                state.InvMasses[1] = 1.0e38f;
-                state.InvMasses[2] = 1.0e38f;
+                state.InvMasses[1] = 2.0e38f;
+                state.InvMasses[2] = 3.0e38f;
                 state.Positions[1] = new float3(0.0f, 0.0f, 0.024f);
                 state.Positions[2] = new float3(0.0f, 0.0f, 0.048f);
 
