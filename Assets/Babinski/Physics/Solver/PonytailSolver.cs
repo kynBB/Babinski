@@ -4,6 +4,7 @@ using Babinski.Physics.Config;
 using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Unity.Collections;
+using Unity.Jobs;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Solver
@@ -34,6 +35,8 @@ namespace Babinski.Physics.Solver
     /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
     /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
+    /// 既定で <see cref="SolverExecutionMode.BurstJob"/>（<see cref="PonytailSubstepBurstJob"/>）を使用し、
+    /// 数値等価性監査向けに既存の <see cref="SolverExecutionMode.Managed"/> 経路も切替可能に保持する。
     /// </summary>
     public sealed class PonytailSolver : IDisposable
     {
@@ -53,6 +56,9 @@ namespace Babinski.Physics.Solver
         public HairProfile Profile { get; private set; }
         public SolverConfig Config { get; private set; }
 
+        /// <summary>サブステップの実行バックエンド（既定: BurstCompile 対応 IJob）。</summary>
+        public SolverExecutionMode ExecutionMode { get; set; }
+
         /// <summary>固定サブステップ用の時間アキュムレータ [s]。</summary>
         public float TimeAccumulator { get; private set; }
 
@@ -70,13 +76,23 @@ namespace Babinski.Physics.Solver
 
         public bool IsDisposed { get; private set; }
 
+        /// <summary>
+        /// ソルバを初期化する。
+        /// Burst Job は <see cref="Allocator.Temp"/> を受け付けず、<see cref="Allocator.TempJob"/> は 4 フレーム寿命上限のため
+        /// 複数フレーム生存するソルバ状態に適さないことから、いずれも Job 安全な
+        /// <see cref="Allocator.Persistent"/> で確保する（<see cref="Dispose"/> で確実に解放される）。
+        /// </summary>
         public PonytailSolver(
             in HairProfile profile,
             in SolverConfig config,
             in TieFrame initialTieFrame,
-            Allocator allocator = Allocator.Persistent)
+            Allocator allocator = Allocator.Persistent,
+            SolverExecutionMode executionMode = SolverExecutionMode.BurstJob)
         {
-            _allocator = allocator;
+            _allocator = (allocator == Allocator.Temp || allocator == Allocator.TempJob)
+                ? Allocator.Persistent
+                : allocator;
+            ExecutionMode = executionMode;
             Profile = profile.Sanitized();
             Config = config.Sanitized();
             State = new PonytailState(Profile, _allocator);
@@ -93,12 +109,13 @@ namespace Babinski.Physics.Solver
             HairProfile next = rawProfile.Sanitized();
 
             bool topologyChanged = next.RodCount != Profile.RodCount || next.SegmentsPerRod != Profile.SegmentsPerRod;
-            Profile = next;
 
             if (topologyChanged)
             {
+                PonytailState nextState = new PonytailState(next, _allocator);
                 State.Dispose();
-                State = new PonytailState(Profile, _allocator);
+                State = nextState;
+                Profile = next;
                 TieFrame frame = math.lengthsq(fallbackResetFrame.Rotation.value) > 0.0f
                     ? fallbackResetFrame
                     : LastEvaluatedTieFrame;
@@ -111,6 +128,7 @@ namespace Babinski.Physics.Solver
             }
             else
             {
+                Profile = next;
                 State.ApplyProfileParameters(Profile);
             }
         }
@@ -205,6 +223,28 @@ namespace Babinski.Physics.Solver
 
             LastSubstepCount = substepCount;
 
+            if (ExecutionMode == SolverExecutionMode.BurstJob)
+            {
+                PonytailSubstepBurstJob job = CreateSubstepBurstJob(
+                    substepCount,
+                    dt,
+                    tieFramePair,
+                    bodySdfRigPair,
+                    windField,
+                    stage2Input);
+
+                job.Run();
+
+                LastFinalViolations = ConvertFromNative(State.LastFinalViolationsBuffer[0]);
+                LastEvaluatedTieFrame = tieFramePair.Evaluate(1.0f);
+                for (int k = 0; k < substepCount; k++)
+                {
+                    TotalSimulatedTime += dt;
+                }
+
+                return;
+            }
+
             for (int k = 1; k <= substepCount; k++)
             {
                 float prevTau = (float)(k - 1) / substepCount;
@@ -212,6 +252,116 @@ namespace Babinski.Physics.Solver
                 float substepTimeOffset = (k - 1) * dt;
                 StepSingleSubstep(dt, prevTau, currTau, substepTimeOffset, tieFramePair, bodySdfRigPair, windField, stage2Input);
             }
+        }
+
+        /// <summary>
+        /// 現在の State・Profile・Config とフレーム入力から、Run() / Schedule() 双方で実行可能な
+        /// BurstCompile 対応 <see cref="PonytailSubstepBurstJob"/> を構築する（Zero-GC）。
+        /// </summary>
+        public PonytailSubstepBurstJob CreateSubstepBurstJob(
+            int substepCount,
+            float dt,
+            in TieFramePair tieFramePair,
+            in BodySdfRigPair bodySdfRigPair,
+            in WindField windField,
+            in Stage2Input stage2Input)
+        {
+            EnsureNotDisposed();
+            ValidateTieFramePair(tieFramePair);
+            if (substepCount > 0 && dt > 0.0f && math.isfinite(dt))
+            {
+                ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
+            }
+
+            // 呼び出し側が Allocator.Temp のカスタムオフセットを渡した場合でも Job 安全に実行できるよう、
+            // State 所有の Job 安全な WorkingRodRootOffsets へ Zero-GC コピーする。
+            NativeArray<float3> rootOffsets;
+            if (tieFramePair.RodRootOffsets.IsCreated)
+            {
+                int copyCount = math.min(State.RodCount, tieFramePair.RodRootOffsets.Length);
+                for (int r = 0; r < copyCount; r++)
+                {
+                    State.WorkingRodRootOffsets[r] = tieFramePair.RodRootOffsets[r];
+                }
+
+                for (int r = copyCount; r < State.RodCount; r++)
+                {
+                    State.WorkingRodRootOffsets[r] = State.DefaultRodRootOffsets[r];
+                }
+
+                rootOffsets = State.WorkingRodRootOffsets;
+            }
+            else
+            {
+                rootOffsets = State.DefaultRodRootOffsets;
+            }
+
+            return new PonytailSubstepBurstJob
+            {
+                RodCount = State.RodCount,
+                SegmentsPerRod = State.SegmentsPerRod,
+                NodesPerRod = State.NodesPerRod,
+                TotalNodeCount = State.TotalNodeCount,
+                TotalSegmentCount = State.TotalSegmentCount,
+                SegmentLength = State.SegmentLength,
+                MaxCollisionRadius = State.MaxCollisionRadius,
+                SubstepCount = substepCount,
+                Dt = dt,
+
+                Profile = Profile,
+                Config = Config,
+                TiePrevPosition = tieFramePair.PrevPosition,
+                TieCurrPosition = tieFramePair.CurrPosition,
+                TiePrevRotation = tieFramePair.PrevRotation,
+                TieCurrRotation = tieFramePair.CurrRotation,
+                BodySdfRigPair = bodySdfRigPair,
+                WindField = windField,
+                Stage2Input = stage2Input,
+
+                Positions = State.Positions,
+                PrevPositions = State.PrevPositions,
+                Velocities = State.Velocities,
+                InvMasses = State.InvMasses,
+                CollisionRadii = State.CollisionRadii,
+                Step45SplitImpulseBeforePositions = State.Step45SplitImpulseBeforePositions,
+                StrictDistancePositionDeltas = State.StrictDistancePositionDeltas,
+                LastFinalViolationsBuffer = State.LastFinalViolationsBuffer,
+
+                Orientations = State.Orientations,
+                PrevOrientations = State.PrevOrientations,
+                AngularVelocities = State.AngularVelocities,
+                RestDarboux = State.RestDarboux,
+                InvInertias = State.InvInertias,
+                BendCompliances = State.BendCompliances,
+                TwistCompliances = State.TwistCompliances,
+
+                LambdaStretchShear = State.LambdaStretchShear,
+                LambdaBendTwist = State.LambdaBendTwist,
+                LambdaRootOrientation = State.LambdaRootOrientation,
+                LambdaGrabPin = State.LambdaGrabPin,
+                BodyContactSlots = State.BodyContactSlots,
+                BodyContactSlotCounts = State.BodyContactSlotCounts,
+                GrabPinTensionsNewtons = State.GrabPinTensionsNewtons,
+                GrabPinSlipped = State.GrabPinSlipped,
+
+                SpatialHashHeads = State.SpatialHashHeads,
+                SpatialHashNext = State.SpatialHashNext,
+                SpatialHashCellCoords = State.SpatialHashCellCoords,
+                SpatialHashContactCounts = State.SpatialHashContactCounts,
+
+                StretchScratchDirs = State.StretchScratchDirs,
+                StretchScratchDiag = State.StretchScratchDiag,
+                StretchScratchUpper = State.StretchScratchUpper,
+                StretchScratchRhs = State.StretchScratchRhs,
+                BendScratchLower = State.BendScratchLower,
+                BendScratchDiag = State.BendScratchDiag,
+                BendScratchUpper = State.BendScratchUpper,
+                BendScratchRhs = State.BendScratchRhs,
+                BendScratchRefRotations = State.BendScratchRefRotations,
+                BendScratchDeltaThetas = State.BendScratchDeltaThetas,
+
+                RodRootOffsets = rootOffsets
+            };
         }
 
         private void StepSingleSubstep(
@@ -275,7 +425,7 @@ namespace Babinski.Physics.Solver
             // （標準 StiffnessScale = 1.0 では完全不変）。
             int iterations = Config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
-            float effectiveDampingBeta = Config.ConstraintDampingBeta / math.sqrt(math.max(HairProfile.MinStiffnessScale, Profile.StiffnessScale));
+            float effectiveDampingBeta = (float)((double)Config.ConstraintDampingBeta / math.sqrt(math.max((double)HairProfile.MinStiffnessScale, (double)Profile.StiffnessScale)));
 
             for (int iter = 0; iter < iterations; iter++)
             {
@@ -485,10 +635,10 @@ namespace Babinski.Physics.Solver
             // Positions - PrevPositions は後段の非厳格補正の有無・向き・大きさによらず
             // Split-Impulse 分のみを厳密除外した純物理変位となる。
             float invDt = 1.0f / dt;
+            double invDtD = 1.0 / (double)dt;
             for (int i = 0; i < nodeCount; i++)
             {
-                float3 disp = State.Positions[i] - State.PrevPositions[i];
-                float3 vel = disp * invDt;
+                float3 vel = (float3)(((double3)State.Positions[i] - (double3)State.PrevPositions[i]) * invDtD);
                 State.Velocities[i] = CosseratMath.ClampMagnitude(vel, Config.MaxLinearSpeed);
             }
 
@@ -525,6 +675,56 @@ namespace Babinski.Physics.Solver
             }
         }
 
+        /// <summary>
+        /// Burst IJob 内部に例外送出を持ち込まずに、CosseratRodConstraints（PR #35）と同一の
+        /// NaN / NegativeInfinity コンプライアンス契約を事前検証する（Zero-GC）。
+        /// </summary>
+        private static void ValidateCompliancesForBurstJob(PonytailState state, float rootCompliance)
+        {
+            if (math.isnan(rootCompliance) || float.IsNegativeInfinity(rootCompliance))
+            {
+                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(rootCompliance));
+            }
+
+            int jointCount = state.SegmentsPerRod - 1;
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int j = 0; j < jointCount; j++)
+                {
+                    int segA = state.GetSegmentIndex(r, j);
+                    float alphaBend = state.BendCompliances[segA];
+                    float alphaTwist = state.TwistCompliances[segA];
+
+                    if (math.isnan(alphaBend) || float.IsNegativeInfinity(alphaBend))
+                    {
+                        throw new ArgumentException("Bend compliance must not be NaN or NegativeInfinity.", nameof(state));
+                    }
+
+                    if (math.isnan(alphaTwist) || float.IsNegativeInfinity(alphaTwist))
+                    {
+                        throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.", nameof(state));
+                    }
+                }
+            }
+        }
+
+        private static FinalConstraintViolations ConvertFromNative(in FinalConstraintViolationsNative n)
+        {
+            return new FinalConstraintViolations
+            {
+                MaxRodTotalLengthRelError = n.MaxRodTotalLengthRelError,
+                MaxSegmentLengthRelError = n.MaxSegmentLengthRelError,
+                MaxBodySdfNodePenetration = n.MaxBodySdfNodePenetration,
+                MaxBodySdfMidpointPenetration = n.MaxBodySdfMidpointPenetration,
+                MaxDynamicSpherePenetration = n.MaxDynamicSpherePenetration,
+                MaxRepulsionOverlapRatio = n.MaxRepulsionOverlapRatio,
+                HasLengthViolation = n.HasLengthViolation != 0,
+                HasBodySdfViolation = n.HasBodySdfViolation != 0,
+                HasDynamicSphereViolation = n.HasDynamicSphereViolation != 0,
+                HasRepulsionViolation = n.HasRepulsionViolation != 0
+            };
+        }
+
         private FinalConstraintViolations MeasureFinalViolations(
             in BodySdfRigPair rigPair,
             in Stage2Input stage2Input,
@@ -539,36 +739,41 @@ namespace Babinski.Physics.Solver
             float segLen = State.SegmentLength;
             if (segLen > 0.0f && math.isfinite(segLen))
             {
-                float expectedTotal = segLen * State.SegmentsPerRod;
+                double segLenD = segLen;
+                double expectedTotalD = segLenD * State.SegmentsPerRod;
+                double maxSegRelErrD = 0.0;
+                double maxTotalRelErrD = 0.0;
                 for (int r = 0; r < State.RodCount; r++)
                 {
-                    float totalLen = 0.0f;
+                    double totalLenD = 0.0;
                     bool rodFinite = true;
                     for (int j = 0; j < State.SegmentsPerRod; j++)
                     {
                         int idxA = State.GetNodeIndex(r, j);
                         int idxB = idxA + 1;
-                        float dist = math.length(State.Positions[idxB] - State.Positions[idxA]);
+                        double dist = math.length((double3)State.Positions[idxB] - (double3)State.Positions[idxA]);
                         if (!math.isfinite(dist))
                         {
-                            v.MaxSegmentLengthRelError = float.PositiveInfinity;
-                            v.MaxRodTotalLengthRelError = float.PositiveInfinity;
+                            maxSegRelErrD = double.PositiveInfinity;
+                            maxTotalRelErrD = double.PositiveInfinity;
                             rodFinite = false;
                             break;
                         }
 
-                        float segRelErr = math.abs(dist - segLen) / segLen;
-                        v.MaxSegmentLengthRelError = math.max(v.MaxSegmentLengthRelError, segRelErr);
-                        totalLen += dist;
+                        double segRelErr = math.abs(dist - segLenD) / segLenD;
+                        maxSegRelErrD = math.max(maxSegRelErrD, segRelErr);
+                        totalLenD += dist;
                     }
 
                     if (rodFinite)
                     {
-                        float totalRelErr = math.abs(totalLen - expectedTotal) / expectedTotal;
-                        v.MaxRodTotalLengthRelError = math.max(v.MaxRodTotalLengthRelError, totalRelErr);
+                        double totalRelErr = math.abs(totalLenD - expectedTotalD) / expectedTotalD;
+                        maxTotalRelErrD = math.max(maxTotalRelErrD, totalRelErr);
                     }
                 }
 
+                v.MaxSegmentLengthRelError = (float)maxSegRelErrD;
+                v.MaxRodTotalLengthRelError = (float)maxTotalRelErrD;
                 v.HasLengthViolation =
                     !math.isfinite(v.MaxRodTotalLengthRelError) ||
                     !math.isfinite(v.MaxSegmentLengthRelError) ||
@@ -579,7 +784,7 @@ namespace Babinski.Physics.Solver
             // 2. ボディ SDF 貫通量（節点は midpoint 設定や pass 番号に依存せず無条件実測）
             if (hasBodySdf)
             {
-                float clearance = math.max(0.0f, Config.BodySurfaceClearanceMeters);
+                double clearanceD = math.max(0.0, (double)Config.BodySurfaceClearanceMeters);
                 bool checkMidpoints = Config.EnableSegmentMidpointSdfProjection;
 
                 for (int r = 0; r < State.RodCount; r++)
@@ -592,7 +797,7 @@ namespace Babinski.Physics.Solver
                             continue;
                         }
 
-                        float contactMargin = State.CollisionRadii[nodeIdx] + clearance;
+                        float contactMargin = (float)((double)State.CollisionRadii[nodeIdx] + clearanceD);
                         float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, State.Positions[nodeIdx]);
                         if (!math.isfinite(d))
                         {
@@ -609,13 +814,13 @@ namespace Babinski.Physics.Solver
                         {
                             int idxA = State.GetNodeIndex(r, i);
                             int idxB = idxA + 1;
-                            if (State.InvMasses[idxA] + State.InvMasses[idxB] <= 0.0f)
+                            if ((double)State.InvMasses[idxA] + (double)State.InvMasses[idxB] <= 0.0)
                             {
                                 continue;
                             }
 
-                            float3 mid = 0.5f * (State.Positions[idxA] + State.Positions[idxB]);
-                            float midMargin = 0.5f * (State.CollisionRadii[idxA] + State.CollisionRadii[idxB]) + clearance;
+                            float3 mid = (float3)(0.5 * ((double3)State.Positions[idxA] + (double3)State.Positions[idxB]));
+                            float midMargin = (float)(0.5 * ((double)State.CollisionRadii[idxA] + (double)State.CollisionRadii[idxB]) + clearanceD);
                             float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
                             if (!math.isfinite(dMid))
                             {
@@ -639,7 +844,7 @@ namespace Babinski.Physics.Solver
             // 3. 動的インタラクション球貫通量（自由節点＋可動線分最近点）
             if (hasDynamicSpheres)
             {
-                const float degenerateSegLenSq = 1.0e-12f;
+                const double degenerateSegLenSq = 1.0e-12;
                 int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
                 for (int s = 0; s < count; s++)
                 {
@@ -649,12 +854,13 @@ namespace Babinski.Physics.Solver
                         continue;
                     }
 
-                    float3 center = sphere.EvaluateCenter(currTau);
-                    if (!math.all(math.isfinite(center)))
+                    double3 centerD = (double3)sphere.EvaluateCenter(currTau);
+                    if (!math.all(math.isfinite(centerD)))
                     {
                         continue;
                     }
 
+                    double sphereRadiusD = sphere.Radius;
                     for (int r = 0; r < State.RodCount; r++)
                     {
                         for (int i = 1; i < State.NodesPerRod; i++)
@@ -665,15 +871,15 @@ namespace Babinski.Physics.Solver
                                 continue;
                             }
 
-                            float minDist = sphere.Radius + State.CollisionRadii[idx];
-                            float dist = math.distance(State.Positions[idx], center);
+                            double minDist = sphereRadiusD + (double)State.CollisionRadii[idx];
+                            double dist = math.length((double3)State.Positions[idx] - centerD);
                             if (!math.isfinite(dist))
                             {
                                 v.MaxDynamicSpherePenetration = float.PositiveInfinity;
                                 continue;
                             }
 
-                            v.MaxDynamicSpherePenetration = math.max(v.MaxDynamicSpherePenetration, minDist - dist);
+                            v.MaxDynamicSpherePenetration = math.max(v.MaxDynamicSpherePenetration, (float)(minDist - dist));
                         }
 
                         for (int i = 0; i < State.SegmentsPerRod; i++)
@@ -685,25 +891,25 @@ namespace Babinski.Physics.Solver
                                 continue;
                             }
 
-                            float3 xA = State.Positions[idxA];
-                            float3 xB = State.Positions[idxB];
-                            float3 seg = xB - xA;
-                            float segLenSq = math.lengthsq(seg);
-                            float t = segLenSq > degenerateSegLenSq
-                                ? math.saturate(math.dot(center - xA, seg) / segLenSq)
-                                : 0.5f;
-                            float b0 = 1.0f - t;
-                            float3 closest = b0 * xA + t * xB;
-                            float segRadius = b0 * State.CollisionRadii[idxA] + t * State.CollisionRadii[idxB];
-                            float minDist = sphere.Radius + segRadius;
-                            float dist = math.distance(closest, center);
+                            double3 xA = (double3)State.Positions[idxA];
+                            double3 xB = (double3)State.Positions[idxB];
+                            double3 seg = xB - xA;
+                            double segLenSq = math.lengthsq(seg);
+                            double t = segLenSq > degenerateSegLenSq
+                                ? math.saturate(math.dot(centerD - xA, seg) / segLenSq)
+                                : 0.5;
+                            double b0 = 1.0 - t;
+                            double3 closest = b0 * xA + t * xB;
+                            double segRadius = b0 * (double)State.CollisionRadii[idxA] + t * (double)State.CollisionRadii[idxB];
+                            double minDist = sphereRadiusD + segRadius;
+                            double dist = math.length(closest - centerD);
                             if (!math.isfinite(dist))
                             {
                                 v.MaxDynamicSpherePenetration = float.PositiveInfinity;
                                 continue;
                             }
 
-                            v.MaxDynamicSpherePenetration = math.max(v.MaxDynamicSpherePenetration, minDist - dist);
+                            v.MaxDynamicSpherePenetration = math.max(v.MaxDynamicSpherePenetration, (float)(minDist - dist));
                         }
                     }
                 }
@@ -812,14 +1018,15 @@ namespace Babinski.Physics.Solver
                 return false;
             }
 
-            float segTol = segLen * maxSegmentRelError;
-            float totalLen = 0.0f;
+            double segLenD = segLen;
+            double segTol = segLenD * (double)maxSegmentRelError;
+            double totalLen = 0.0;
             for (int j = 0; j < state.SegmentsPerRod; j++)
             {
                 int idxA = state.GetNodeIndex(rodIndex, j);
                 int idxB = idxA + 1;
-                float dist = math.length(state.Positions[idxB] - state.Positions[idxA]);
-                if (!math.isfinite(dist) || math.abs(dist - segLen) > segTol)
+                double dist = math.length((double3)state.Positions[idxB] - (double3)state.Positions[idxA]);
+                if (!math.isfinite(dist) || math.abs(dist - segLenD) > segTol)
                 {
                     return true;
                 }
@@ -827,8 +1034,8 @@ namespace Babinski.Physics.Solver
                 totalLen += dist;
             }
 
-            float expectedTotal = segLen * state.SegmentsPerRod;
-            return math.abs(totalLen - expectedTotal) > expectedTotal * maxTotalRelError;
+            double expectedTotal = segLenD * state.SegmentsPerRod;
+            return math.abs(totalLen - expectedTotal) > expectedTotal * (double)maxTotalRelError;
         }
 
         private void EnsureNotDisposed()

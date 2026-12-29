@@ -1,5 +1,6 @@
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
+using Babinski.Physics.Solver;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Collision
@@ -57,63 +58,65 @@ namespace Babinski.Physics.Collision
             float muStatic,
             float muDynamic)
         {
-            float3 safePrevApplied = math.all(math.isfinite(accumulatedFrictionApplied))
-                ? accumulatedFrictionApplied
-                : float3.zero;
+            double3 safePrevApplied = math.all(math.isfinite(accumulatedFrictionApplied))
+                ? (double3)accumulatedFrictionApplied
+                : double3.zero;
 
-            float3 n = math.normalizesafe(normal);
-            if (!math.all(math.isfinite(n)) || math.lengthsq(n) <= 0.5f)
+            double3 rawN = (double3)normal;
+            double rawNLenSq = math.dot(rawN, rawN);
+            if (!math.all(math.isfinite(rawN)) || !math.isfinite(rawNLenSq) || rawNLenSq <= 1.0e-30)
             {
                 accumulatedFrictionApplied = float3.zero;
-                return xNew + safePrevApplied;
+                return (float3)((double3)xNew + safePrevApplied);
             }
 
+            double3 n = rawN / math.sqrt(rawNLenSq);
+            double3 xNewD = (double3)xNew;
+
             // 既適用の累積摩擦補正ベクトルを現在の接触接平面へ射影する
-            float3 prevTang = safePrevApplied - math.dot(safePrevApplied, n) * n;
+            double3 prevTang = safePrevApplied - math.dot(safePrevApplied, n) * n;
 
-            float effectiveStatic = math.max(0.0f, muStatic);
-            float effectiveDynamic = math.clamp(muDynamic, 0.0f, effectiveStatic);
+            double effectiveStatic = math.max(0.0, (double)muStatic);
+            double effectiveDynamic = math.clamp((double)muDynamic, 0.0, effectiveStatic);
+            double totalPushD = totalPushout;
 
-            if (totalPushout <= 0.0f || !math.isfinite(totalPushout) || effectiveStatic <= 0.0f)
+            if (totalPushD <= 0.0 || !math.isfinite(totalPushD) || effectiveStatic <= 0.0)
             {
                 accumulatedFrictionApplied = float3.zero;
-                return xNew + prevTang;
+                return (float3)(xNewD + prevTang);
             }
 
             // 前サブステップのボディ表面移動を差し引いた接触面上の相対変位
-            float3 dxRel = xNew - (xPrev + bodyDisplacement);
-            float3 dxTang = dxRel - math.dot(dxRel, n) * n;
+            double3 dxRel = xNewD - ((double3)xPrev + (double3)bodyDisplacement);
+            double3 dxTang = dxRel - math.dot(dxRel, n) * n;
 
             // 前反復までに除去済みの接線滑りベクトル prevTang を戻した「摩擦なし試行接線変位」
-            float3 dxTangOrig = dxTang + prevTang;
-            float dTangOrig = math.length(dxTangOrig);
+            double3 dxTangOrig = dxTang + prevTang;
+            double dTangOrig = math.length(dxTangOrig);
 
-            float3 targetTang;
+            double3 targetTang;
             if (dTangOrig <= TangentialEpsilon)
             {
-                targetTang = float3.zero;
+                targetTang = double3.zero;
             }
-            else if (dTangOrig <= effectiveStatic * totalPushout)
+            else if (dTangOrig <= effectiveStatic * totalPushD)
             {
-                // 累積垂直抗力に対する静止摩擦コーン内なら相対接線滑りを完全停止（肩に乗った毛束が留まる）
                 targetTang = dxTangOrig;
             }
-            else if (effectiveDynamic <= 0.0f)
+            else if (effectiveDynamic <= 0.0)
             {
-                // 静止摩擦を破り動摩擦が 0 なら既適用の摩擦補正を完全解放
-                targetTang = float3.zero;
+                targetTang = double3.zero;
             }
             else
             {
-                // 静止摩擦を超えたら動摩擦上限 μ_d * P へ毎回再クランプ（超過分は解放方向へ戻す）
-                float maxFrictionTotal = effectiveDynamic * totalPushout;
-                float clampedMag = math.min(maxFrictionTotal, dTangOrig);
+                double maxFrictionTotal = effectiveDynamic * totalPushD;
+                double clampedMag = math.min(maxFrictionTotal, dTangOrig);
                 targetTang = dxTangOrig * (clampedMag / dTangOrig);
             }
 
-            float3 deltaTang = targetTang - prevTang;
-            accumulatedFrictionApplied = targetTang;
-            return xNew - deltaTang;
+            double3 deltaTang = targetTang - prevTang;
+            accumulatedFrictionApplied = (float3)targetTang;
+            return (float3)(xNewD - deltaTang);
         }
 
         /// <summary>
@@ -176,8 +179,8 @@ namespace Babinski.Physics.Collision
 
                         float3 xA = state.Positions[idxA];
                         float3 xB = state.Positions[idxB];
-                        float3 mid = 0.5f * (xA + xB);
-                        float midMargin = 0.5f * (state.CollisionRadii[idxA] + state.CollisionRadii[idxB]) + clearance;
+                        float3 mid = (float3)(0.5 * ((double3)xA + (double3)xB));
+                        float midMargin = (float)(0.5 * ((double)state.CollisionRadii[idxA] + (double)state.CollisionRadii[idxB]) + (double)clearance);
 
                         float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
                         if (!math.isfinite(dMid))
@@ -195,15 +198,15 @@ namespace Babinski.Physics.Collision
                                 continue;
                             }
 
-                            float shareA = wA / wSum;
-                            float shareB = wB / wSum;
+                            double shareA = (double)wA / (double)wSum;
+                            double shareB = (double)wB / (double)wSum;
 
                             // 中点 m = 0.5*(xA + xB) を midPen だけ法線方向へ押し出すため、
                             // XPBD 勾配 (0.5*n, 0.5*n) に従い各端点の押し出し量を 2 * midPen * share とする。
                             if (wA > 0.0f)
                             {
-                                float pushA = 2.0f * midPen * shareA;
-                                float3 pushedA = xA + midSample.Normal * pushA;
+                                float pushA = (float)(2.0 * (double)midPen * shareA);
+                                float3 pushedA = (float3)((double3)xA + (double3)midSample.Normal * (double)pushA);
                                 ResolveBodyContact(
                                     state,
                                     idxA,
@@ -220,8 +223,8 @@ namespace Babinski.Physics.Collision
 
                             if (wB > 0.0f)
                             {
-                                float pushB = 2.0f * midPen * shareB;
-                                float3 pushedB = xB + midSample.Normal * pushB;
+                                float pushB = (float)(2.0 * (double)midPen * shareB);
+                                float3 pushedB = (float3)((double3)xB + (double3)midSample.Normal * (double)pushB);
                                 ResolveBodyContact(
                                     state,
                                     idxB,
@@ -236,7 +239,7 @@ namespace Babinski.Physics.Collision
                                     muDynamic);
                             }
                         }
-                        else if ((dMid - midMargin) <= SurfaceStickyToleranceMeters)
+                        else if (((double)dMid - (double)midMargin) <= (double)SurfaceStickyToleranceMeters)
                         {
                             // 非貫通だが中点が表面直上にある場合、ノード単体側と同等の sticky 再適用を行い接触経路間の一貫性を保つ
                             if (wA > 0.0f && state.BodyContactSlotCounts[idxA] > 0)
@@ -298,7 +301,7 @@ namespace Babinski.Physics.Collision
                             float exactPenetration = contactMargin - sample.Distance;
                             if (exactPenetration > 0.0f && math.isfinite(exactPenetration))
                             {
-                                float3 xPushed = x + sample.Normal * exactPenetration;
+                                float3 xPushed = (float3)((double3)x + (double3)sample.Normal * (double)exactPenetration);
                                 ResolveBodyContact(
                                     state,
                                     nodeIdx,
@@ -333,7 +336,7 @@ namespace Babinski.Physics.Collision
                             }
                         }
                         else if (state.BodyContactSlotCounts[nodeIdx] > 0 &&
-                                 (d - contactMargin) <= SurfaceStickyToleranceMeters)
+                                 ((double)d - (double)contactMargin) <= (double)SurfaceStickyToleranceMeters)
                         {
                             // iter >= 1 で Stretch-Shear 後に表面直上へ留まっている粒子も、
                             // 同サブステップ内で維持されている各接触面の累積垂直抗力を忘れず静止／動摩擦コーンを再適用する
@@ -381,7 +384,7 @@ namespace Babinski.Physics.Collision
             float muStatic,
             float muDynamic)
         {
-            float3 n = math.normalizesafe(rawNormal);
+            float3 n = CosseratMath.NormalizeVec3DoubleToFloat(rawNormal, float3.zero);
             if (!math.all(math.isfinite(n)) || math.lengthsq(n) <= 0.5f || pushout <= 0.0f || !math.isfinite(pushout))
             {
                 state.Positions[nodeIdx] = xPushed;
@@ -400,10 +403,10 @@ namespace Babinski.Physics.Collision
                     existing.ContactKind == contactKind &&
                     existing.SubKey == subKey)
                 {
-                    float normalAlign = math.dot(existing.Normal, n);
+                    float normalAlign = (float)math.dot((double3)existing.Normal, (double3)n);
                     if (normalAlign >= SameContactPlaneCosThreshold)
                     {
-                        float totalPush = existing.AccumulatedPushout * normalAlign + pushout;
+                        float totalPush = (float)((double)existing.AccumulatedPushout * (double)normalAlign + (double)pushout);
                         float3 frictionVec = existing.AccumulatedFrictionApplied;
                         float3 xFinal = ApplyCoulombFrictionIncremental(
                             xPushed,
@@ -540,7 +543,7 @@ namespace Babinski.Physics.Collision
                     continue;
                 }
 
-                float3 n = math.normalizesafe(slot.Normal);
+                float3 n = CosseratMath.NormalizeVec3DoubleToFloat(slot.Normal, float3.zero);
                 if (!math.all(math.isfinite(n)) || math.lengthsq(n) <= 0.5f)
                 {
                     continue;
@@ -554,7 +557,7 @@ namespace Babinski.Physics.Collision
 
                 // 個別プリミティブ自身の外向き単位法線（コーナー等で合成勾配が斜めに混ざるのを防ぐ）で法線整合を検証する
                 float3 primNormal = BodySdfEvaluator.EvaluatePrimitiveNormal(primType, primPose, queryPos);
-                float primAlign = math.lengthsq(primNormal) > 0.5f ? math.dot(n, primNormal) : -1.0f;
+                float primAlign = math.lengthsq(primNormal) > 0.5f ? (float)math.dot((double3)n, (double3)primNormal) : -1.0f;
 
                 float effectiveAlign = primAlign;
                 float3 updatedNormal = primAlign >= SameContactPlaneCosThreshold ? primNormal : n;
@@ -565,14 +568,14 @@ namespace Babinski.Physics.Collision
                     if (!evaluatedSample)
                     {
                         currentSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, queryPos);
-                        currentSampleNormal = math.normalizesafe(currentSample.Normal);
+                        currentSampleNormal = CosseratMath.NormalizeVec3DoubleToFloat(currentSample.Normal, float3.zero);
                         evaluatedSample = true;
                     }
 
                     if (currentSample.DominantPrimitiveIndex == slot.PrimitiveIndex &&
                         math.lengthsq(currentSampleNormal) > 0.5f)
                     {
-                        float blendedAlign = math.dot(n, currentSampleNormal);
+                        float blendedAlign = (float)math.dot((double3)n, (double3)currentSampleNormal);
                         if (blendedAlign > effectiveAlign)
                         {
                             effectiveAlign = blendedAlign;
@@ -586,7 +589,7 @@ namespace Babinski.Physics.Collision
                     continue;
                 }
 
-                n = math.normalizesafe(updatedNormal, n);
+                n = CosseratMath.NormalizeVec3DoubleToFloat(updatedNormal, n);
 
                 float3 frictionApplied = slot.AccumulatedFrictionApplied;
                 float3 xFinal = ApplyCoulombFrictionIncremental(
@@ -607,7 +610,7 @@ namespace Babinski.Physics.Collision
             }
         }
 
-        private static bool TryGetNearPrimitivePose(
+        internal static bool TryGetNearPrimitivePose(
             in BodySdfRigPair rigPair,
             int activePrimCount,
             int primitiveIndex,
@@ -624,7 +627,7 @@ namespace Babinski.Physics.Collision
                 return false;
             }
 
-            BodySdfPrimitivePair prim = rigPair.GetPrimitive(primitiveIndex);
+            BodySdfPrimitivePair prim = rigPair.GetPrimitiveOrDefault(primitiveIndex);
             if (prim.Type == SdfPrimitiveType.None)
             {
                 return false;
@@ -657,7 +660,7 @@ namespace Babinski.Physics.Collision
             }
 
             int baseIdx = nodeIdx * PonytailState.MaxBodyContactSlotsPerNode;
-            float3 totalRelease = float3.zero;
+            double3 totalRelease = double3.zero;
             bool anyRemoved = false;
 
             int writeIdx = 0;
@@ -677,7 +680,7 @@ namespace Babinski.Physics.Collision
                 {
                     if (math.all(math.isfinite(slot.AccumulatedFrictionApplied)))
                     {
-                        totalRelease += slot.AccumulatedFrictionApplied;
+                        totalRelease += (double3)slot.AccumulatedFrictionApplied;
                     }
 
                     anyRemoved = true;
@@ -704,9 +707,9 @@ namespace Babinski.Physics.Collision
             // 残存アクティブ接触面の内側へ再貫通しないよう内向き成分のみクランプして解放する
             for (int a = 0; a < writeIdx; a++)
             {
-                float3 activeN = state.BodyContactSlots[baseIdx + a].Normal;
-                float inward = math.dot(totalRelease, activeN);
-                if (inward < 0.0f)
+                double3 activeN = (double3)state.BodyContactSlots[baseIdx + a].Normal;
+                double inward = math.dot(totalRelease, activeN);
+                if (inward < 0.0)
                 {
                     totalRelease -= inward * activeN;
                 }
@@ -717,17 +720,18 @@ namespace Babinski.Physics.Collision
                 return;
             }
 
-            float3 xCandidate = state.Positions[nodeIdx] + totalRelease;
+            float3 xCandidate = (float3)((double3)state.Positions[nodeIdx] + totalRelease);
 
             // 解放移動で合成 SDF へ再貫通しないことを最終検証（凹継ぎ目等の安全ガード）
             float dCand = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
             if (math.isfinite(dCand) && dCand < contactMargin)
             {
                 SdfSample candSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, xCandidate);
-                float candPen = contactMargin - candSample.Distance;
-                if (candPen > 0.0f && math.isfinite(candPen))
+                double candPen = (double)contactMargin - (double)candSample.Distance;
+                if (candPen > 0.0 && math.isfinite(candPen))
                 {
-                    xCandidate += math.normalizesafe(candSample.Normal) * candPen;
+                    double3 safeN = CosseratMath.NormalizeVec3D((double3)candSample.Normal, double3.zero);
+                    xCandidate = (float3)((double3)xCandidate + safeN * candPen);
                 }
             }
 
@@ -765,16 +769,18 @@ namespace Babinski.Physics.Collision
             }
         }
 
-        private static float3 ReleaseFrictionNonPenetrating(float3 xPushed, float3 oldFriction, float3 newNormal)
+        internal static float3 ReleaseFrictionNonPenetrating(float3 xPushed, float3 oldFriction, float3 newNormal)
         {
-            if (!math.all(math.isfinite(oldFriction)) || math.lengthsq(oldFriction) <= ReleaseEpsilonSq)
+            double3 fD = (double3)oldFriction;
+            if (!math.all(math.isfinite(fD)) || math.lengthsq(fD) <= ReleaseEpsilonSq)
             {
                 return xPushed;
             }
 
-            float inward = math.dot(oldFriction, newNormal);
-            float3 safeRelease = inward < 0.0f ? (oldFriction - inward * newNormal) : oldFriction;
-            return xPushed + safeRelease;
+            double3 nD = (double3)newNormal;
+            double inward = math.dot(fD, nD);
+            double3 safeRelease = inward < 0.0 ? (fD - inward * nD) : fD;
+            return (float3)((double3)xPushed + safeRelease);
         }
 
         private static int FindEvictionSlot(PonytailState state, int baseIdx, int slotCount)

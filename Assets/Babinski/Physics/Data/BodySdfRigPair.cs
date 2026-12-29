@@ -29,7 +29,7 @@ namespace Babinski.Physics.Data
         public SdfPrimitivePose(float3 position, quaternion rotation, float3 radiiOrDims)
         {
             Position = position;
-            Rotation = math.normalizesafe(rotation);
+            Rotation = TieFramePair.NormalizeQuatDoubleToFloat(rotation);
             RadiiOrDims = radiiOrDims;
         }
     }
@@ -45,29 +45,34 @@ namespace Babinski.Physics.Data
 
         public SdfPrimitivePose Evaluate(float tau)
         {
-            float t = math.clamp(tau, 0.0f, 1.0f);
-            quaternion q0 = math.normalizesafe(Prev.Rotation);
-            quaternion q1 = math.normalizesafe(Curr.Rotation);
+            double t = math.clamp((double)tau, 0.0, 1.0);
+            double4 q0D = TieFramePair.NormalizeQuatD(Prev.Rotation);
+            double4 q1D = TieFramePair.NormalizeQuatD(Curr.Rotation);
+            quaternion q0 = new quaternion((float4)q0D);
+            quaternion q1 = new quaternion((float4)q1D);
 
-            if (t <= 0.0f)
+            if (t <= 0.0)
             {
                 return new SdfPrimitivePose(Prev.Position, q0, Prev.RadiiOrDims);
             }
 
-            if (t >= 1.0f)
+            if (t >= 1.0)
             {
                 return new SdfPrimitivePose(Curr.Position, q1, Curr.RadiiOrDims);
             }
 
-            if (math.dot(q0.value, q1.value) < 0.0f)
+            if (math.dot(q0D, q1D) < 0.0)
             {
-                q1 = new quaternion(-q1.value);
+                q1D = -q1D;
+                q1 = new quaternion((float4)q1D);
             }
 
+            double3 pos = (double3)Prev.Position + ((double3)Curr.Position - (double3)Prev.Position) * t;
+            double3 dims = (double3)Prev.RadiiOrDims + ((double3)Curr.RadiiOrDims - (double3)Prev.RadiiOrDims) * t;
             return new SdfPrimitivePose(
-                math.lerp(Prev.Position, Curr.Position, t),
-                math.normalizesafe(math.slerp(q0, q1, t)),
-                math.lerp(Prev.RadiiOrDims, Curr.RadiiOrDims, t));
+                (float3)pos,
+                TieFramePair.SlerpExact(q0, q1, (float)t),
+                (float3)dims);
         }
     }
 
@@ -117,6 +122,29 @@ namespace Babinski.Physics.Data
                 case 10: return _p10;
                 case 11: return _p11;
                 default: throw new ArgumentOutOfRangeException(nameof(index), index, "Index must be in [0, 11].");
+            }
+        }
+
+        /// <summary>
+        /// BurstCompile 互換の非例外・非ボクシング取得ヘルパー（範囲外時は Type == None の default を返す）。
+        /// </summary>
+        internal BodySdfPrimitivePair GetPrimitiveOrDefault(int index)
+        {
+            switch (index)
+            {
+                case 0: return _p0;
+                case 1: return _p1;
+                case 2: return _p2;
+                case 3: return _p3;
+                case 4: return _p4;
+                case 5: return _p5;
+                case 6: return _p6;
+                case 7: return _p7;
+                case 8: return _p8;
+                case 9: return _p9;
+                case 10: return _p10;
+                case 11: return _p11;
+                default: return default;
             }
         }
 

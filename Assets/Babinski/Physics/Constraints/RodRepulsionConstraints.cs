@@ -72,11 +72,11 @@ namespace Babinski.Physics.Constraints
 
                                     if (rodB > rodA && math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        float wSum = wA + state.InvMasses[idxB];
-                                        float minDist = rA + state.CollisionRadii[idxB];
-                                        if (wSum > 0.0f && minDist > 0.0f)
+                                        double wSum = (double)wA + (double)state.InvMasses[idxB];
+                                        double minDist = (double)rA + (double)state.CollisionRadii[idxB];
+                                        if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            float distSq = math.lengthsq(state.Positions[idxB] - xA);
+                                            double distSq = math.lengthsq((double3)state.Positions[idxB] - (double3)xA);
                                             if (distSq < minDist * minDist)
                                             {
                                                 state.SpatialHashContactCounts[idxA]++;
@@ -99,8 +99,8 @@ namespace Babinski.Physics.Constraints
                 return false;
             }
 
-            float alphaTilde = math.max(0.0f, config.RodRepulsionCompliance) / (dt * dt);
-            float muHair = math.max(0.0f, config.HairFriction) * profile.EffectiveHairCohesionScale;
+            float alphaTilde = (float)(math.max(0.0, (double)config.RodRepulsionCompliance) / ((double)dt * (double)dt));
+            float muHair = (float)(math.max(0.0, (double)config.HairFriction) * (double)profile.EffectiveHairCohesionScale);
             float baseRelax = math.clamp(relaxation, 0.05f, 1.0f);
             bool anyMoved = false;
 
@@ -273,14 +273,14 @@ namespace Babinski.Physics.Constraints
                                         localB >= startNode &&
                                         math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        float wSum = wA + state.InvMasses[idxB];
-                                        float minDist = rA + state.CollisionRadii[idxB];
-                                        if (wSum > 0.0f && minDist > 0.0f)
+                                        double wSum = (double)wA + (double)state.InvMasses[idxB];
+                                        double minDist = (double)rA + (double)state.CollisionRadii[idxB];
+                                        if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            float distSq = math.lengthsq(state.Positions[idxB] - xA);
+                                            double distSq = math.lengthsq((double3)state.Positions[idxB] - (double3)xA);
                                             if (distSq < minDist * minDist)
                                             {
-                                                float ratio = (minDist - math.sqrt(distSq)) / minDist;
+                                                float ratio = (float)((minDist - math.sqrt(distSq)) / minDist);
                                                 maxRatio = math.max(maxRatio, ratio);
                                             }
                                         }
@@ -299,8 +299,8 @@ namespace Babinski.Physics.Constraints
 
         private static void PopulateSpatialHash(PonytailState state)
         {
-            float cellSize = math.max(MinCellSize, 2.0f * state.MaxCollisionRadius);
-            float invCellSize = 1.0f / cellSize;
+            double cellSize = math.max((double)MinCellSize, 2.0 * (double)state.MaxCollisionRadius);
+            double invCellSize = 1.0 / cellSize;
 
             for (int b = 0; b < PonytailState.SpatialHashBucketCount; b++)
             {
@@ -312,7 +312,7 @@ namespace Babinski.Physics.Constraints
                 for (int i = 0; i < state.NodesPerRod; i++)
                 {
                     int nodeIdx = state.GetNodeIndex(r, i);
-                    int3 cell = (int3)math.floor(state.Positions[nodeIdx] * invCellSize);
+                    int3 cell = (int3)math.floor((double3)state.Positions[nodeIdx] * invCellSize);
                     state.SpatialHashCellCoords[nodeIdx] = cell;
                     int bucket = HashCell(cell);
                     state.SpatialHashNext[nodeIdx] = state.SpatialHashHeads[bucket];
@@ -332,32 +332,33 @@ namespace Babinski.Physics.Constraints
             float muHair,
             float relaxation)
         {
-            float wB = state.InvMasses[idxB];
-            float wSum = wA + wB;
-            if (wSum <= 0.0f)
+            double wAD = wA;
+            double wB = state.InvMasses[idxB];
+            double wSum = wAD + wB;
+            if (wSum <= 0.0)
             {
                 return false;
             }
 
-            float minDist = state.CollisionRadii[idxA] + state.CollisionRadii[idxB];
-            if (minDist <= 0.0f)
+            double minDist = (double)state.CollisionRadii[idxA] + (double)state.CollisionRadii[idxB];
+            if (minDist <= 0.0)
             {
                 return false;
             }
 
-            float3 xA = state.Positions[idxA];
-            float3 xB = state.Positions[idxB];
-            float3 delta = xB - xA;
-            float distSq = math.lengthsq(delta);
+            double3 xA = (double3)state.Positions[idxA];
+            double3 xB = (double3)state.Positions[idxB];
+            double3 delta = xB - xA;
+            double distSq = math.lengthsq(delta);
 
             if (distSq >= minDist * minDist)
             {
                 return false;
             }
 
-            float dist;
-            float3 normal;
-            if (distSq > DistanceEpsilon * DistanceEpsilon)
+            double dist;
+            double3 normal;
+            if (distSq > (double)DistanceEpsilon * (double)DistanceEpsilon)
             {
                 dist = math.sqrt(distSq);
                 normal = delta / dist;
@@ -365,55 +366,57 @@ namespace Babinski.Physics.Constraints
             else
             {
                 // 完全重複時はロッド番号差に基づく決定論的方向へ分離（NaN 防止）
-                dist = 0.0f;
-                float angle = (rodA * 1.6180339f + rodB * 2.3999632f);
-                normal = math.normalize(new float3(math.cos(angle), 0.1f, math.sin(angle)));
+                dist = 0.0;
+                double angle = rodA * 1.6180339 + rodB * 2.3999632;
+                double3 rawN = new double3(math.cos(angle), 0.1, math.sin(angle));
+                normal = rawN / math.length(rawN);
             }
 
-            float penetration = minDist - dist;
-            float denom = wSum + alphaTilde;
-            if (denom <= 1.0e-20f)
+            double penetration = minDist - dist;
+            double denom = wSum + (double)alphaTilde;
+            if (denom <= 1.0e-20)
             {
                 return false;
             }
 
             // ソフト体積保存反発（XPBD × 接触多重度ヤコビ正規化）
-            float dLambda = (penetration / denom) * relaxation;
-            float3 pushA = -wA * dLambda * normal;
-            float3 pushB = wB * dLambda * normal;
+            double dLambda = (penetration / denom) * (double)relaxation;
+            double3 pushA = -wAD * dLambda * normal;
+            double3 pushB = wB * dLambda * normal;
 
             xA += pushA;
             xB += pushB;
 
             // 毛束間クーロン摩擦（湿り気連動・運動量保存配分）
-            if (muHair > 0.0f)
+            double muHairD = muHair;
+            if (muHairD > 0.0)
             {
-                float deltaD = wSum * dLambda;
-                float3 dxA = xA - state.PrevPositions[idxA];
-                float3 dxB = xB - state.PrevPositions[idxB];
-                float3 dxRel = dxB - dxA;
-                float3 dxTang = dxRel - math.dot(dxRel, normal) * normal;
-                float dTang = math.length(dxTang);
+                double deltaD = wSum * dLambda;
+                double3 dxA = xA - (double3)state.PrevPositions[idxA];
+                double3 dxB = xB - (double3)state.PrevPositions[idxB];
+                double3 dxRel = dxB - dxA;
+                double3 dxTang = dxRel - math.dot(dxRel, normal) * normal;
+                double dTang = math.length(dxTang);
 
-                if (dTang > TangentialEpsilon && deltaD > 0.0f)
+                if (dTang > TangentialEpsilon && deltaD > 0.0)
                 {
-                    float scale = math.min(1.0f, (muHair * deltaD) / dTang);
-                    float3 corrTang = dxTang * scale;
-                    float invWSum = 1.0f / wSum;
+                    double scale = math.min(1.0, (muHairD * deltaD) / dTang);
+                    double3 corrTang = dxTang * scale;
+                    double invWSum = 1.0 / wSum;
 
-                    xA += (wA * invWSum) * corrTang;
+                    xA += (wAD * invWSum) * corrTang;
                     xB -= (wB * invWSum) * corrTang;
                 }
             }
 
-            if (wA > 0.0f)
+            if (wAD > 0.0)
             {
-                state.Positions[idxA] = xA;
+                state.Positions[idxA] = (float3)xA;
             }
 
-            if (wB > 0.0f)
+            if (wB > 0.0)
             {
-                state.Positions[idxB] = xB;
+                state.Positions[idxB] = (float3)xB;
             }
 
             return true;

@@ -32,27 +32,36 @@ namespace Babinski.Physics.Collision
             in SdfPrimitivePose pose,
             float3 worldPos)
         {
+            return (float)EvaluatePrimitiveDistanceDouble(type, pose, (double3)worldPos);
+        }
+
+        private static double EvaluatePrimitiveDistanceDouble(
+            SdfPrimitiveType type,
+            in SdfPrimitivePose pose,
+            double3 worldPos)
+        {
             if (type == SdfPrimitiveType.None)
             {
-                return float.PositiveInfinity;
+                return double.PositiveInfinity;
             }
 
-            quaternion invRot = math.conjugate(math.normalizesafe(pose.Rotation));
-            float3 pLocal = math.mul(invRot, worldPos - pose.Position);
+            double4 qNorm = NormalizeQuaternionDouble(pose.Rotation);
+            double3 pLocal = RotateByInverseQuaternionDouble(qNorm, worldPos - (double3)pose.Position);
+            double3 dims = (double3)pose.RadiiOrDims;
 
             switch (type)
             {
                 case SdfPrimitiveType.Ellipsoid:
-                    return EvaluateEllipsoidLocal(pLocal, pose.RadiiOrDims);
+                    return EvaluateEllipsoidLocalDouble(pLocal, dims);
 
                 case SdfPrimitiveType.Capsule:
-                    return EvaluateCapsuleLocal(pLocal, pose.RadiiOrDims.x, pose.RadiiOrDims.y);
+                    return EvaluateCapsuleLocalDouble(pLocal, dims.x, dims.y);
 
                 case SdfPrimitiveType.TaperedCapsule:
-                    return EvaluateTaperedCapsuleLocal(pLocal, pose.RadiiOrDims.x, pose.RadiiOrDims.y, pose.RadiiOrDims.z);
+                    return EvaluateTaperedCapsuleLocalDouble(pLocal, dims.x, dims.y, dims.z);
 
                 default:
-                    return float.PositiveInfinity;
+                    return double.PositiveInfinity;
             }
         }
 
@@ -70,20 +79,21 @@ namespace Babinski.Physics.Collision
                 return float3.zero;
             }
 
-            const float e = GradientEpsilon;
-            float3 k1 = new float3(1.0f, -1.0f, -1.0f);
-            float3 k2 = new float3(-1.0f, -1.0f, 1.0f);
-            float3 k3 = new float3(-1.0f, 1.0f, -1.0f);
-            float3 k4 = new float3(1.0f, 1.0f, 1.0f);
+            const double e = GradientEpsilon;
+            double3 wp = (double3)worldPos;
+            double3 k1 = new double3(1.0, -1.0, -1.0);
+            double3 k2 = new double3(-1.0, -1.0, 1.0);
+            double3 k3 = new double3(-1.0, 1.0, -1.0);
+            double3 k4 = new double3(1.0, 1.0, 1.0);
 
-            float3 grad =
-                k1 * EvaluatePrimitiveDistance(type, pose, worldPos + k1 * e) +
-                k2 * EvaluatePrimitiveDistance(type, pose, worldPos + k2 * e) +
-                k3 * EvaluatePrimitiveDistance(type, pose, worldPos + k3 * e) +
-                k4 * EvaluatePrimitiveDistance(type, pose, worldPos + k4 * e);
+            double3 grad =
+                k1 * EvaluatePrimitiveDistanceDouble(type, pose, wp + k1 * e) +
+                k2 * EvaluatePrimitiveDistanceDouble(type, pose, wp + k2 * e) +
+                k3 * EvaluatePrimitiveDistanceDouble(type, pose, wp + k3 * e) +
+                k4 * EvaluatePrimitiveDistanceDouble(type, pose, wp + k4 * e);
 
-            float3 fallback = math.normalizesafe(worldPos - pose.Position, new float3(0.0f, 1.0f, 0.0f));
-            return math.normalizesafe(grad, fallback);
+            double3 fallback = NormalizeVec3Double(wp - (double3)pose.Position, new double3(0.0, 1.0, 0.0));
+            return (float3)NormalizeVec3Double(grad, fallback);
         }
 
         /// <summary>
@@ -127,39 +137,82 @@ namespace Babinski.Physics.Collision
             return d1 - 0.25f * k * h * h;
         }
 
+        private static double PolynomialSmoothMinDouble(double d1, double d2, double k, out double weightSecond)
+        {
+            if (!math.isfinite(d1))
+            {
+                weightSecond = 1.0;
+                return d2;
+            }
+
+            if (!math.isfinite(d2))
+            {
+                weightSecond = 0.0;
+                return d1;
+            }
+
+            if (k <= SmoothMinEpsilon)
+            {
+                if (d2 < d1)
+                {
+                    weightSecond = 1.0;
+                    return d2;
+                }
+
+                weightSecond = 0.0;
+                return d1;
+            }
+
+            double h = math.max(k - math.abs(d1 - d2), 0.0) / k;
+            double halfH = 0.5 * h;
+            if (d2 < d1)
+            {
+                weightSecond = 1.0 - halfH;
+                return d2 - 0.25 * k * h * h;
+            }
+
+            weightSecond = halfH;
+            return d1 - 0.25 * k * h * h;
+        }
+
         /// <summary>
-        /// 時刻進行度 tau における合成 SDF の符号付き距離のみを高速評価する（非貫通点の早期棄却用）。
+        /// 時刻進行度 tau における合成 SDF の符号付き距離のみを高速評価する（非貫通点の早期棄却用・Burst 互換）。
         /// </summary>
         public static float EvaluateDistance(in BodySdfRigPair rig, float tau, float3 worldPos)
+        {
+            return (float)EvaluateDistanceDouble(rig, tau, (double3)worldPos);
+        }
+
+        private static double EvaluateDistanceDouble(in BodySdfRigPair rig, float tau, double3 worldPos)
         {
             int count = math.clamp(rig.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
             if (count <= 0)
             {
-                return float.PositiveInfinity;
+                return double.PositiveInfinity;
             }
 
-            float k = math.max(0.0f, rig.SmoothMinK);
-            float dAcc = float.PositiveInfinity;
+            double k = math.max(0.0, (double)rig.SmoothMinK);
+            double dAcc = double.PositiveInfinity;
 
             for (int i = 0; i < count; i++)
             {
-                BodySdfPrimitivePair prim = rig.GetPrimitive(i);
+                BodySdfPrimitivePair prim = rig.GetPrimitiveOrDefault(i);
                 if (prim.Type == SdfPrimitiveType.None)
                 {
                     continue;
                 }
 
                 SdfPrimitivePose pose = prim.Evaluate(tau);
-                float d = EvaluatePrimitiveDistance(prim.Type, pose, worldPos);
-                dAcc = PolynomialSmoothMin(dAcc, d, k, out _);
+                double d = EvaluatePrimitiveDistanceDouble(prim.Type, pose, worldPos);
+                dAcc = PolynomialSmoothMinDouble(dAcc, d, k, out _);
             }
 
             return dAcc;
         }
 
         /// <summary>
-        /// 合成 SDF の距離・滑らかな外向き単位法線（四面体中心差分）・
-        /// Smooth-Min 勾配重み付きボディ表面変位（prevTau -> currTau）を評価する。
+        /// 合成 SDF の距離・滑らかな外向き単位法線（四面体中心差分・倍精度評価）・
+        /// Smooth-Min 勾配重み付きボディ表面変位（prevTau -> currTau）を評価する（Burst 互換）。
         /// </summary>
         public static SdfSample Evaluate(in BodySdfRigPair rig, float prevTau, float currTau, float3 worldPos)
         {
@@ -175,47 +228,49 @@ namespace Babinski.Physics.Collision
                 };
             }
 
-            float k = math.max(0.0f, rig.SmoothMinK);
-            float dAcc = float.PositiveInfinity;
-            float3 bodyDispAcc = float3.zero;
-            float3 dominantCenter = worldPos;
-            float bestRawDist = float.PositiveInfinity;
+            double k = math.max(0.0, (double)rig.SmoothMinK);
+            double dAcc = double.PositiveInfinity;
+            double3 bodyDispAcc = double3.zero;
+            double3 wp = (double3)worldPos;
+            double3 dominantCenter = wp;
+            double bestRawDist = double.PositiveInfinity;
             int dominantPrimitiveIndex = -1;
 
             for (int i = 0; i < count; i++)
             {
-                BodySdfPrimitivePair prim = rig.GetPrimitive(i);
+                BodySdfPrimitivePair prim = rig.GetPrimitiveOrDefault(i);
                 if (prim.Type == SdfPrimitiveType.None)
                 {
                     continue;
                 }
 
                 SdfPrimitivePose currPose = prim.Evaluate(currTau);
-                float d = EvaluatePrimitiveDistance(prim.Type, currPose, worldPos);
+                double d = EvaluatePrimitiveDistanceDouble(prim.Type, currPose, wp);
 
                 if (d < bestRawDist)
                 {
                     bestRawDist = d;
-                    dominantCenter = currPose.Position;
+                    dominantCenter = (double3)currPose.Position;
                     dominantPrimitiveIndex = i;
                 }
 
-                // 該当プリミティブに剛体追従した点が prevTau -> currTau 間で動いた変位を算出。
-                // 静止または純粋並進プリミティブではクォータニオン往復の float32 丸め誤差（大半径曲面での微小偽ドリフト）を避け厳密変位を返す。
                 SdfPrimitivePose prevPose = prim.Evaluate(prevTau);
-                float3 primDisp;
+                double3 primDisp;
                 if (math.all(prevPose.Rotation.value == currPose.Rotation.value))
                 {
-                    primDisp = currPose.Position - prevPose.Position;
+                    primDisp = (double3)currPose.Position - (double3)prevPose.Position;
                 }
                 else
                 {
-                    float3 relCurr = worldPos - currPose.Position;
-                    quaternion deltaRot = math.mul(prevPose.Rotation, math.conjugate(currPose.Rotation));
-                    primDisp = (currPose.Position - prevPose.Position) + (relCurr - math.mul(deltaRot, relCurr));
+                    double3 relCurr = wp - (double3)currPose.Position;
+                    double4 qPrevN = NormalizeQuaternionDouble(prevPose.Rotation);
+                    double4 qCurrN = NormalizeQuaternionDouble(currPose.Rotation);
+                    double4 deltaRot = MulQuatDouble(qPrevN, new double4(-qCurrN.xyz, qCurrN.w));
+                    double3 rotatedRel = RotateByQuaternionDouble(deltaRot, relCurr);
+                    primDisp = ((double3)currPose.Position - (double3)prevPose.Position) + (relCurr - rotatedRel);
                 }
 
-                dAcc = PolynomialSmoothMin(dAcc, d, k, out float weightSecond);
+                dAcc = PolynomialSmoothMinDouble(dAcc, d, k, out double weightSecond);
                 bodyDispAcc = math.lerp(bodyDispAcc, primDisp, weightSecond);
             }
 
@@ -230,27 +285,27 @@ namespace Babinski.Physics.Collision
                 };
             }
 
-            // 四面体 4 点ステンシルによる滑らかな解析的勾配（Ellipsoid / TaperedCapsule / Smooth-Min すべてに対応）
-            const float e = GradientEpsilon;
-            float3 k1 = new float3(1.0f, -1.0f, -1.0f);
-            float3 k2 = new float3(-1.0f, -1.0f, 1.0f);
-            float3 k3 = new float3(-1.0f, 1.0f, -1.0f);
-            float3 k4 = new float3(1.0f, 1.0f, 1.0f);
+            // 四面体 4 点ステンシルを倍精度で評価し、float32 差分桁落ちおよび Burst/Mono 間の法線乖離を解消
+            const double e = GradientEpsilon;
+            double3 k1 = new double3(1.0, -1.0, -1.0);
+            double3 k2 = new double3(-1.0, -1.0, 1.0);
+            double3 k3 = new double3(-1.0, 1.0, -1.0);
+            double3 k4 = new double3(1.0, 1.0, 1.0);
 
-            float3 grad =
-                k1 * EvaluateDistance(rig, currTau, worldPos + k1 * e) +
-                k2 * EvaluateDistance(rig, currTau, worldPos + k2 * e) +
-                k3 * EvaluateDistance(rig, currTau, worldPos + k3 * e) +
-                k4 * EvaluateDistance(rig, currTau, worldPos + k4 * e);
+            double3 grad =
+                k1 * EvaluateDistanceDouble(rig, currTau, wp + k1 * e) +
+                k2 * EvaluateDistanceDouble(rig, currTau, wp + k2 * e) +
+                k3 * EvaluateDistanceDouble(rig, currTau, wp + k3 * e) +
+                k4 * EvaluateDistanceDouble(rig, currTau, wp + k4 * e);
 
-            float3 fallbackNormal = math.normalizesafe(worldPos - dominantCenter, new float3(0.0f, 1.0f, 0.0f));
-            float3 normal = math.normalizesafe(grad, fallbackNormal);
+            double3 fallbackNormal = NormalizeVec3Double(wp - dominantCenter, new double3(0.0, 1.0, 0.0));
+            double3 normal = NormalizeVec3Double(grad, fallbackNormal);
 
             return new SdfSample
             {
-                Distance = dAcc,
-                Normal = normal,
-                BodyDisplacement = bodyDispAcc,
+                Distance = (float)dAcc,
+                Normal = (float3)normal,
+                BodyDisplacement = (float3)bodyDispAcc,
                 DominantPrimitiveIndex = dominantPrimitiveIndex
             };
         }
@@ -347,6 +402,119 @@ namespace Babinski.Physics.Collision
                 Prev = prevPose,
                 Curr = currPose
             });
+        }
+
+        private static double4 NormalizeQuaternionDouble(quaternion q)
+        {
+            double4 x = (double4)q.value;
+            double lenSq = math.dot(x, x);
+            if (!math.isfinite(lenSq) || lenSq <= 1.0e-30)
+            {
+                return new double4(0.0, 0.0, 0.0, 1.0);
+            }
+
+            return x / math.sqrt(lenSq);
+        }
+
+        private static double4 MulQuatDouble(double4 a, double4 b)
+        {
+            return new double4(
+                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+        }
+
+        private static double3 RotateByQuaternionDouble(double4 qNorm, double3 v)
+        {
+            double3 qXyz = qNorm.xyz;
+            double qW = qNorm.w;
+            double3 t = 2.0 * math.cross(qXyz, v);
+            return v + qW * t + math.cross(qXyz, t);
+        }
+
+        private static double3 RotateByInverseQuaternionDouble(double4 qNorm, double3 v)
+        {
+            double3 qInvXyz = -qNorm.xyz;
+            double qInvW = qNorm.w;
+            double3 t = 2.0 * math.cross(qInvXyz, v);
+            return v + qInvW * t + math.cross(qInvXyz, t);
+        }
+
+        private static double3 NormalizeVec3Double(double3 v, double3 fallback)
+        {
+            double lenSq = math.dot(v, v);
+            if (!math.isfinite(lenSq) || lenSq <= 1.0e-30)
+            {
+                return fallback;
+            }
+
+            return v / math.sqrt(lenSq);
+        }
+
+        private static double EvaluateEllipsoidLocalDouble(double3 p, double3 radii)
+        {
+            double3 r = math.max(radii, new double3(MinDimension));
+            double k0 = math.length(p / r);
+            if (k0 < 1.0e-6)
+            {
+                return -math.cmin(r);
+            }
+
+            double k1 = math.length(p / (r * r));
+            if (k1 <= 1.0e-12)
+            {
+                return -math.cmin(r);
+            }
+
+            return k0 * (k0 - 1.0) / k1;
+        }
+
+        private static double EvaluateCapsuleLocalDouble(double3 p, double radius, double halfLength)
+        {
+            double r = math.max(radius, (double)MinDimension);
+            double h = math.max(halfLength, 0.0);
+            double3 q = p;
+            q.y -= math.clamp(q.y, -h, h);
+            return math.length(q) - r;
+        }
+
+        private static double EvaluateTaperedCapsuleLocalDouble(double3 pLocal, double radiusA, double radiusB, double halfLength)
+        {
+            double rA = math.max(radiusA, (double)MinDimension);
+            double rB = math.max(radiusB, (double)MinDimension);
+            double h = 2.0 * math.max(halfLength, 0.0);
+
+            if (h <= 1.0e-6)
+            {
+                return math.length(pLocal) - math.max(rA, rB);
+            }
+
+            double3 p = new double3(pLocal.x, pLocal.y + halfLength, pLocal.z);
+            double b = (rA - rB) / h;
+
+            if (math.abs(b) >= 0.9999)
+            {
+                double dA = math.length(p) - rA;
+                double dB = math.length(p - new double3(0.0, h, 0.0)) - rB;
+                return math.min(dA, dB);
+            }
+
+            double a = math.sqrt(math.max(1.0e-8, 1.0 - b * b));
+            double2 q = new double2(math.length(p.xz), p.y);
+            double k = math.dot(q, new double2(-b, a));
+
+            if (k < 0.0)
+            {
+                return math.length(q) - rA;
+            }
+
+            if (k > a * h)
+            {
+                return math.length(q - new double2(0.0, h)) - rB;
+            }
+
+            return math.dot(q, new double2(a, b)) - rA;
         }
 
         private static float EvaluateEllipsoidLocal(float3 p, float3 radii)

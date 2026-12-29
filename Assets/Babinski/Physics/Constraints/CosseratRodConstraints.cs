@@ -57,8 +57,8 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static void ProjectStretchShearRootToTip(PonytailState state, int rodIndex)
         {
-            float segmentLength = state.SegmentLength;
-            float lSq = segmentLength * segmentLength;
+            double segLenD = state.SegmentLength;
+            double lSq = segLenD * segLenD;
 
             for (int j = 0; j < state.SegmentsPerRod; j++)
             {
@@ -66,50 +66,50 @@ namespace Babinski.Physics.Constraints
                 int nodeB = nodeA + 1;
                 int segIdx = state.GetSegmentIndex(rodIndex, j);
 
-                float wA = state.InvMasses[nodeA];
-                float wB = state.InvMasses[nodeB];
-                float wQ = state.InvInertias[segIdx];
+                double wA = state.InvMasses[nodeA];
+                double wB = state.InvMasses[nodeB];
+                double wQ = state.InvInertias[segIdx];
 
-                float wPosSum = wA + wB;
-                float wShearSum = wPosSum + wQ * lSq;
+                double wPosSum = wA + wB;
+                double wShearSum = wPosSum + wQ * lSq;
                 if (wShearSum <= DenomEpsilon)
                 {
                     continue;
                 }
 
-                float3 xA = state.Positions[nodeA];
-                float3 xB = state.Positions[nodeB];
+                double3 xA = (double3)state.Positions[nodeA];
+                double3 xB = (double3)state.Positions[nodeB];
                 quaternion q = state.Orientations[segIdx];
-                float3 d3 = CosseratMath.Director3(q);
+                double3 d3 = CosseratMath.Director3Double(q);
 
                 // C = (xB - xA) - l * d3  [m]
-                float3 c = (xB - xA) - segmentLength * d3;
-                float cParallelScalar = math.dot(c, d3);
-                float3 cParallel = d3 * cParallelScalar;
-                float3 cPerp = c - cParallel;
+                double3 c = (xB - xA) - segLenD * d3;
+                double cParallelScalar = math.dot(c, d3);
+                double3 cParallel = d3 * cParallelScalar;
+                double3 cPerp = c - cParallel;
 
                 // 軸方向は並進のみ（K_parallel = wA + wB）、横断方向は並進＋回転（K_perp = wA + wB + wQ * l^2）
-                float3 dLambdaParallel = wPosSum > DenomEpsilon ? -cParallel / wPosSum : float3.zero;
-                float3 dLambdaPerp = -cPerp / wShearSum;
-                float3 dLambda = dLambdaParallel + dLambdaPerp;
+                double3 dLambdaParallel = wPosSum > DenomEpsilon ? -cParallel / wPosSum : double3.zero;
+                double3 dLambdaPerp = -cPerp / wShearSum;
+                double3 dLambda = dLambdaParallel + dLambdaPerp;
 
-                state.LambdaStretchShear[segIdx] += dLambda;
+                state.LambdaStretchShear[segIdx] += (float3)dLambda;
 
-                if (wA > 0.0f)
+                if (wA > 0.0)
                 {
-                    state.Positions[nodeA] = xA - wA * dLambda;
+                    state.Positions[nodeA] = (float3)(xA - wA * dLambda);
                 }
 
-                if (wB > 0.0f)
+                if (wB > 0.0)
                 {
-                    state.Positions[nodeB] = xB + wB * dLambda;
+                    state.Positions[nodeB] = (float3)(xB + wB * dLambda);
                 }
 
-                if (wQ > 0.0f)
+                if (wQ > 0.0)
                 {
                     // dTheta = wQ * l * (dLambda x d3)  （軸方向成分は外積で厳密にゼロ）
-                    float3 dTheta = (wQ * segmentLength) * math.cross(dLambda, d3);
-                    state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(q, dTheta);
+                    double3 dTheta = (wQ * segLenD) * math.cross(dLambda, d3);
+                    state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(q, (float3)dTheta);
                 }
             }
         }
@@ -186,7 +186,7 @@ namespace Babinski.Physics.Constraints
                 {
                     dist = 0.0;
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    dir = math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdx]), new float3(0.0f, 0.0f, 1.0f));
+                    dir = CosseratMath.NormalizeVec3DoubleToFloat(CosseratMath.Director3(state.Orientations[segIdx]), new float3(0.0f, 0.0f, 1.0f));
                 }
 
                 if (!math.isfinite(dist) || !math.all(math.isfinite(dir)))
@@ -223,7 +223,7 @@ namespace Babinski.Physics.Constraints
                 int sharedNode = state.GetNodeIndex(rodIndex, j + 1);
                 double wShared = state.InvMasses[sharedNode];
                 state.StretchScratchUpper[j] = wShared > DenomEpsilon
-                    ? -wShared * (double)math.dot(state.StretchScratchDirs[j], state.StretchScratchDirs[j + 1])
+                    ? -wShared * math.dot((double3)state.StretchScratchDirs[j], (double3)state.StretchScratchDirs[j + 1])
                     : 0.0;
             }
 
@@ -297,7 +297,7 @@ namespace Babinski.Physics.Constraints
                     if (dLambdaCheck != 0.0f)
                     {
                         int segIdx = state.GetSegmentIndex(rodIndex, j);
-                        float3 deltaLambdaVec = state.StretchScratchDirs[j] * dLambdaCheck;
+                        float3 deltaLambdaVec = (float3)((double3)state.StretchScratchDirs[j] * (double)dLambdaCheck);
                         float3 nextLambda = state.LambdaStretchShear[segIdx] + deltaLambdaVec;
                         if (!math.all(math.isfinite(deltaLambdaVec)) || !math.all(math.isfinite(nextLambda)))
                         {
@@ -356,7 +356,7 @@ namespace Babinski.Physics.Constraints
                 if (dLambda != 0.0f)
                 {
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 deltaLambdaVec = state.StretchScratchDirs[j] * dLambda;
+                    float3 deltaLambdaVec = (float3)((double3)state.StretchScratchDirs[j] * (double)dLambda);
                     state.LambdaStretchShear[segIdx] = state.LambdaStretchShear[segIdx] + deltaLambdaVec;
                 }
             }
@@ -545,8 +545,8 @@ namespace Babinski.Physics.Constraints
             double gamma = safeBeta * invDt;
             double onePlusGamma = 1.0 + gamma;
 
-            quaternion qTie = math.normalizesafe(targetRotation, quaternion.identity);
-            quaternion qPrevTie = math.normalizesafe(prevTargetRotation, quaternion.identity);
+            quaternion qTie = CosseratMath.NormalizeQuaternionDoubleToFloat(targetRotation);
+            quaternion qPrevTie = CosseratMath.NormalizeQuaternionDoubleToFloat(prevTargetRotation);
 
             bool hasValidBendScratch =
                 state.BendScratchLower.IsCreated && state.BendScratchLower.Length >= segCount &&
@@ -580,19 +580,20 @@ namespace Babinski.Physics.Constraints
                 double denomRoot = onePlusGamma * wQ0 + alphaTildeRoot;
                 if (math.isfinite(denomRoot) && denomRoot > DenomEpsilon)
                 {
-                    quaternion q0 = math.normalizesafe(state.Orientations[seg0], quaternion.identity);
-                    quaternion prevQ0 = math.normalizesafe(state.PrevOrientations[seg0], quaternion.identity);
+                    quaternion q0 = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[seg0]);
+                    quaternion prevQ0 = CosseratMath.NormalizeQuaternionDoubleToFloat(state.PrevOrientations[seg0]);
                     float3 c0 = CosseratMath.ComputeDarbouxError(qTie, q0, 0.0f, float3.zero);
                     float3 c0Prev = gamma > 0.0
                         ? CosseratMath.ComputeDarbouxError(qPrevTie, prevQ0, 0.0f, float3.zero)
                         : c0;
                     float3 lambda0 = state.LambdaRootOrientation[rodIndex];
 
+                    double3 c0D = (double3)c0;
+                    double3 c0PrevD = (double3)c0Prev;
+                    double3 lambda0D = (double3)lambda0;
+
                     state.BendScratchDiag[0] = MakeDiagDouble3x3(denomRoot, denomRoot, denomRoot);
-                    state.BendScratchRhs[0] = new double3(
-                        -(c0.x + alphaTildeRoot * lambda0.x + gamma * (c0.x - c0Prev.x)),
-                        -(c0.y + alphaTildeRoot * lambda0.y + gamma * (c0.y - c0Prev.y)),
-                        -(c0.z + alphaTildeRoot * lambda0.z + gamma * (c0.z - c0Prev.z)));
+                    state.BendScratchRhs[0] = -(c0D + alphaTildeRoot * lambda0D + gamma * (c0D - c0PrevD));
                 }
                 else
                 {
@@ -614,8 +615,8 @@ namespace Babinski.Physics.Constraints
                 int segA = state.GetSegmentIndex(rodIndex, j);
                 int segB = segA + 1;
 
-                quaternion qA = math.normalizesafe(state.Orientations[segA], quaternion.identity);
-                quaternion qB = math.normalizesafe(state.Orientations[segB], quaternion.identity);
+                quaternion qA = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[segA]);
+                quaternion qB = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[segB]);
                 state.BendScratchRefRotations[slot] = qA;
                 state.BendScratchLower[slot] = double3x3.zero;
                 state.BendScratchUpper[slot] = double3x3.zero;
@@ -640,8 +641,8 @@ namespace Babinski.Physics.Constraints
                 float3 cPrev;
                 if (gamma > 0.0)
                 {
-                    quaternion prevA = math.normalizesafe(state.PrevOrientations[segA], quaternion.identity);
-                    quaternion prevB = math.normalizesafe(state.PrevOrientations[segB], quaternion.identity);
+                    quaternion prevA = CosseratMath.NormalizeQuaternionDoubleToFloat(state.PrevOrientations[segA]);
+                    quaternion prevB = CosseratMath.NormalizeQuaternionDoubleToFloat(state.PrevOrientations[segB]);
                     cPrev = CosseratMath.ComputeDarbouxError(prevA, prevB, segmentLength, restDarboux);
                 }
                 else
@@ -649,7 +650,9 @@ namespace Babinski.Physics.Constraints
                     cPrev = c;
                 }
 
-                float3 lambda = state.LambdaBendTwist[segA];
+                double3 cD = (double3)c;
+                double3 cPrevD = (double3)cPrev;
+                double3 lambdaD = (double3)state.LambdaBendTwist[segA];
                 double effectiveW = onePlusGamma * wSum;
 
                 double dX = 1.0;
@@ -667,8 +670,8 @@ namespace Babinski.Physics.Constraints
                     {
                         dX = denomBend;
                         dY = denomBend;
-                        rX = -(c.x + alphaTildeBend * lambda.x + gamma * (c.x - cPrev.x));
-                        rY = -(c.y + alphaTildeBend * lambda.y + gamma * (c.y - cPrev.y));
+                        rX = -(cD.x + alphaTildeBend * lambdaD.x + gamma * (cD.x - cPrevD.x));
+                        rY = -(cD.y + alphaTildeBend * lambdaD.y + gamma * (cD.y - cPrevD.y));
                     }
                 }
 
@@ -679,7 +682,7 @@ namespace Babinski.Physics.Constraints
                     if (math.isfinite(denomTwist) && denomTwist > DenomEpsilon)
                     {
                         dZ = denomTwist;
-                        rZ = -(c.z + alphaTildeTwist * lambda.z + gamma * (c.z - cPrev.z));
+                        rZ = -(cD.z + alphaTildeTwist * lambdaD.z + gamma * (cD.z - cPrevD.z));
                     }
                 }
 
@@ -721,11 +724,10 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                // R_rel = R_{k-1}^T * R_k（完全 3x3 回転行列）に対し、無効軸の行・列をマスクして対称性 L[k] = transpose(U[k-1]) を厳密維持
-                quaternion qRel = math.mul(
-                    math.conjugate(state.BendScratchRefRotations[k - 1]),
+                // R_rel = R_{k-1}^T * R_k（完全 3x3 回転行列・倍精度クォータニオン乗算経由）
+                double3x3 rRel = ComputeRelativeRotationDouble3x3(
+                    state.BendScratchRefRotations[k - 1],
                     state.BendScratchRefRotations[k]);
-                double3x3 rRel = QuaternionToDouble3x3(qRel);
                 double scale = -onePlusGamma * wShared;
 
                 double3 prevMask = new double3(prevBendActive ? 1.0 : 0.0, prevBendActive ? 1.0 : 0.0, prevTwistActive ? 1.0 : 0.0);
@@ -802,7 +804,7 @@ namespace Babinski.Physics.Constraints
             // Pass 5a: 全セグメントの合成回転増分 dThetaWorld を事前計算し、状態コミット前に全要素の有限性を検証する
             if (solverValid)
             {
-                float3 dLambdaWorldPrev = float3.zero;
+                double3 dLambdaWorldPrev = double3.zero;
                 if (rootActive)
                 {
                     float3 dLambda0 = (float3)state.BendScratchRhs[0];
@@ -812,14 +814,14 @@ namespace Babinski.Physics.Constraints
                     }
                     else
                     {
-                        dLambdaWorldPrev = math.mul(state.BendScratchRefRotations[0], dLambda0);
+                        dLambdaWorldPrev = CosseratMath.RotateVectorDouble(state.BendScratchRefRotations[0], state.BendScratchRhs[0]);
                     }
                 }
 
                 for (int j = 0; j < segCount && solverValid; j++)
                 {
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 dLambdaWorldNext = float3.zero;
+                    double3 dLambdaWorldNext = double3.zero;
 
                     if (j < jointCount)
                     {
@@ -830,11 +832,11 @@ namespace Babinski.Physics.Constraints
                             break;
                         }
 
-                        dLambdaWorldNext = math.mul(state.BendScratchRefRotations[j + 1], dLambdaJoint);
+                        dLambdaWorldNext = CosseratMath.RotateVectorDouble(state.BendScratchRefRotations[j + 1], state.BendScratchRhs[j + 1]);
                     }
 
-                    float wQ = state.InvInertias[segIdx];
-                    float3 dThetaWorld = wQ > 0.0f ? wQ * (dLambdaWorldPrev - dLambdaWorldNext) : float3.zero;
+                    double wQ = state.InvInertias[segIdx];
+                    float3 dThetaWorld = wQ > 0.0 ? (float3)(wQ * (dLambdaWorldPrev - dLambdaWorldNext)) : float3.zero;
                     if (!math.all(math.isfinite(dThetaWorld)))
                     {
                         solverValid = false;
@@ -880,13 +882,13 @@ namespace Babinski.Physics.Constraints
                 float3 dThetaWorld = state.BendScratchDeltaThetas[j];
                 if (math.lengthsq(dThetaWorld) > 0.0f)
                 {
-                    quaternion qCurr = math.normalizesafe(state.Orientations[segIdx], quaternion.identity);
+                    quaternion qCurr = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[segIdx]);
                     state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(qCurr, dThetaWorld);
                 }
             }
         }
 
-        private static double3x3 MakeDiagDouble3x3(double d0, double d1, double d2)
+        internal static double3x3 MakeDiagDouble3x3(double d0, double d1, double d2)
         {
             return new double3x3(
                 new double3(d0, 0.0, 0.0),
@@ -894,13 +896,26 @@ namespace Babinski.Physics.Constraints
                 new double3(0.0, 0.0, d2));
         }
 
-        private static double3x3 QuaternionToDouble3x3(quaternion qRaw)
+        internal static double3x3 ComputeRelativeRotationDouble3x3(quaternion qPrevRaw, quaternion qCurrRaw)
         {
-            quaternion q = math.normalizesafe(qRaw, quaternion.identity);
-            double x = q.value.x;
-            double y = q.value.y;
-            double z = q.value.z;
-            double w = q.value.w;
+            double4 qPrev = CosseratMath.NormalizeQuatD((double4)qPrevRaw.value);
+            double4 qCurr = CosseratMath.NormalizeQuatD((double4)qCurrRaw.value);
+            double4 qRel = CosseratMath.NormalizeQuatD(CosseratMath.MulQuatD(CosseratMath.ConjQuatD(qPrev), qCurr));
+            return QuaternionDoubleToDouble3x3(qRel);
+        }
+
+        internal static double3x3 QuaternionToDouble3x3(quaternion qRaw)
+        {
+            double4 q = CosseratMath.NormalizeQuatD((double4)qRaw.value);
+            return QuaternionDoubleToDouble3x3(q);
+        }
+
+        private static double3x3 QuaternionDoubleToDouble3x3(double4 q)
+        {
+            double x = q.x;
+            double y = q.y;
+            double z = q.z;
+            double w = q.w;
 
             double xx = x * x;
             double yy = y * y;
@@ -919,14 +934,14 @@ namespace Babinski.Physics.Constraints
                 new double3(2.0 * (xz + yw), 2.0 * (yz - xw), 1.0 - 2.0 * (xx + yy)));
         }
 
-        private static bool IsFiniteDouble3x3(in double3x3 m)
+        internal static bool IsFiniteDouble3x3(in double3x3 m)
         {
             return math.all(math.isfinite(m.c0)) &&
                    math.all(math.isfinite(m.c1)) &&
                    math.all(math.isfinite(m.c2));
         }
 
-        private static bool TryInvertDouble3x3(in double3x3 m, out double3x3 inv)
+        internal static bool TryInvertDouble3x3(in double3x3 m, out double3x3 inv)
         {
             inv = double3x3.zero;
             if (!IsFiniteDouble3x3(m))
@@ -979,9 +994,9 @@ namespace Babinski.Physics.Constraints
             float dampingBeta)
         {
             float segmentLength = state.SegmentLength;
-            float invDt = 1.0f / dt;
-            float invDtSq = invDt * invDt;
-            float gamma = math.max(0.0f, dampingBeta) * invDt;
+            double invDt = 1.0 / (double)dt;
+            double invDtSq = invDt * invDt;
+            double gamma = math.max(0.0, (double)dampingBeta) * invDt;
 
             int jointCount = state.SegmentsPerRod - 1;
             for (int j = 0; j < jointCount; j++)
@@ -1010,9 +1025,9 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                float wA = state.InvInertias[segA];
-                float wB = state.InvInertias[segB];
-                float wSum = wA + wB;
+                double wA = state.InvInertias[segA];
+                double wB = state.InvInertias[segB];
+                double wSum = wA + wB;
                 if (wSum <= DenomEpsilon)
                 {
                     continue;
@@ -1023,53 +1038,55 @@ namespace Babinski.Physics.Constraints
                 float3 restDarboux = state.RestDarboux[segA];
 
                 float3 c = CosseratMath.ComputeDarbouxError(qA, qB, segmentLength, restDarboux);
-                float3 cPrev = gamma > 0.0f
+                float3 cPrev = gamma > 0.0
                     ? CosseratMath.ComputeDarbouxError(state.PrevOrientations[segA], state.PrevOrientations[segB], segmentLength, restDarboux)
                     : c;
 
-                float3 lambda = state.LambdaBendTwist[segA];
-                float3 dLambdaLoc = float3.zero;
-                float effectiveW = (1.0f + gamma) * wSum;
+                double3 cD = (double3)c;
+                double3 cPrevD = (double3)cPrev;
+                double3 lambdaD = (double3)state.LambdaBendTwist[segA];
+                double3 dLambdaLocD = double3.zero;
+                double effectiveW = (1.0 + gamma) * wSum;
 
                 if (hasBend)
                 {
-                    float safeAlphaBend = math.max(0.0f, alphaBend);
-                    float alphaTildeBend = safeAlphaBend * invDtSq;
-                    float denomBend = effectiveW + alphaTildeBend;
+                    double safeAlphaBend = math.max(0.0, (double)alphaBend);
+                    double alphaTildeBend = safeAlphaBend * invDtSq;
+                    double denomBend = effectiveW + alphaTildeBend;
                     if (denomBend > DenomEpsilon)
                     {
-                        dLambdaLoc.x = -(c.x + alphaTildeBend * lambda.x + gamma * (c.x - cPrev.x)) / denomBend;
-                        dLambdaLoc.y = -(c.y + alphaTildeBend * lambda.y + gamma * (c.y - cPrev.y)) / denomBend;
+                        dLambdaLocD.x = -(cD.x + alphaTildeBend * lambdaD.x + gamma * (cD.x - cPrevD.x)) / denomBend;
+                        dLambdaLocD.y = -(cD.y + alphaTildeBend * lambdaD.y + gamma * (cD.y - cPrevD.y)) / denomBend;
                     }
                 }
 
                 if (hasTwist)
                 {
-                    float safeAlphaTwist = math.max(0.0f, alphaTwist);
-                    float alphaTildeTwist = safeAlphaTwist * invDtSq;
-                    float denomTwist = effectiveW + alphaTildeTwist;
+                    double safeAlphaTwist = math.max(0.0, (double)alphaTwist);
+                    double alphaTildeTwist = safeAlphaTwist * invDtSq;
+                    double denomTwist = effectiveW + alphaTildeTwist;
                     if (denomTwist > DenomEpsilon)
                     {
-                        dLambdaLoc.z = -(c.z + alphaTildeTwist * lambda.z + gamma * (c.z - cPrev.z)) / denomTwist;
+                        dLambdaLocD.z = -(cD.z + alphaTildeTwist * lambdaD.z + gamma * (cD.z - cPrevD.z)) / denomTwist;
                     }
                 }
 
-                if (math.lengthsq(dLambdaLoc) <= 0.0f)
+                if (math.lengthsq(dLambdaLocD) <= 0.0)
                 {
                     continue;
                 }
 
-                state.LambdaBendTwist[segA] = lambda + dLambdaLoc;
+                state.LambdaBendTwist[segA] = (float3)(lambdaD + dLambdaLocD);
 
-                float3 dLambdaWorld = math.mul(qA, dLambdaLoc);
-                if (wA > 0.0f)
+                double3 dLambdaWorldD = CosseratMath.RotateVectorDouble(qA, dLambdaLocD);
+                if (wA > 0.0)
                 {
-                    state.Orientations[segA] = CosseratMath.IntegrateWorldRotation(qA, -wA * dLambdaWorld);
+                    state.Orientations[segA] = CosseratMath.IntegrateWorldRotation(qA, (float3)(-wA * dLambdaWorldD));
                 }
 
-                if (wB > 0.0f)
+                if (wB > 0.0)
                 {
-                    state.Orientations[segB] = CosseratMath.IntegrateWorldRotation(qB, wB * dLambdaWorld);
+                    state.Orientations[segB] = CosseratMath.IntegrateWorldRotation(qB, (float3)(wB * dLambdaWorldD));
                 }
             }
         }
@@ -1099,35 +1116,37 @@ namespace Babinski.Physics.Constraints
             }
 
             int seg0 = state.GetSegmentIndex(rodIndex, 0);
-            float wQ = state.InvInertias[seg0];
+            double wQ = state.InvInertias[seg0];
             if (wQ <= DenomEpsilon)
             {
                 return;
             }
 
-            float safeCompliance = math.max(0.0f, compliance);
-            float invDt = 1.0f / dt;
-            float alphaTilde = safeCompliance * invDt * invDt;
-            float gamma = math.max(0.0f, dampingBeta) * invDt;
-            float denom = (1.0f + gamma) * wQ + alphaTilde;
+            double safeCompliance = math.max(0.0, (double)compliance);
+            double invDt = 1.0 / (double)dt;
+            double alphaTilde = safeCompliance * invDt * invDt;
+            double gamma = math.max(0.0, (double)dampingBeta) * invDt;
+            double denom = (1.0 + gamma) * wQ + alphaTilde;
             if (denom <= DenomEpsilon)
             {
                 return;
             }
 
-            quaternion qTie = math.normalizesafe(targetRotation);
+            quaternion qTie = CosseratMath.NormalizeQuaternionDoubleToFloat(targetRotation);
             quaternion q0 = state.Orientations[seg0];
             float3 c = CosseratMath.ComputeDarbouxError(qTie, q0, 0.0f, float3.zero);
-            float3 cPrev = gamma > 0.0f
+            float3 cPrev = gamma > 0.0
                 ? CosseratMath.ComputeDarbouxError(prevTargetRotation, state.PrevOrientations[seg0], 0.0f, float3.zero)
                 : c;
 
-            float3 lambda = state.LambdaRootOrientation[rodIndex];
-            float3 dLambdaLoc = -(c + alphaTilde * lambda + gamma * (c - cPrev)) / denom;
-            state.LambdaRootOrientation[rodIndex] = lambda + dLambdaLoc;
+            double3 cD = (double3)c;
+            double3 cPrevD = (double3)cPrev;
+            double3 lambdaD = (double3)state.LambdaRootOrientation[rodIndex];
+            double3 dLambdaLocD = -(cD + alphaTilde * lambdaD + gamma * (cD - cPrevD)) / denom;
+            state.LambdaRootOrientation[rodIndex] = (float3)(lambdaD + dLambdaLocD);
 
-            float3 dThetaWorld = wQ * math.mul(qTie, dLambdaLoc);
-            state.Orientations[seg0] = CosseratMath.IntegrateWorldRotation(q0, dThetaWorld);
+            double3 dThetaWorldD = wQ * CosseratMath.RotateVectorDouble(qTie, dLambdaLocD);
+            state.Orientations[seg0] = CosseratMath.IntegrateWorldRotation(q0, (float3)dThetaWorldD);
         }
 
         /// <summary>
@@ -1427,30 +1446,33 @@ namespace Babinski.Physics.Constraints
             }
 
             // 関数末尾の実測最終検証（全セグメント長＋可動節点 SDF 貫通）
-            float maxSegRelErr = 0.0f;
-            float totalLen = 0.0f;
+            double maxSegRelErrD = 0.0;
+            double totalLenD = 0.0;
+            double segLenD = segmentLength;
             bool finiteLen = true;
             for (int j = 0; j < state.SegmentsPerRod; j++)
             {
                 int nodeA = state.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                float dist = math.length(state.Positions[nodeB] - state.Positions[nodeA]);
+                double dist = math.length((double3)state.Positions[nodeB] - (double3)state.Positions[nodeA]);
                 if (!math.isfinite(dist))
                 {
                     finiteLen = false;
-                    maxSegRelErr = float.PositiveInfinity;
+                    maxSegRelErrD = double.PositiveInfinity;
                     break;
                 }
 
-                float segRelErr = math.abs(dist - segmentLength) / segmentLength;
-                maxSegRelErr = math.max(maxSegRelErr, segRelErr);
-                totalLen += dist;
+                double segRelErr = math.abs(dist - segLenD) / segLenD;
+                maxSegRelErrD = math.max(maxSegRelErrD, segRelErr);
+                totalLenD += dist;
             }
 
-            float expectedTotal = segmentLength * state.SegmentsPerRod;
-            float totalRelErr = finiteLen && expectedTotal > 0.0f
-                ? math.abs(totalLen - expectedTotal) / expectedTotal
-                : float.PositiveInfinity;
+            double expectedTotalD = segLenD * state.SegmentsPerRod;
+            double totalRelErrD = finiteLen && expectedTotalD > 0.0
+                ? math.abs(totalLenD - expectedTotalD) / expectedTotalD
+                : double.PositiveInfinity;
+            float maxSegRelErr = (float)maxSegRelErrD;
+            float totalRelErr = (float)totalRelErrD;
 
             float maxSdfPen = 0.0f;
             if (hasSdf)
@@ -1655,46 +1677,47 @@ namespace Babinski.Physics.Constraints
                 // 共線停滞脱出（到達可能かつ内部節点が端点直線上に潰れている場合のみ微小摂動）
                 if (fabrikIter > 0)
                 {
-                    float3 startPos = state.Positions[startNodeIdx];
-                    float3 endPos = state.Positions[endNodeIdx];
-                    float3 ab = endPos - startPos;
-                    float distAB = math.length(ab);
-                    if (distAB < span * segmentLength - tol)
+                    double3 startPos = (double3)state.Positions[startNodeIdx];
+                    double3 endPos = (double3)state.Positions[endNodeIdx];
+                    double3 ab = endPos - startPos;
+                    double distAB = math.length(ab);
+                    if (distAB < (double)span * (double)segmentLength - (double)tol)
                     {
-                        float3 axis = distAB > 1.0e-6f ? ab / distAB : new float3(0.0f, 0.0f, 1.0f);
-                        float maxPerp = 0.0f;
+                        double3 axis = distAB > 1.0e-6 ? ab / distAB : new double3(0.0, 0.0, 1.0);
+                        double maxPerp = 0.0;
                         for (int i = startLocal + 1; i < endLocal; i++)
                         {
-                            float3 rel = state.Positions[state.GetNodeIndex(rodIndex, i)] - startPos;
-                            float3 perp = rel - math.dot(rel, axis) * axis;
+                            double3 rel = (double3)state.Positions[state.GetNodeIndex(rodIndex, i)] - startPos;
+                            double3 perp = rel - math.dot(rel, axis) * axis;
                             maxPerp = math.max(maxPerp, math.length(perp));
                         }
 
-                        if (maxPerp < 1.0e-4f * segmentLength)
+                        if (maxPerp < 1.0e-4 * (double)segmentLength)
                         {
                             int midLocal = startLocal + (span / 2);
                             int midIdx = state.GetNodeIndex(rodIndex, midLocal);
-                            float3 nudgeRef = new float3(0.0f, 1.0f, 0.0f);
+                            double3 nudgeRef = new double3(0.0, 1.0, 0.0);
                             if (hasSdf)
                             {
                                 SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, state.Positions[midIdx]);
-                                if (math.all(math.isfinite(sample.Normal)) && math.lengthsq(sample.Normal) > 0.25f)
+                                double3 sn = (double3)sample.Normal;
+                                if (math.all(math.isfinite(sn)) && math.lengthsq(sn) > 0.25)
                                 {
-                                    nudgeRef = sample.Normal;
+                                    nudgeRef = sn;
                                 }
                             }
 
-                            float3 nudgeDir = nudgeRef - math.dot(nudgeRef, axis) * axis;
-                            if (math.lengthsq(nudgeDir) <= ParallelNormalToleranceSq)
+                            double3 nudgeDir = nudgeRef - math.dot(nudgeRef, axis) * axis;
+                            if (math.lengthsq(nudgeDir) <= (double)ParallelNormalToleranceSq)
                             {
-                                float3 altRef = math.abs(axis.y) < 0.9f
-                                    ? new float3(0.0f, 1.0f, 0.0f)
-                                    : new float3(1.0f, 0.0f, 0.0f);
+                                double3 altRef = math.abs(axis.y) < 0.9
+                                    ? new double3(0.0, 1.0, 0.0)
+                                    : new double3(1.0, 0.0, 0.0);
                                 nudgeDir = math.cross(axis, altRef);
                             }
 
-                            nudgeDir = math.normalizesafe(nudgeDir, new float3(0.0f, 1.0f, 0.0f));
-                            state.Positions[midIdx] = state.Positions[midIdx] + nudgeDir * (0.05f * segmentLength);
+                            nudgeDir = CosseratMath.NormalizeVec3D(nudgeDir, new double3(0.0, 1.0, 0.0));
+                            state.Positions[midIdx] = (float3)((double3)state.Positions[midIdx] + nudgeDir * (0.05 * (double)segmentLength));
                             iterMoved = true;
                             anyMoved = true;
                         }
@@ -1766,9 +1789,9 @@ namespace Babinski.Physics.Constraints
                 int segCloseIdx = state.GetSegmentIndex(rodIndex, endLocal - 2);
                 float3 closeFallbackDir = CosseratMath.Director3(state.Orientations[segCloseIdx]);
                 float contactMarginM = state.CollisionRadii[nodeM] + clearance;
-                float dCB = math.distance(state.Positions[nodeC], state.Positions[nodeBEnd]);
+                double dCB = math.length((double3)state.Positions[nodeBEnd] - (double3)state.Positions[nodeC]);
 
-                if (dCB <= 2.0f * segmentLength + tol)
+                if (dCB <= 2.0 * (double)segmentLength + (double)tol)
                 {
                     if (ProjectMiddleNodeOntoTwoSphereCircleWithSdfGuard(
                             state.Positions[nodeC],
@@ -1836,21 +1859,22 @@ namespace Babinski.Physics.Constraints
             int endLocalNode,
             float segmentLength)
         {
-            float maxErr = 0.0f;
+            double maxErr = 0.0;
+            double segLenD = segmentLength;
             for (int j = startLocalNode; j < endLocalNode; j++)
             {
                 int nodeA = state.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                float dist = math.length(state.Positions[nodeB] - state.Positions[nodeA]);
+                double dist = math.length((double3)state.Positions[nodeB] - (double3)state.Positions[nodeA]);
                 if (!math.isfinite(dist))
                 {
                     return float.PositiveInfinity;
                 }
 
-                maxErr = math.max(maxErr, math.abs(dist - segmentLength));
+                maxErr = math.max(maxErr, math.abs(dist - segLenD));
             }
 
-            return maxErr;
+            return (float)maxErr;
         }
 
         private static float MeasureSubchainMaxMovableSdfPenetration(
@@ -1884,7 +1908,7 @@ namespace Babinski.Physics.Constraints
             return maxPen;
         }
 
-        private static bool ProjectMiddleNodeOntoTwoSphereCircleWithSdfGuard(
+        internal static bool ProjectMiddleNodeOntoTwoSphereCircleWithSdfGuard(
             float3 posA,
             float3 posB,
             float3 currentMid,
@@ -1898,10 +1922,18 @@ namespace Babinski.Physics.Constraints
             float contactMargin,
             out float3 newMid)
         {
-            float3 ab = posB - posA;
-            float dAB = math.length(ab);
+            double3 posAD = (double3)posA;
+            double3 posBD = (double3)posB;
+            double3 currentMidD = (double3)currentMid;
+            double3 fallbackDirD = (double3)fallbackDir;
+            double segLenD = segmentLength;
+            double tolD = tol;
+            double contactMarginD = contactMargin;
 
-            if (dAB <= 1.0e-6f)
+            double3 ab = posBD - posAD;
+            double dAB = math.length(ab);
+
+            if (dAB <= 1.0e-6)
             {
                 return ProjectEndpointOntoSphereWithSdfGuard(
                     posA,
@@ -1918,16 +1950,16 @@ namespace Babinski.Physics.Constraints
                     out _);
             }
 
-            float3 mid = 0.5f * (posA + posB);
-            if (dAB >= 2.0f * segmentLength - 1.0e-7f)
+            double3 mid = 0.5 * (posAD + posBD);
+            if (dAB >= 2.0 * segLenD - 1.0e-7)
             {
-                newMid = mid;
-                return math.lengthsq(newMid - currentMid) > 1.0e-14f;
+                newMid = (float3)mid;
+                return math.lengthsq(mid - currentMidD) > 1.0e-14;
             }
 
-            float dCurrA = math.distance(currentMid, posA);
-            float dCurrB = math.distance(currentMid, posB);
-            bool lengthsOk = math.abs(dCurrA - segmentLength) <= tol && math.abs(dCurrB - segmentLength) <= tol;
+            double dCurrA = math.length(currentMidD - posAD);
+            double dCurrB = math.length(currentMidD - posBD);
+            bool lengthsOk = math.abs(dCurrA - segLenD) <= tolD && math.abs(dCurrB - segLenD) <= tolD;
             if (lengthsOk)
             {
                 if (!hasSdf)
@@ -1936,128 +1968,132 @@ namespace Babinski.Physics.Constraints
                     return false;
                 }
 
-                float dCurrSdf = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, currentMid);
-                if (!math.isfinite(dCurrSdf) || dCurrSdf >= contactMargin)
+                double dCurrSdf = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, currentMid);
+                if (!math.isfinite(dCurrSdf) || dCurrSdf >= contactMarginD)
                 {
                     newMid = currentMid;
                     return false;
                 }
             }
 
-            float3 axis = ab / dAB;
-            float circleRadius = math.sqrt(math.max(0.0f, segmentLength * segmentLength - 0.25f * dAB * dAB));
+            double3 axis = ab / dAB;
+            double circleRadius = math.sqrt(math.max(0.0, segLenD * segLenD - 0.25 * dAB * dAB));
 
-            float3 rel = currentMid - mid;
-            float3 perp = rel - math.dot(rel, axis) * axis;
-            float3 u;
-            if (math.lengthsq(perp) > ParallelNormalToleranceSq)
+            double3 rel = currentMidD - mid;
+            double3 perp = rel - math.dot(rel, axis) * axis;
+            double3 u;
+            if (math.lengthsq(perp) > (double)ParallelNormalToleranceSq)
             {
-                u = math.normalize(perp);
+                u = perp / math.length(perp);
             }
             else
             {
-                float3 refVec = fallbackDir;
+                double3 refVec = fallbackDirD;
                 if (hasSdf)
                 {
-                    SdfSample midSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, mid);
-                    float3 nMidPerp = midSample.Normal - math.dot(midSample.Normal, axis) * axis;
-                    if (math.all(math.isfinite(nMidPerp)) && math.lengthsq(nMidPerp) > ParallelNormalToleranceSq)
+                    SdfSample midSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)mid);
+                    double3 midN = (double3)midSample.Normal;
+                    double3 nMidPerp = midN - math.dot(midN, axis) * axis;
+                    if (math.all(math.isfinite(nMidPerp)) && math.lengthsq(nMidPerp) > (double)ParallelNormalToleranceSq)
                     {
                         refVec = nMidPerp;
                     }
                 }
 
-                float3 refPerp = refVec - math.dot(refVec, axis) * axis;
-                if (math.lengthsq(refPerp) > ParallelNormalToleranceSq)
+                double3 refPerp = refVec - math.dot(refVec, axis) * axis;
+                if (math.lengthsq(refPerp) > (double)ParallelNormalToleranceSq)
                 {
-                    u = math.normalize(refPerp);
+                    u = refPerp / math.length(refPerp);
                 }
                 else
                 {
-                    float3 alt = math.abs(axis.y) < 0.9f
-                        ? new float3(0.0f, 1.0f, 0.0f)
-                        : new float3(1.0f, 0.0f, 0.0f);
-                    u = math.normalize(math.cross(axis, alt));
+                    double3 alt = math.abs(axis.y) < 0.9
+                        ? new double3(0.0, 1.0, 0.0)
+                        : new double3(1.0, 0.0, 0.0);
+                    double3 cAlt = math.cross(axis, alt);
+                    u = cAlt / math.length(cAlt);
                 }
             }
 
-            newMid = mid + u * circleRadius;
+            double3 newMidD = mid + u * circleRadius;
 
             if (hasSdf)
             {
-                float dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, newMid);
-                if (math.isfinite(dCheck) && dCheck < contactMargin)
+                double dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newMidD);
+                if (math.isfinite(dCheck) && dCheck < contactMarginD)
                 {
                     for (int guardIter = 0; guardIter < MaxSdfGuardIterations; guardIter++)
                     {
-                        SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, newMid);
-                        float pen = contactMargin - sample.Distance;
-                        if (pen <= 0.0f || !math.isfinite(pen))
+                        SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newMidD);
+                        double pen = contactMarginD - (double)sample.Distance;
+                        if (pen <= 0.0 || !math.isfinite(pen))
                         {
                             break;
                         }
 
-                        float3 n = math.normalizesafe(sample.Normal, new float3(0.0f, 1.0f, 0.0f));
-                        float3 nPerp = n - math.dot(n, axis) * axis;
-                        float nPerpLen = math.length(nPerp);
-                        if (circleRadius <= 1.0e-6f || nPerpLen <= 1.0e-5f)
+                        double3 n = CosseratMath.NormalizeVec3D((double3)sample.Normal, new double3(0.0, 1.0, 0.0));
+                        double3 nPerp = n - math.dot(n, axis) * axis;
+                        double nPerpLen = math.length(nPerp);
+                        if (circleRadius <= 1.0e-6 || nPerpLen <= 1.0e-5)
                         {
                             break;
                         }
 
-                        float3 nUnit = nPerp / nPerpLen;
-                        float3 curU = math.normalizesafe(newMid - mid, u);
-                        float c = math.dot(curU, nUnit);
-                        float cTarget = c + pen / (circleRadius * nPerpLen);
+                        double3 nUnit = nPerp / nPerpLen;
+                        double3 curU = CosseratMath.NormalizeVec3D(newMidD - mid, u);
+                        double c = math.dot(curU, nUnit);
+                        double cTarget = c + pen / (circleRadius * nPerpLen);
 
-                        if (cTarget >= 1.0f)
+                        if (cTarget >= 1.0)
                         {
-                            newMid = mid + nUnit * circleRadius;
+                            newMidD = mid + nUnit * circleRadius;
                         }
                         else
                         {
-                            float3 t = curU - c * nUnit;
-                            if (math.lengthsq(t) <= ParallelNormalToleranceSq)
+                            double3 t = curU - c * nUnit;
+                            if (math.lengthsq(t) <= (double)ParallelNormalToleranceSq)
                             {
                                 t = math.cross(axis, nUnit);
                             }
 
-                            t = math.normalizesafe(t, new float3(1.0f, 0.0f, 0.0f));
-                            float sinTerm = math.sqrt(math.max(0.0f, 1.0f - cTarget * cTarget));
-                            float3 dirNew = math.normalize(cTarget * nUnit + sinTerm * t);
-                            newMid = mid + dirNew * circleRadius;
+                            t = CosseratMath.NormalizeVec3D(t, new double3(1.0, 0.0, 0.0));
+                            double sinTerm = math.sqrt(math.max(0.0, 1.0 - cTarget * cTarget));
+                            double3 dirRaw = cTarget * nUnit + sinTerm * t;
+                            double3 dirNew = dirRaw / math.length(dirRaw);
+                            newMidD = mid + dirNew * circleRadius;
                         }
 
-                        dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, newMid);
-                        if (!math.isfinite(dCheck) || dCheck >= contactMargin)
+                        dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newMidD);
+                        if (!math.isfinite(dCheck) || dCheck >= contactMarginD)
                         {
                             break;
                         }
                     }
 
                     // 円周上の mid 法線極点候補とも比較して SDF 距離が最大の点を採用
-                    if (math.isfinite(dCheck) && dCheck < contactMargin)
+                    if (math.isfinite(dCheck) && dCheck < contactMarginD)
                     {
-                        SdfSample midSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, mid);
-                        float3 nMid = math.normalizesafe(midSample.Normal, float3.zero);
-                        float3 nMidPerp = nMid - math.dot(nMid, axis) * axis;
-                        if (math.lengthsq(nMidPerp) > ParallelNormalToleranceSq)
+                        SdfSample midSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)mid);
+                        double3 nMid = CosseratMath.NormalizeVec3D((double3)midSample.Normal, double3.zero);
+                        double3 nMidPerp = nMid - math.dot(nMid, axis) * axis;
+                        if (math.lengthsq(nMidPerp) > (double)ParallelNormalToleranceSq)
                         {
-                            float3 poleMid = mid + math.normalize(nMidPerp) * circleRadius;
-                            float dPoleMid = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, poleMid);
+                            double3 poleMid = mid + (nMidPerp / math.length(nMidPerp)) * circleRadius;
+                            double dPoleMid = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)poleMid);
                             if (math.isfinite(dPoleMid) && dPoleMid > dCheck)
                             {
-                                newMid = poleMid;
+                                newMidD = poleMid;
                             }
                         }
                     }
                 }
             }
 
-            return !lengthsOk || math.lengthsq(newMid - currentMid) > 1.0e-14f;
+            newMid = (float3)newMidD;
+            return !lengthsOk || math.lengthsq(newMidD - currentMidD) > 1.0e-14;
         }
 
-        private static bool ProjectEndpointOntoSphereWithSdfGuard(
+        internal static bool ProjectEndpointOntoSphereWithSdfGuard(
             float3 anchorPos,
             float3 currentPos,
             float3 fallbackDir,
@@ -2071,196 +2107,214 @@ namespace Babinski.Physics.Constraints
             out float3 newPos,
             out float3 rigidLift)
         {
+            double3 anchorPosD = (double3)anchorPos;
+            double3 currentPosD = (double3)currentPos;
+            double3 fallbackDirD = (double3)fallbackDir;
+            double segLenD = segmentLength;
+            double tolD = tol;
+            double contactMarginD = contactMargin;
+
             rigidLift = float3.zero;
-            float3 delta = currentPos - anchorPos;
-            float distSq = math.lengthsq(delta);
+            double3 delta = currentPosD - anchorPosD;
+            double distSq = math.lengthsq(delta);
 
             bool modified = false;
-            if (distSq > DistanceDegenerateSq)
+            double3 newPosD;
+            if (distSq > (double)DistanceDegenerateSq)
             {
-                float dist = math.sqrt(distSq);
-                if (math.abs(dist - segmentLength) <= tol)
+                double dist = math.sqrt(distSq);
+                if (math.abs(dist - segLenD) <= tolD)
                 {
-                    newPos = currentPos;
+                    newPosD = currentPosD;
                 }
                 else
                 {
-                    newPos = anchorPos + delta * (segmentLength / dist);
+                    newPosD = anchorPosD + delta * (segLenD / dist);
                     modified = true;
                 }
             }
             else
             {
-                float3 safeDir = math.normalizesafe(fallbackDir, new float3(0.0f, 0.0f, 1.0f));
-                newPos = anchorPos + safeDir * segmentLength;
+                double3 safeDir = CosseratMath.NormalizeVec3D(fallbackDirD, new double3(0.0, 0.0, 1.0));
+                newPosD = anchorPosD + safeDir * segLenD;
                 modified = true;
             }
 
             if (!hasSdf)
             {
+                newPos = (float3)newPosD;
                 return modified;
             }
 
-            float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, newPos);
-            if (!math.isfinite(d) || d >= contactMargin)
+            double d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+            if (!math.isfinite(d) || d >= contactMarginD)
             {
+                newPos = (float3)newPosD;
                 return modified;
             }
 
-            modified = true;
+            const double SurfaceClearEpsilon = 1.0e-6;
 
             // Phase 1: 球面 |x - anchorPos| = segmentLength 上で SDF 外向き法線成分を pen だけ厳密に増やす閉形式射影
             for (int guardIter = 0; guardIter < MaxSdfGuardIterations; guardIter++)
             {
-                SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, newPos);
-                float pen = contactMargin - sample.Distance;
-                if (pen <= 0.0f || !math.isfinite(pen))
+                SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newPosD);
+                double pen = contactMarginD - (double)sample.Distance;
+                if (pen <= 0.0 || !math.isfinite(pen))
                 {
                     break;
                 }
 
-                float3 n = math.normalizesafe(sample.Normal, new float3(0.0f, 1.0f, 0.0f));
-                float3 curDelta = newPos - anchorPos;
-                float curDistSq = math.lengthsq(curDelta);
-                float3 u = curDistSq > DistanceDegenerateSq
+                double3 n = CosseratMath.NormalizeVec3D((double3)sample.Normal, new double3(0.0, 1.0, 0.0));
+                double3 curDelta = newPosD - anchorPosD;
+                double curDistSq = math.lengthsq(curDelta);
+                double3 u = curDistSq > (double)DistanceDegenerateSq
                     ? curDelta / math.sqrt(curDistSq)
                     : n;
 
-                float c = math.dot(u, n);
-                float cTarget = c + pen / segmentLength;
+                double c = math.dot(u, n);
+                double cTarget = c + pen / segLenD;
 
-                if (cTarget >= 1.0f)
+                if (cTarget >= 1.0)
                 {
-                    newPos = anchorPos + n * segmentLength;
+                    newPosD = anchorPosD + n * segLenD;
                 }
                 else
                 {
-                    float3 tAxis = SelectSphereTangentAxis(u, delta, fallbackDir, n, c);
-                    float sinTerm = math.sqrt(math.max(0.0f, 1.0f - cTarget * cTarget));
-                    float3 dirNew = math.normalize(cTarget * n + sinTerm * tAxis);
-                    newPos = anchorPos + dirNew * segmentLength;
+                    double3 tAxis = SelectSphereTangentAxisDouble(u, delta, fallbackDirD, n, c);
+                    double sinTerm = math.sqrt(math.max(0.0, 1.0 - cTarget * cTarget));
+                    double3 dirRaw = cTarget * n + sinTerm * tAxis;
+                    double3 dirNew = dirRaw / math.length(dirRaw);
+                    newPosD = anchorPosD + dirNew * segLenD;
                 }
 
-                float dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, newPos);
-                if (!math.isfinite(dCheck) || dCheck >= contactMargin)
+                double dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+                if (!math.isfinite(dCheck) || dCheck >= contactMarginD - SurfaceClearEpsilon)
                 {
+                    newPos = (float3)newPosD;
                     return true;
                 }
             }
 
             // Phase 2: 球面拘束を維持するフォールバック（法線リフト後に必ず半径 l 球面へ再射影して反復＋EvaluateDistance 検証）
-            float dFallback = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, newPos);
-            for (int liftIter = 0; liftIter < MaxFallbackLiftIterations && math.isfinite(dFallback) && dFallback < contactMargin; liftIter++)
+            double dFallback = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+            for (int liftIter = 0; liftIter < MaxFallbackLiftIterations && math.isfinite(dFallback) && dFallback < contactMarginD - SurfaceClearEpsilon; liftIter++)
             {
-                SdfSample liftSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, newPos);
-                float liftPen = contactMargin - liftSample.Distance;
-                if (liftPen <= 0.0f || !math.isfinite(liftPen))
+                SdfSample liftSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newPosD);
+                double liftPen = contactMarginD - (double)liftSample.Distance;
+                if (liftPen <= 0.0 || !math.isfinite(liftPen))
                 {
                     break;
                 }
 
-                float3 n = math.normalizesafe(liftSample.Normal, new float3(0.0f, 1.0f, 0.0f));
-                float3 lifted = newPos + n * liftPen;
-                float3 liftDelta = lifted - anchorPos;
-                float liftDistSq = math.lengthsq(liftDelta);
-                float3 liftDir = liftDistSq > DistanceDegenerateSq
+                double3 n = CosseratMath.NormalizeVec3D((double3)liftSample.Normal, new double3(0.0, 1.0, 0.0));
+                double3 lifted = newPosD + n * liftPen;
+                double3 liftDelta = lifted - anchorPosD;
+                double liftDistSq = math.lengthsq(liftDelta);
+                double3 liftDir = liftDistSq > (double)DistanceDegenerateSq
                     ? liftDelta / math.sqrt(liftDistSq)
                     : n;
 
-                float3 candidate = anchorPos + liftDir * segmentLength;
-                float dCand = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, candidate);
+                double3 candidate = anchorPosD + liftDir * segLenD;
+                double dCand = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)candidate);
 
-                // 極点（anchor + n * l）と比較して SDF 距離が大きい球面上の点を採用
-                float3 pole = anchorPos + n * segmentLength;
-                float dPole = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, pole);
+                if (math.isfinite(dCand) && dCand >= contactMarginD - SurfaceClearEpsilon)
+                {
+                    newPos = (float3)candidate;
+                    return true;
+                }
+
+                double3 pole = anchorPosD + n * segLenD;
+                double dPole = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)pole);
 
                 if (math.isfinite(dPole) && (!math.isfinite(dCand) || dPole > dCand))
                 {
-                    newPos = pole;
+                    newPosD = pole;
                     dFallback = dPole;
                 }
                 else
                 {
-                    newPos = candidate;
+                    newPosD = candidate;
                     dFallback = dCand;
                 }
 
-                if (!math.isfinite(dFallback) || dFallback >= contactMargin)
+                if (!math.isfinite(dFallback) || dFallback >= contactMarginD - SurfaceClearEpsilon)
                 {
+                    newPos = (float3)newPosD;
                     return true;
                 }
             }
 
-            // 最終 EvaluateDistance 検証: 球面上の全点が SDF 内部にある極端配置（anchor 自体が SDF 深くに埋没）では、
-            // 複数の極点候補（現在点法線極・anchor 法線極）から最大距離点を選び、残存貫通があれば
-            // セグメント長 |xNew - anchorPos| == l を破らない剛体並進リフト量を呼び出し元へ返す
-            float dFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, newPos);
-            if (math.isfinite(dFinal) && dFinal < contactMargin)
+            // 最終 EvaluateDistance 検証
+            double dFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+            if (math.isfinite(dFinal) && dFinal < contactMarginD - SurfaceClearEpsilon)
             {
-                SdfSample finalSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, newPos);
-                float3 nBest = math.normalizesafe(finalSample.Normal, new float3(0.0f, 1.0f, 0.0f));
-                float3 poleFinal = anchorPos + nBest * segmentLength;
-                float dPoleFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, poleFinal);
+                SdfSample finalSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newPosD);
+                double3 nBest = CosseratMath.NormalizeVec3D((double3)finalSample.Normal, new double3(0.0, 1.0, 0.0));
+                double3 poleFinal = anchorPosD + nBest * segLenD;
+                double dPoleFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)poleFinal);
                 if (math.isfinite(dPoleFinal) && dPoleFinal > dFinal)
                 {
-                    newPos = poleFinal;
+                    newPosD = poleFinal;
                     dFinal = dPoleFinal;
                 }
 
                 SdfSample anchorSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, anchorPos);
-                float3 nAnchor = math.normalizesafe(anchorSample.Normal, float3.zero);
-                if (math.lengthsq(nAnchor) > 0.5f)
+                double3 nAnchor = CosseratMath.NormalizeVec3D((double3)anchorSample.Normal, double3.zero);
+                if (math.lengthsq(nAnchor) > 0.5)
                 {
-                    float3 anchorPole = anchorPos + nAnchor * segmentLength;
-                    float dAnchorPole = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, anchorPole);
+                    double3 anchorPole = anchorPosD + nAnchor * segLenD;
+                    double dAnchorPole = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)anchorPole);
                     if (math.isfinite(dAnchorPole) && dAnchorPole > dFinal)
                     {
-                        newPos = anchorPole;
+                        newPosD = anchorPole;
                         dFinal = dAnchorPole;
                         nBest = nAnchor;
                     }
                 }
 
-                if (dFinal < contactMargin)
+                if (dFinal < contactMarginD)
                 {
-                    float residualPen = contactMargin - dFinal;
-                    if (residualPen > 0.0f && math.isfinite(residualPen))
+                    double residualPen = contactMarginD - dFinal;
+                    if (residualPen > 0.0 && math.isfinite(residualPen))
                     {
-                        rigidLift = nBest * residualPen;
+                        rigidLift = (float3)(nBest * residualPen);
                     }
                 }
             }
 
+            newPos = (float3)newPosD;
             return true;
         }
 
-        private static float3 SelectSphereTangentAxis(float3 u, float3 origDelta, float3 fallbackDir, float3 n, float c)
+        private static double3 SelectSphereTangentAxisDouble(double3 u, double3 origDelta, double3 fallbackDir, double3 n, double c)
         {
-            float3 perp = u - c * n;
-            float perpSq = math.lengthsq(perp);
-            if (perpSq > ParallelNormalToleranceSq)
+            double3 perp = u - c * n;
+            double perpSq = math.lengthsq(perp);
+            if (perpSq > (double)ParallelNormalToleranceSq)
             {
                 return perp / math.sqrt(perpSq);
             }
 
-            float3 origPerp = origDelta - math.dot(origDelta, n) * n;
-            float origPerpSq = math.lengthsq(origPerp);
-            if (origPerpSq > ParallelNormalToleranceSq)
+            double3 origPerp = origDelta - math.dot(origDelta, n) * n;
+            double origPerpSq = math.lengthsq(origPerp);
+            if (origPerpSq > (double)ParallelNormalToleranceSq)
             {
                 return origPerp / math.sqrt(origPerpSq);
             }
 
-            float3 d3Perp = fallbackDir - math.dot(fallbackDir, n) * n;
-            float d3PerpSq = math.lengthsq(d3Perp);
-            if (d3PerpSq > ParallelNormalToleranceSq)
+            double3 d3Perp = fallbackDir - math.dot(fallbackDir, n) * n;
+            double d3PerpSq = math.lengthsq(d3Perp);
+            if (d3PerpSq > (double)ParallelNormalToleranceSq)
             {
                 return d3Perp / math.sqrt(d3PerpSq);
             }
 
-            float3 refAxis = math.abs(n.y) < 0.9f
-                ? new float3(0.0f, 1.0f, 0.0f)
-                : new float3(1.0f, 0.0f, 0.0f);
-            return math.normalize(math.cross(n, refAxis));
+            double3 refAxis = math.abs(n.y) < 0.9
+                ? new double3(0.0, 1.0, 0.0)
+                : new double3(1.0, 0.0, 0.0);
+            double3 cr = math.cross(n, refAxis);
+            return cr / math.length(cr);
         }
     }
 }

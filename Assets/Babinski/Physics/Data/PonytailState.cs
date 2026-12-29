@@ -59,6 +59,29 @@ namespace Babinski.Physics.Data
     }
 
     /// <summary>
+    /// FinalConstraintViolations の完全 blittable 表現（NativeArray / Burst IJob 受け渡し用）。
+    /// </summary>
+    public struct FinalConstraintViolationsNative
+    {
+        public float MaxRodTotalLengthRelError;
+        public float MaxSegmentLengthRelError;
+        public float MaxBodySdfNodePenetration;
+        public float MaxBodySdfMidpointPenetration;
+        public float MaxDynamicSpherePenetration;
+        public float MaxRepulsionOverlapRatio;
+        public byte HasLengthViolation;
+        public byte HasBodySdfViolation;
+        public byte HasDynamicSphereViolation;
+        public byte HasRepulsionViolation;
+
+        public bool AllSatisfied =>
+            HasLengthViolation == 0 &&
+            HasBodySdfViolation == 0 &&
+            HasDynamicSphereViolation == 0 &&
+            HasRepulsionViolation == 0;
+    }
+
+    /// <summary>
     /// Burst / Zero-GC 前提の SoA（Structure of Arrays）シミュレーション状態コンテナ。
     /// Allocator.Persistent で一度だけ確保し、再利用・明示 Dispose を行う。
     /// </summary>
@@ -98,6 +121,8 @@ namespace Babinski.Physics.Data
         // Step 4.5 厳格非伸縮ポリッシュ／ロッド間反発共存用 Split-Impulse スクラッチ／観測バッファ（長さ: TotalNodeCount）
         public NativeArray<float3> Step45SplitImpulseBeforePositions;
         public NativeArray<float3> StrictDistancePositionDeltas;
+        // Burst IJob からサブステップ終了時の残存制約違反状態を受け取るための blittable 1要素バッファ
+        public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
 
         // セグメント配列（長さ: TotalSegmentCount）
         public NativeArray<quaternion> Orientations;
@@ -144,8 +169,9 @@ namespace Babinski.Physics.Data
         public NativeArray<quaternion> BendScratchRefRotations;
         public NativeArray<float3> BendScratchDeltaThetas;
 
-        // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
+        // 結び目ローカルの既定根元オフセット配列および Burst IJob 渡し用作業コピー（長さ: RodCount）
         public NativeArray<float3> DefaultRodRootOffsets;
+        public NativeArray<float3> WorkingRodRootOffsets;
 
         public PonytailState(in HairProfile rawProfile, Allocator allocator = Allocator.Persistent)
         {
@@ -157,68 +183,78 @@ namespace Babinski.Physics.Data
             TotalNodeCount = RodCount * NodesPerRod;
             TotalSegmentCount = RodCount * SegmentsPerRod;
 
-            Positions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            PrevPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            Velocities = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            InvMasses = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            CollisionRadii = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            Step45SplitImpulseBeforePositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            StrictDistancePositionDeltas = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-
-            Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            AngularVelocities = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            RestDarboux = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            InvInertias = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            BendCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            TwistCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-
-            LambdaStretchShear = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            LambdaBendTwist = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
-            LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
-
-            BodyContactSlots = new NativeArray<BodyContactFrictionSlot>(
-                TotalNodeCount * MaxBodyContactSlotsPerNode,
-                allocator,
-                NativeArrayOptions.ClearMemory);
-            BodyContactSlotCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-
-            for (int i = 0; i < BodyContactSlots.Length; i++)
+            try
             {
-                BodyContactSlots[i] = BodyContactFrictionSlot.Empty;
+                Positions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                PrevPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                Velocities = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                InvMasses = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                CollisionRadii = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                Step45SplitImpulseBeforePositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                StrictDistancePositionDeltas = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                LastFinalViolationsBuffer = new NativeArray<FinalConstraintViolationsNative>(1, allocator, NativeArrayOptions.ClearMemory);
+
+                Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                AngularVelocities = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                RestDarboux = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                InvInertias = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                TwistCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+
+                LambdaStretchShear = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                LambdaBendTwist = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+                LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+
+                BodyContactSlots = new NativeArray<BodyContactFrictionSlot>(
+                    TotalNodeCount * MaxBodyContactSlotsPerNode,
+                    allocator,
+                    NativeArrayOptions.ClearMemory);
+                BodyContactSlotCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+                for (int i = 0; i < BodyContactSlots.Length; i++)
+                {
+                    BodyContactSlots[i] = BodyContactFrictionSlot.Empty;
+                }
+
+                GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+                GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+
+                SpatialHashHeads = new NativeArray<int>(SpatialHashBucketCount, allocator, NativeArrayOptions.ClearMemory);
+                SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+                StretchScratchDirs = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchDiag = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchUpper = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchRhs = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchLower = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchDiag = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchUpper = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchRhs = new NativeArray<double3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchRefRotations = new NativeArray<quaternion>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchDeltaThetas = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+
+                for (int j = 0; j < SegmentsPerRod; j++)
+                {
+                    BendScratchRefRotations[j] = quaternion.identity;
+                }
+
+                DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+                WorkingRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+
+                IsCreated = true;
+
+                ApplyProfileParameters(profile);
+                ResetPose(TieFrame.Identity);
             }
-
-            GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
-            GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
-
-            SpatialHashHeads = new NativeArray<int>(SpatialHashBucketCount, allocator, NativeArrayOptions.ClearMemory);
-            SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-
-            StretchScratchDirs = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            StretchScratchDiag = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            StretchScratchUpper = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            StretchScratchRhs = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            BendScratchLower = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            BendScratchDiag = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            BendScratchUpper = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            BendScratchRhs = new NativeArray<double3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            BendScratchRefRotations = new NativeArray<quaternion>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-            BendScratchDeltaThetas = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-
-            for (int j = 0; j < SegmentsPerRod; j++)
+            catch
             {
-                BendScratchRefRotations[j] = quaternion.identity;
+                DisposeInternal();
+                throw;
             }
-
-            DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
-
-            IsCreated = true;
-
-            ApplyProfileParameters(profile);
-            ResetPose(TieFrame.Identity);
         }
 
         public int GetNodeIndex(int rodIndex, int localNodeIndex)
@@ -425,6 +461,7 @@ namespace Babinski.Physics.Data
 
             ClearLagrangeMultipliers();
             ClearGrabPinSlipFlags();
+            LastFinalViolationsBuffer[0] = default;
         }
 
         /// <summary>
@@ -491,6 +528,11 @@ namespace Babinski.Physics.Data
                 return;
             }
 
+            DisposeInternal();
+        }
+
+        private void DisposeInternal()
+        {
             if (Positions.IsCreated) Positions.Dispose();
             if (PrevPositions.IsCreated) PrevPositions.Dispose();
             if (Velocities.IsCreated) Velocities.Dispose();
@@ -498,6 +540,7 @@ namespace Babinski.Physics.Data
             if (CollisionRadii.IsCreated) CollisionRadii.Dispose();
             if (Step45SplitImpulseBeforePositions.IsCreated) Step45SplitImpulseBeforePositions.Dispose();
             if (StrictDistancePositionDeltas.IsCreated) StrictDistancePositionDeltas.Dispose();
+            if (LastFinalViolationsBuffer.IsCreated) LastFinalViolationsBuffer.Dispose();
 
             if (Orientations.IsCreated) Orientations.Dispose();
             if (PrevOrientations.IsCreated) PrevOrientations.Dispose();
@@ -535,6 +578,7 @@ namespace Babinski.Physics.Data
             if (BendScratchDeltaThetas.IsCreated) BendScratchDeltaThetas.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
+            if (WorkingRodRootOffsets.IsCreated) WorkingRodRootOffsets.Dispose();
 
             IsCreated = false;
         }
