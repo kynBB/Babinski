@@ -98,10 +98,13 @@ namespace Babinski.Physics.Tests
             float dt = config.FixedSubstepDt;
 
             // ダミーの首＋肩 Smooth-Min SDF（緩傾斜 10° < 24.2° なので静止摩擦で肩の上に留まる）
-            BodySdfRigPair gentleShoulder = CreateTiltedNeckShoulderRig(tiltDegrees: 10.0f);
-            BodySdfRigPair steepShoulder = CreateTiltedNeckShoulderRig(tiltDegrees: 42.0f);
+            // 本テスト専用ヘルパー CreateShoulderRidgeRig を使用して他テストへの影響範囲を完全分離する
+            BodySdfRigPair gentleShoulder = CreateShoulderRidgeRig(tiltDegrees: 10.0f);
+            BodySdfRigPair steepShoulder = CreateShoulderRidgeRig(tiltDegrees: 42.0f);
 
-            TieFrame tie = new TieFrame(new float3(-0.10f, 1.43f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
+            // 肩の稜線（+Z 前方）に沿って毛束を載せる配置とすることで、傾斜方向（+X）への横滑りが
+            // 非伸縮拘束の張り切りで塞がれず、静止摩擦（10° 保持 vs mu=0 滑落 vs 42° 滑落）を純粋分離検証する
+            TieFrame tie = new TieFrame(new float3(0.03f, 1.415f, -0.04f), quaternion.identity);
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
             // 1. 緩傾斜の肩へ自然落下させ、貫通ゼロかつ肩上に留まることを確認
@@ -169,9 +172,10 @@ namespace Babinski.Physics.Tests
             SolverConfig config = SolverConfig.Default;
             float dt = config.FixedSubstepDt;
 
-            // 水平テーブル状の広い楕円球 SDF の上に自由垂下ロッドを載せる
+            // 移動量 0.08 m に対して表面傾斜が実質ゼロ（< 0.2°）となる広い水平テーブル状 SDF の上に載せ、
+            // 摩擦ゼロ対照が曲率斜面で滑らない純粋な横摩擦テストにする
             float3 baseCenter = new float3(0.08f, 1.24f, 0.0f);
-            float3 radii = new float3(0.25f, 0.06f, 0.25f);
+            float3 radii = new float3(0.60f, 0.06f, 1.50f);
             TieFrame tie = new TieFrame(new float3(0.0f, 1.38f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
@@ -308,20 +312,37 @@ namespace Babinski.Physics.Tests
             // 重力下で一度静定させる
             solver.StepSubsteps((int)math.round(0.6f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
 
-            // 1. 届く範囲へ優しく引っ張る -> 保持限界（1.5 N）未満なので掴み続け、ターゲット付近へ追従
+            // 1. 届く範囲へ滑らかに（0.4 s かけて）優しく引っ張る -> 初撃のワープ張力ショックを起こさず保持限界（1.5 N）未満で追従
+            //    契約突合（Issue #54 / Stage2Constraints.ProjectGrabPins）:
+            //    XPBD 掴みピン張力は F = |λ| / dt^2 = dist / (w * dt^2 + compliance) で評価されるため、
+            //    1 サブステップで遠方へ瞬間ワープさせると F >> MaxTensionNewtons となって即すり抜けるのが既知の安全仕様である
+            //    （実運転では Stage2RayPicker.StepGrabAnchor の速度クランプ＋InterpolateTarget 補間で連続追従させる。
+            //    瞬間ワープ時の過張力スリップ＆上限クランプ仕様自体は専用テスト Stage2GrabPin_InstantTeleportBeyondTensionThreshold_SlipsAndClampsTensionByDesign で直接検証）。
+            float3 tipStart = solver.State.Positions[tipIdx];
             float3 gentleTarget = tie.Position + new float3(0.18f, -0.22f, 0.20f);
-            Stage2Input gentleGrab = Stage2Input.Empty;
-            gentleGrab.SetGrabPin(0, new GrabPinInput
-            {
-                RodIndex = 0,
-                NodeIndex = tipNode,
-                TargetWorldPos = gentleTarget,
-                Compliance = 5.0e-3f,
-                MaxTensionNewtons = 1.5f,
-                Active = true
-            });
+            int gentleSteps = (int)math.round(0.4f / dt);
+            float3 prevTarget = tipStart;
 
-            solver.StepSubsteps((int)math.round(0.4f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, gentleGrab);
+            for (int k = 1; k <= gentleSteps; k++)
+            {
+                float frac = (float)k / gentleSteps;
+                float3 currTarget = math.lerp(tipStart, gentleTarget, frac);
+                Stage2Input gentleGrab = Stage2Input.Empty;
+                gentleGrab.SetGrabPin(0, new GrabPinInput
+                {
+                    RodIndex = 0,
+                    NodeIndex = tipNode,
+                    PrevTargetWorldPos = prevTarget,
+                    TargetWorldPos = currTarget,
+                    InterpolateTarget = true,
+                    Compliance = 5.0e-3f,
+                    MaxTensionNewtons = 1.5f,
+                    Active = true
+                });
+
+                solver.StepSubsteps(1, dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, gentleGrab);
+                prevTarget = currTarget;
+            }
 
             Assert.AreEqual(0, solver.State.GrabPinSlipped[0], "Gentle grab within reach must not slip.");
             Assert.Greater(solver.State.GrabPinTensionsNewtons[0], 0.0f);
@@ -357,6 +378,72 @@ namespace Babinski.Physics.Tests
             // 4. Active=false に戻すとすり抜けフラグがクリアされ、再掴み可能になる
             solver.StepSubsteps(1, dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
             Assert.AreEqual(0, solver.State.GrabPinSlipped[0]);
+        }
+
+        [Test]
+        public void Stage2GrabPin_InstantTeleportBeyondTensionThreshold_SlipsAndClampsTensionByDesign()
+        {
+            // Issue #54 (PR #52 §7 Minor 2) 契約検証:
+            // 単一サブステップの XPBD 掴み張力式 F = dist / (w * dt^2 + compliance) に従い、
+            // 理論破断距離 distThreshold = MaxTensionNewtons * (w * dt^2 + compliance) 未満では保持し、
+            // 瞬間ワープ入力（dist > distThreshold）では既知仕様どおり即すり抜けかつ張力・変位を MaxTensionNewtons で安全クランプすること。
+            HairProfile profile = PhysicsKpiMeasurer.CreateSingleRepresentativeRodProfile(HairProfile.Default);
+            SolverConfig config = SolverConfig.Default;
+            float dt = config.FixedSubstepDt;
+            float dtSq = dt * dt;
+
+            using var state = new PonytailState(profile, Allocator.Temp);
+            int tipNode = profile.SegmentsPerRod;
+            int tipIdx = state.GetNodeIndex(0, tipNode);
+            float w = state.InvMasses[tipIdx];
+            Assert.Greater(w, 0.0f);
+
+            const float compliance = 5.0e-3f;
+            const float maxTension = 1.5f;
+            float distThreshold = maxTension * (w * dtSq + compliance);
+            Assert.Greater(distThreshold, 0.005f);
+
+            // 1. 理論破断距離の 0.5 倍（単一ステップで 0.75 N）-> すり抜けずに保持されること
+            float3 posBeforeHold = state.Positions[tipIdx];
+            Stage2Input belowThreshold = Stage2Input.Empty;
+            belowThreshold.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = posBeforeHold + new float3(distThreshold * 0.5f, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, belowThreshold);
+            Stage2Constraints.ProjectGrabPins(state, belowThreshold, dt);
+
+            Assert.AreEqual(0, state.GrabPinSlipped[0], "Single-step pull below distThreshold must remain held.");
+            Assert.AreEqual(maxTension * 0.5f, state.GrabPinTensionsNewtons[0], 1e-4f);
+
+            // 2. 理論破断距離の 2.0 倍の瞬間ワープ（理論張力 3.0 N > 1.5 N）-> 設計どおり即すり抜け＋張力・変位クランプ
+            float3 posBeforeTeleport = state.Positions[tipIdx];
+            Stage2Input instantTeleport = Stage2Input.Empty;
+            instantTeleport.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = posBeforeTeleport + new float3(distThreshold * 2.0f, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, instantTeleport);
+            Stage2Constraints.ProjectGrabPins(state, instantTeleport, dt);
+
+            float maxClampedDisplacement = w * maxTension * dtSq;
+            float actualDisplacement = math.distance(state.Positions[tipIdx], posBeforeTeleport);
+
+            Assert.AreEqual(1, state.GrabPinSlipped[0], "Instant teleport beyond distThreshold must slip immediately by XPBD tension contract.");
+            Assert.AreEqual(maxTension, state.GrabPinTensionsNewtons[0], 1e-4f, "Instant teleport slip must clamp recorded tension to MaxTensionNewtons.");
+            Assert.AreEqual(maxClampedDisplacement, actualDisplacement, 1e-5f, "Instant teleport slip must clamp position impulse to w * MaxTensionNewtons * dt^2.");
         }
 
         [Test]
@@ -568,9 +655,17 @@ namespace Babinski.Physics.Tests
             singleRod.TipRadiusMeters = 0.01f;
 
             using var directState = new PonytailState(singleRod, Allocator.Temp);
+            int node0 = directState.GetNodeIndex(0, 0);
             int node1 = directState.GetNodeIndex(0, 1);
+            int node2 = directState.GetNodeIndex(0, 2);
+            // 隣接ノード node0/node2 を球の上方遠方へ配置して線分が球中心を串刺しにしないようにし、
+            // node1 単体の +Y 押し出し (pen = 0.002 m) と +Z 動摩擦ドラッグを純粋に検証する
+            directState.Positions[node0] = new float3(-0.20f, 1.20f, 0.0f);
+            directState.PrevPositions[node0] = directState.Positions[node0];
             directState.Positions[node1] = new float3(0.0f, 1.058f, 0.0f);
             directState.PrevPositions[node1] = new float3(0.0f, 1.058f, 0.0f);
+            directState.Positions[node2] = new float3(0.20f, 1.20f, 0.0f);
+            directState.PrevPositions[node2] = directState.Positions[node2];
 
             Stage2Input directSphere = Stage2Input.Empty;
             directSphere.SetDynamicSphere(0, new DynamicSphereInput
@@ -781,14 +876,14 @@ namespace Babinski.Physics.Tests
                 $"Dynamic friction drop to mu_d=0.30 must slide farther than mu_d=0.45 (mu_d=0.30: {slideAt29Deg:F4}m vs mu_d=0.45: {slideAt29DegHighDynamic:F4}m).");
         }
 
-        private static BodySdfRigPair CreateTiltedNeckShoulderRig(float tiltDegrees)
+        private static BodySdfRigPair CreateShoulderRidgeRig(float tiltDegrees)
         {
             BodySdfRigPair rig = BodySdfRigPair.Empty;
             rig.SmoothMinK = 0.03f;
 
             // 首カプセル（左側 x = -0.14）
             SdfPrimitivePose neckPose = new SdfPrimitivePose(
-                new float3(-0.14f, 1.44f, 0.0f),
+                new float3(-0.14f, 1.44f, 0.06f),
                 quaternion.identity,
                 new float3(0.05f, 0.08f, 0.0f));
 
@@ -799,11 +894,11 @@ namespace Babinski.Physics.Tests
                 Curr = neckPose
             });
 
-            // 広い肩楕円球（Z 軸まわりに -tiltDegrees 回転 → +X 方向へ下り傾斜）
+            // 前後方向（+Z）に長く、Z 軸まわりに -tiltDegrees 回転して +X 方向へ下り傾斜する肩楕円球
             SdfPrimitivePose shoulderPose = new SdfPrimitivePose(
-                new float3(0.02f, 1.32f, 0.0f),
+                new float3(0.02f, 1.32f, 0.08f),
                 quaternion.RotateZ(math.radians(-tiltDegrees)),
-                new float3(0.16f, 0.06f, 0.16f));
+                new float3(0.16f, 0.06f, 0.28f));
 
             rig.SetPrimitive(1, new BodySdfPrimitivePair
             {
@@ -965,21 +1060,34 @@ namespace Babinski.Physics.Tests
             out float maxPenetration)
         {
             float dt = config.FixedSubstepDt;
-            TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            // TieFrame を +X 向きにして毛束を z = 0 対称面（X-Y 平面）へ垂らし、下側の支持球（法線 +Y）上へ
+            // 重力垂直抗力で載せた状態で純粋な +Z 接線掃引のみを行う（+X 押込の混入を完全排除）
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.RotateY(math.radians(90.0f)));
             TieFramePair stationaryTie = TieFramePair.Stationary(tie);
 
+            const float sphereRadius = 0.30f;
+            float3 startCenter = new float3(0.10f, 1.42f - sphereRadius, 0.0f);
+            float3 endCenter = startCenter + new float3(0.0f, 0.0f, 0.08f);
+
             using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
-            solver.StepSubsteps((int)math.round(0.4f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+
+            // 1. 摩擦あり／なし対照が厳密に同一の着地姿勢から開始するよう、静止支持球（mu=0）上で 0.6 s 静定させる
+            Stage2Input settleSphere = Stage2Input.Empty;
+            settleSphere.SetDynamicSphere(0, new DynamicSphereInput
+            {
+                PrevCenter = startCenter,
+                CurrCenter = startCenter,
+                Radius = sphereRadius,
+                Friction = 0.0f,
+                Active = true
+            });
+            solver.StepSubsteps((int)math.round(0.6f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, settleSphere);
 
             int midNode = profile.SegmentsPerRod / 2;
             float3 bundleBefore = ComputeBundleCentroid(solver.State, midNode);
 
-            const float sphereRadius = 0.045f;
-            float contactOffsetX = sphereRadius + 0.006f;
-            float3 startCenter = bundleBefore + new float3(-contactOffsetX, 0.0f, 0.0f);
-            float3 endCenter = bundleBefore + new float3(-contactOffsetX, 0.0f, 0.06f);
-
-            int sweepSteps = (int)math.round(0.20f / dt);
+            // 2. 支持球を純粋に +Z 方向のみへ 0.08 m（0.25 s）掃引し、接線摩擦ドラッグと全サブステップ貫通量を計測する
+            int sweepSteps = (int)math.round(0.25f / dt);
             float3 prevCenter = startCenter;
             maxPenetration = 0.0f;
 

@@ -97,8 +97,8 @@ namespace Babinski.Physics.Tests
             using var solver = new PonytailSolver(profile, config, tie, Allocator.Temp);
             const float frameDt = 1.0f / 60.0f;
 
-            // 重力下で静定
-            for (int f = 0; f < 30; f++)
+            // 重力下で十分静定（1.5 s）させてから摘み持ち上げを開始し、落下途中の初撃過張力による誤スリップを防ぐ
+            for (int f = 0; f < 90; f++)
             {
                 solver.StepFrame(frameDt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
             }
@@ -117,14 +117,15 @@ namespace Babinski.Physics.Tests
             Assert.GreaterOrEqual(cluster.Count, 2);
 
             float initialY = cluster.AnchorWorldPos.y;
-            float3 gentleLiftGoal = tie.Position + new float3(0.14f, -0.14f, 0.14f);
+            // initialY (~1.29 m) より +11 cm 高い y = 1.40 m へ、保持限界（1.5 N）内で滑らかに持ち上げる
+            float3 gentleLiftGoal = tie.Position + new float3(0.14f, -0.10f, 0.14f);
             float maxLengthError = 0.0f;
 
-            // 1. 届く範囲へ滑らかに持ち上げる -> 全スロット保持したまま持ち上がり、1 本もすり抜けない
-            for (int f = 0; f < 28; f++)
+            // 1. 届く範囲へ滑らかに（0.7 m/s）持ち上げる -> 全スロット保持したまま持ち上がり、1 本もすり抜けない
+            for (int f = 0; f < 40; f++)
             {
                 cluster.PrevAnchorWorldPos = cluster.AnchorWorldPos;
-                cluster.AnchorWorldPos = Stage2RayPicker.StepGrabAnchor(cluster.AnchorWorldPos, gentleLiftGoal, frameDt, maxSpeedMetersPerSec: 3.5f);
+                cluster.AnchorWorldPos = Stage2RayPicker.StepGrabAnchor(cluster.AnchorWorldPos, gentleLiftGoal, frameDt, maxSpeedMetersPerSec: 0.7f);
 
                 Stage2Input stage2 = Stage2Input.Empty;
                 cluster.WriteToStage2Input(ref stage2, compliance: 0.003f, maxTensionNewtons: 1.5f, active: true);
@@ -199,8 +200,8 @@ namespace Babinski.Physics.Tests
             using var solver = new PonytailSolver(hairProfile, solverConfig, tie, Allocator.Temp);
             const float frameDt = 1.0f / 60.0f;
 
-            // 1. 重力下で背中側（-Z）へ自然垂下させる
-            for (int f = 0; f < 35; f++)
+            // 1. 重力下で背中側（-Z）へ十分静定（3.0 s）させてから固定軌跡の指掃引を開始する
+            for (int f = 0; f < 180; f++)
             {
                 solver.StepFrame(frameDt, stationaryTie, bodyRig, WindField.Calm, Stage2Input.Empty);
             }
@@ -208,11 +209,15 @@ namespace Babinski.Physics.Tests
             int lowerMidNode = (hairProfile.SegmentsPerRod * 2) / 3;
             float3 centroidBefore = ComputeNodeCentroid(solver.State, lowerMidNode);
 
-            // 2. 指プリセット球体（r=2.2cm）で毛束中腹を -X から +X へ横切り、実際に進行方向（+X）へ押し分けられることを検証
+            // 2. 指プリセット球体（r=2.2cm）を毛束外表面の -X 側 5mm 外側から固定 Y-Z 座標上で +X 側へ掃引し、
+            //    初期スポーン貫通の速度キックやフィードバック追従なしで毛束を進行方向（+X）へ押し分けられることを検証する
             DynamicSphereMotionConfig fingerCfg = DynamicSphereMotionConfig.Finger;
             DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
-            float3 fingerStart = centroidBefore + new float3(-0.055f, 0.0f, 0.0f);
-            float3 fingerEnd = centroidBefore + new float3(0.035f, 0.0f, 0.0f);
+            float fingerStartX = math.min(
+                centroidBefore.x - 0.055f,
+                ComputeClearLeftSpawnX(solver.State, centroidBefore.y, centroidBefore.z, fingerCfg.RadiusMeters, clearanceMeters: 0.005f));
+            float3 fingerStart = new float3(fingerStartX, centroidBefore.y, centroidBefore.z);
+            float3 fingerEnd = centroidBefore + new float3(0.030f, 0.0f, 0.0f);
             DynamicSphereDriver.Begin(ref sphereState, fingerStart, fingerCfg, bodyRig);
 
             float maxBodyPenetration = 0.0f;
@@ -244,20 +249,26 @@ namespace Babinski.Physics.Tests
                 centroidBefore.x + 0.015f,
                 $"Finger sweep should displace hair nodes along +X travel direction (beforeX={centroidBefore.x:F4}, afterFingerX={centroidAfterFinger.x:F4}).");
 
-            // 3. M2: 手のひら開始直前の重心（centroidBeforePalm）を基準に、手のひらプリセット球体（r=5.5cm）で
-            //        右肩越しにさらに横（+X）かつ前方（+Z）へ毛束を運べることを検証する
+            // 3. M2: 手のひら開始直前の重心（centroidBeforePalm）を基準に、手のひらプリセット球体（r=5.5cm）を
+            //        毛束外表面の -X 側 5mm 外側から開始して（初期スポーン貫通キックを防止）
+            //        lowerMidNode の到達圏内（0.28 m）に沿って右肩越しへ横（+X）かつ前方（+Z）へ毛束を運べることを検証する
             float3 centroidBeforePalm = centroidAfterFinger;
             DynamicSphereMotionConfig palmCfg = DynamicSphereMotionConfig.Palm;
-            float3 palmStart = centroidBeforePalm + new float3(-0.04f, 0.04f, -0.06f);
-            float3 palmMid = new float3(math.max(0.16f, centroidBeforePalm.x + 0.12f), centroidBeforePalm.y + 0.04f, centroidBeforePalm.z - 0.04f);
-            float3 palmFront = new float3(math.max(0.18f, centroidBeforePalm.x + 0.14f), centroidBeforePalm.y - 0.02f, 0.08f);
+            float palmStartY = centroidBeforePalm.y;
+            float palmStartZ = centroidBeforePalm.z - 0.025f;
+            float palmStartX = math.min(
+                centroidBeforePalm.x - 0.070f,
+                ComputeClearLeftSpawnX(solver.State, palmStartY, palmStartZ, palmCfg.RadiusMeters, clearanceMeters: 0.005f));
+            float3 palmStart = new float3(palmStartX, palmStartY, palmStartZ);
+            float3 palmMid = new float3(centroidBeforePalm.x + 0.045f, centroidBeforePalm.y + 0.02f, centroidBeforePalm.z + 0.005f);
+            float3 palmFront = new float3(centroidBeforePalm.x + 0.075f, centroidBeforePalm.y + 0.03f, centroidBeforePalm.z + 0.045f);
             float palmMaxStepAllowed = palmCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
 
             DynamicSphereDriver.Begin(ref sphereState, palmStart, palmCfg, bodyRig);
 
-            for (int f = 1; f <= 48; f++)
+            for (int f = 1; f <= 20; f++)
             {
-                float u = f / 48.0f;
+                float u = f / 20.0f;
                 float3 desired = u < 0.5f
                     ? math.lerp(palmStart, palmMid, u * 2.0f)
                     : math.lerp(palmMid, palmFront, (u - 0.5f) * 2.0f);
@@ -678,6 +689,63 @@ namespace Babinski.Physics.Tests
                 maxObservedMove,
                 maxStep * 0.5f,
                 $"DynamicSphereDriver must actually move toward extreme targets rather than staying stationary (maxObservedMove={maxObservedMove:F5}m, maxStep={maxStep:F5}m).");
+        }
+
+        private static float ComputeClearLeftSpawnX(
+            PonytailState state,
+            float sphereY,
+            float sphereZ,
+            float sphereRadius,
+            float clearanceMeters)
+        {
+            float clearance = math.max(0.0f, clearanceMeters);
+            float safeX = float.PositiveInfinity;
+
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int i = 1; i < state.NodesPerRod; i++)
+                {
+                    int idx = state.GetNodeIndex(r, i);
+                    float3 p = state.Positions[idx];
+                    float reach = sphereRadius + state.CollisionRadii[idx] + clearance;
+                    float dy = p.y - sphereY;
+                    float dz = p.z - sphereZ;
+                    float yzSq = dy * dy + dz * dz;
+                    float reachSq = reach * reach;
+                    if (yzSq < reachSq)
+                    {
+                        safeX = math.min(safeX, p.x - math.sqrt(reachSq - yzSq));
+                    }
+                }
+
+                for (int i = 0; i < state.SegmentsPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(r, i);
+                    int idxB = idxA + 1;
+                    float3 xA = state.Positions[idxA];
+                    float3 xB = state.Positions[idxB];
+                    float rA = state.CollisionRadii[idxA];
+                    float rB = state.CollisionRadii[idxB];
+
+                    for (int s = 1; s <= 3; s++)
+                    {
+                        float t = s * 0.25f;
+                        float3 p = math.lerp(xA, xB, t);
+                        float rad = math.lerp(rA, rB, t);
+                        float reach = sphereRadius + rad + clearance;
+                        float dy = p.y - sphereY;
+                        float dz = p.z - sphereZ;
+                        float yzSq = dy * dy + dz * dz;
+                        float reachSq = reach * reach;
+                        if (yzSq < reachSq)
+                        {
+                            safeX = math.min(safeX, p.x - math.sqrt(reachSq - yzSq));
+                        }
+                    }
+                }
+            }
+
+            return safeX;
         }
 
         private static float3 ComputeNodeCentroid(PonytailState state, int localNodeIndex)

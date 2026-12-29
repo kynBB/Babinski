@@ -1,5 +1,6 @@
 using System;
 using Babinski.Physics.Config;
+using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Babinski.Physics.Solver;
 using NUnit.Framework;
@@ -331,11 +332,17 @@ namespace Babinski.Physics.Tests
             HairProfile profile = HairProfile.Default;
             profile.RodCount = 3;
             profile.SegmentsPerRod = 7;
+            // 外力ゼロ＋ロッド間反発無効（半径 0）にすることで、制約違反ゼロの 1 サブステップ後に全 λ == 0 を厳密検証する
+            profile.RootRadiusMeters = 0.0f;
+            profile.MidRadiusMeters = 0.0f;
+            profile.TipRadiusMeters = 0.0f;
 
             int expectedNodes = profile.RodCount * (profile.SegmentsPerRod + 1);
             int expectedSegments = profile.RodCount * profile.SegmentsPerRod;
 
-            using var solver = new PonytailSolver(profile, SolverConfig.Default, TieFrame.Identity, Allocator.Temp);
+            SolverConfig zeroGravityConfig = SolverConfig.Default;
+            zeroGravityConfig.Gravity = float3.zero;
+            using var solver = new PonytailSolver(profile, zeroGravityConfig, TieFrame.Identity, Allocator.Temp);
             PonytailState state = solver.State;
 
             // 全 SoA 配列の個別長を検証
@@ -355,14 +362,58 @@ namespace Babinski.Physics.Tests
 
             Assert.AreEqual(expectedSegments, state.LambdaStretchShear.Length);
             Assert.AreEqual(expectedSegments, state.LambdaBendTwist.Length);
+            Assert.AreEqual(profile.RodCount, state.LambdaRootOrientation.Length);
             Assert.AreEqual(Stage2Input.MaxGrabPins, state.LambdaGrabPin.Length);
             Assert.AreEqual(profile.RodCount, state.DefaultRodRootOffsets.Length);
 
-            // 意図的に非ゼロ値を書き込み、各サブステップでゼロクリアされることを検証
+            // 1. ClearLagrangeMultipliers() 単体のゼロクリア検証
             for (int j = 0; j < expectedSegments; j++)
             {
                 state.LambdaStretchShear[j] = new float3(1.5f, -2.5f, 3.5f);
                 state.LambdaBendTwist[j] = new float3(-4.0f, 5.0f, -6.0f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                state.LambdaRootOrientation[r] = new float3(0.5f, -0.5f, 0.25f);
+            }
+
+            for (int p = 0; p < state.LambdaGrabPin.Length; p++)
+            {
+                state.LambdaGrabPin[p] = 7.25f + p;
+            }
+
+            state.ClearLagrangeMultipliers();
+            for (int j = 0; j < expectedSegments; j++)
+            {
+                AssertFloat3Close(float3.zero, state.LambdaStretchShear[j], 1e-7f);
+                AssertFloat3Close(float3.zero, state.LambdaBendTwist[j], 1e-7f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                AssertFloat3Close(float3.zero, state.LambdaRootOrientation[r], 1e-7f);
+            }
+
+            for (int p = 0; p < state.LambdaGrabPin.Length; p++)
+            {
+                Assert.AreEqual(0.0f, state.LambdaGrabPin[p], 1e-7f);
+            }
+
+            // 2. 再度非ゼロ値を書き込んでから無重力・無反発 StepSubsteps(1) を実行し、サブステップ開始時クリアを検証
+            //    契約突合（Issue #54 / PR #52 §7 Minor 3）:
+            //    全 4 種の制約射影はいずれも上書き代入ではなく加算累積（+= / lambda + dLambda）または未実行時保持のため、
+            //    平衡状態でもサブステップ冒頭の ClearLagrangeMultipliers() が欠落していれば旧非ゼロ λ が必ず残留する。
+            //    （加算方式である前提自体は直後の 3. で直接射影により自己証明する。）
+            for (int j = 0; j < expectedSegments; j++)
+            {
+                state.LambdaStretchShear[j] = new float3(1.5f, -2.5f, 3.5f);
+                state.LambdaBendTwist[j] = new float3(-4.0f, 5.0f, -6.0f);
+            }
+
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                state.LambdaRootOrientation[r] = new float3(0.5f, -0.5f, 0.25f);
             }
 
             for (int p = 0; p < state.LambdaGrabPin.Length; p++)
@@ -371,7 +422,7 @@ namespace Babinski.Physics.Tests
             }
 
             TieFramePair pair = TieFramePair.Stationary(TieFrame.Identity);
-            solver.StepSubsteps(1, SolverConfig.Default.FixedSubstepDt, pair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+            solver.StepSubsteps(1, zeroGravityConfig.FixedSubstepDt, pair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
 
             for (int j = 0; j < expectedSegments; j++)
             {
@@ -379,10 +430,41 @@ namespace Babinski.Physics.Tests
                 AssertFloat3Close(float3.zero, state.LambdaBendTwist[j], 1e-7f);
             }
 
+            for (int r = 0; r < profile.RodCount; r++)
+            {
+                AssertFloat3Close(float3.zero, state.LambdaRootOrientation[r], 1e-7f);
+            }
+
             for (int p = 0; p < state.LambdaGrabPin.Length; p++)
             {
                 Assert.AreEqual(0.0f, state.LambdaGrabPin[p], 1e-7f);
             }
+
+            // 3. 加算方式（未クリア検知力）の自己証明:
+            //    ClearLagrangeMultipliers() を呼ばずに平衡状態で各制約射影を直接実行すると、
+            //    上書きゼロ化されず旧非ゼロ λ が残留することを確認する（将来の回帰で検証が骨抜きになるのを防止）。
+            float dt = zeroGravityConfig.FixedSubstepDt;
+            state.LambdaStretchShear[0] = new float3(1.5f, -2.5f, 3.5f);
+            state.LambdaBendTwist[0] = new float3(-4.0f, 5.0f, -6.0f);
+            state.LambdaRootOrientation[0] = new float3(0.5f, -0.5f, 0.25f);
+            state.LambdaGrabPin[0] = 7.25f;
+
+            CosseratRodConstraints.ProjectStretchShearRootToTip(state, 0);
+            CosseratRodConstraints.ProjectBendTwistRootToTip(state, 0, dt, zeroGravityConfig.ConstraintDampingBeta);
+            CosseratRodConstraints.ProjectRootOrientation(
+                state,
+                0,
+                TieFrame.Identity.Rotation,
+                TieFrame.Identity.Rotation,
+                zeroGravityConfig.RootOrientationCompliance,
+                zeroGravityConfig.ConstraintDampingBeta,
+                dt);
+            Stage2Constraints.ProjectGrabPins(state, Stage2Input.Empty, dt);
+
+            Assert.Greater(math.length(state.LambdaStretchShear[0]), 0.1f, "Stretch-Shear must accumulate (+=) rather than overwrite lambda.");
+            Assert.Greater(math.length(state.LambdaBendTwist[0]), 0.01f, "Bend-Twist must accumulate (lambda + dLambda) rather than overwrite lambda.");
+            Assert.Greater(math.length(state.LambdaRootOrientation[0]), 0.1f, "RootOrientation must accumulate (lambda + dLambda) rather than overwrite lambda.");
+            Assert.AreEqual(7.25f, state.LambdaGrabPin[0], 1e-6f, "Empty GrabPin projection must not silently clear stale lambda without Prepare/Clear.");
         }
 
         [Test]
@@ -423,6 +505,16 @@ namespace Babinski.Physics.Tests
             SolverConfig sanitizedInfConfig = infGravityConfig.Sanitized();
             AssertFloat3Close(SolverConfig.Default.Gravity, sanitizedInfConfig.Gravity, 1e-6f);
             Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, sanitizedInfConfig.RootOrientationCompliance, 1e-9f);
+
+            SolverConfig negInfRootConfig = SolverConfig.Default;
+            negInfRootConfig.RootOrientationCompliance = float.NegativeInfinity;
+            SolverConfig sanitizedNegInfConfig = negInfRootConfig.Sanitized();
+            Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, sanitizedNegInfConfig.RootOrientationCompliance, 1e-9f);
+
+            SolverConfig freePivotConfig = SolverConfig.Default;
+            freePivotConfig.RootOrientationCompliance = float.PositiveInfinity;
+            SolverConfig sanitizedFreePivotConfig = freePivotConfig.Sanitized();
+            Assert.IsTrue(float.IsPositiveInfinity(sanitizedFreePivotConfig.RootOrientationCompliance));
         }
 
         [Test]

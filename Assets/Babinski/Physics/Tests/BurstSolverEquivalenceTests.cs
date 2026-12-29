@@ -40,6 +40,14 @@ namespace Babinski.Physics.Tests
                 solver.StepFrame(1.0f / 60.0f, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
             Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
             Assert.AreEqual(16, solver.LastSubstepCount);
+
+            // Allocator.TempJob も Job 安全な Persistent へ昇格され、複数フレーム寿命で問題なく動作することを確認
+            using var tempJobSolver = new PonytailSolver(profile, SolverConfig.Default, tie, Allocator.TempJob);
+            Assert.AreEqual(SolverExecutionMode.BurstJob, tempJobSolver.ExecutionMode);
+            Assert.DoesNotThrow(() =>
+                tempJobSolver.StepFrame(1.0f / 60.0f, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(tempJobSolver.State));
+            Assert.AreEqual(16, tempJobSolver.LastSubstepCount);
         }
 
         [Test]
@@ -91,41 +99,50 @@ namespace Babinski.Physics.Tests
 
             // Allocator.Temp のカスタム根元オフセットでも BurstJob が例外なく動作し Managed と一致することを検証
             var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
-            for (int r = 0; r < profile.RodCount; r++)
+            try
             {
-                float angle = (r / (float)profile.RodCount) * (2.0f * math.PI);
-                float rad = 0.004f + 0.006f * ((r % 3) / 2.0f);
-                customOffsets[r] = new float3(math.cos(angle) * rad, math.sin(angle) * rad, 0.0f);
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    float angle = (r / (float)profile.RodCount) * (2.0f * math.PI);
+                    float rad = 0.004f + 0.006f * ((r % 3) / 2.0f);
+                    customOffsets[r] = new float3(math.cos(angle) * rad, math.sin(angle) * rad, 0.0f);
+                }
+
+                using var managedSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+                using var burstSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
+                managedSolver.Reset(initialTie, customOffsets);
+                burstSolver.Reset(initialTie, customOffsets);
+
+                const float frameDt = 1.0f / 60.0f;
+                HumanoidBonePoseSnapshot prevPose = restPose;
+                TieFrame prevTie = initialTie;
+
+                for (int f = 1; f <= 45; f++)
+                {
+                    float simTime = f * frameDt;
+                    HumanoidMotionPoseDelta delta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.SuddenTurn90, simTime);
+                    HumanoidBonePoseSnapshot currPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, delta);
+                    TieFrame currTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(currPose, fit, 22.0f);
+
+                    TieFramePair tiePair = new TieFramePair(prevTie, currTie, customOffsets);
+                    BodySdfRigPair sdfPair = BodySdfBoneRigBuilder.BuildRigPair(prevPose, currPose, fit);
+
+                    managedSolver.StepFrame(frameDt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
+                    burstSolver.StepFrame(frameDt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
+
+                    prevPose = currPose;
+                    prevTie = currTie;
+                }
+
+                AssertStatesEquivalent(managedSolver, burstSolver, "16RodBundleSudden90TurnWithBodySdf");
             }
-
-            using var managedSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
-            using var burstSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
-            managedSolver.Reset(initialTie, customOffsets);
-            burstSolver.Reset(initialTie, customOffsets);
-
-            const float frameDt = 1.0f / 60.0f;
-            HumanoidBonePoseSnapshot prevPose = restPose;
-            TieFrame prevTie = initialTie;
-
-            for (int f = 1; f <= 45; f++)
+            finally
             {
-                float simTime = f * frameDt;
-                HumanoidMotionPoseDelta delta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.SuddenTurn90, simTime);
-                HumanoidBonePoseSnapshot currPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, delta);
-                TieFrame currTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(currPose, fit, 22.0f);
-
-                TieFramePair tiePair = new TieFramePair(prevTie, currTie, customOffsets);
-                BodySdfRigPair sdfPair = BodySdfBoneRigBuilder.BuildRigPair(prevPose, currPose, fit);
-
-                managedSolver.StepFrame(frameDt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
-                burstSolver.StepFrame(frameDt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
-
-                prevPose = currPose;
-                prevTie = currTie;
+                if (customOffsets.IsCreated)
+                {
+                    customOffsets.Dispose();
+                }
             }
-
-            AssertStatesEquivalent(managedSolver, burstSolver, "16RodBundleSudden90TurnWithBodySdf");
-            customOffsets.Dispose();
         }
 
         [Test]
@@ -151,8 +168,8 @@ namespace Babinski.Physics.Tests
 
             const float frameDt = 1.0f / 60.0f;
 
-            // 1. 初期静定
-            for (int f = 0; f < 24; f++)
+            // 1. 初期静定（0.8 s = 48 フレーム: PR #51/#57 物理下で6本束がクラスタ半径内へ落ち着くまで並走）
+            for (int f = 0; f < 48; f++)
             {
                 managedSolver.StepFrame(frameDt, stationary, bodyRig, WindField.Calm, Stage2Input.Empty);
                 burstSolver.StepFrame(frameDt, stationary, bodyRig, WindField.Calm, Stage2Input.Empty);

@@ -6,12 +6,89 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Data
 {
     /// <summary>
+    /// ボディ SDF 接触摩擦スロットの接触経路種別。
+    /// </summary>
+    public enum BodyContactKind : byte
+    {
+        None = 0,
+        Node = 1,
+        Midpoint = 2
+    }
+
+    /// <summary>
+    /// 1粒子が同一サブステップ内で接触する個別のボディ SDF 接触面（プリミティブ＋接触経路＋法線）ごとの
+    /// 累積垂直押し出し量および既適用クーロン摩擦補正ベクトル（Zero-GC / Burst 互換固定スロット要素）。
+    /// </summary>
+    public struct BodyContactFrictionSlot
+    {
+        /// <summary>支配的 SDF プリミティブ ID（未使用スロットは -1）。</summary>
+        public int PrimitiveIndex;
+
+        /// <summary>中点接触時のローカルセグメント番号（粒子単体接触では -1）。</summary>
+        public int SubKey;
+
+        /// <summary>接触経路種別（Node / Midpoint）。</summary>
+        public BodyContactKind ContactKind;
+
+        /// <summary>現在の Project パス内で接触が維持・更新されたか（消滅解放の判定用）。</summary>
+        public byte ActiveInCurrentPass;
+
+        /// <summary>この接触面に対するサブステップ内累積垂直押し出し量 [m]。</summary>
+        public float AccumulatedPushout;
+
+        /// <summary>この接触面が粒子位置へ既適用した累積接線摩擦補正ベクトル [m]。</summary>
+        public float3 AccumulatedFrictionApplied;
+
+        /// <summary>保存時に正規化済みの接触外向き単位法線。</summary>
+        public float3 Normal;
+
+        /// <summary>接触点におけるボディ表面のサブステップ変位 [m]。</summary>
+        public float3 BodyDisplacement;
+
+        public static BodyContactFrictionSlot Empty => new BodyContactFrictionSlot
+        {
+            PrimitiveIndex = -1,
+            SubKey = -1,
+            ContactKind = BodyContactKind.None,
+            ActiveInCurrentPass = 0,
+            AccumulatedPushout = 0.0f,
+            AccumulatedFrictionApplied = float3.zero,
+            Normal = float3.zero,
+            BodyDisplacement = float3.zero
+        };
+    }
+
+    /// <summary>
+    /// FinalConstraintViolations の完全 blittable 表現（NativeArray / Burst IJob 受け渡し用）。
+    /// </summary>
+    public struct FinalConstraintViolationsNative
+    {
+        public float MaxRodTotalLengthRelError;
+        public float MaxSegmentLengthRelError;
+        public float MaxBodySdfNodePenetration;
+        public float MaxBodySdfMidpointPenetration;
+        public float MaxDynamicSpherePenetration;
+        public float MaxRepulsionOverlapRatio;
+        public byte HasLengthViolation;
+        public byte HasBodySdfViolation;
+        public byte HasDynamicSphereViolation;
+        public byte HasRepulsionViolation;
+
+        public bool AllSatisfied =>
+            HasLengthViolation == 0 &&
+            HasBodySdfViolation == 0 &&
+            HasDynamicSphereViolation == 0 &&
+            HasRepulsionViolation == 0;
+    }
+
+    /// <summary>
     /// Burst / Zero-GC 前提の SoA（Structure of Arrays）シミュレーション状態コンテナ。
     /// Allocator.Persistent で一度だけ確保し、再利用・明示 Dispose を行う。
     /// </summary>
     public sealed class PonytailState : IDisposable
     {
         public const int SpatialHashBucketCount = 1024;
+        public const int MaxBodyContactSlotsPerNode = 4;
 
         private const float StiffnessZeroThreshold = 1.0e-12f;
         private const float MinInertia = 1.0e-10f;
@@ -41,6 +118,12 @@ namespace Babinski.Physics.Data
         public NativeArray<float> InvMasses;
         public NativeArray<float> CollisionRadii;
 
+        // Step 4.5 厳格非伸縮ポリッシュ／ロッド間反発共存用 Split-Impulse スクラッチ／観測バッファ（長さ: TotalNodeCount）
+        public NativeArray<float3> Step45SplitImpulseBeforePositions;
+        public NativeArray<float3> StrictDistancePositionDeltas;
+        // Burst IJob からサブステップ終了時の残存制約違反状態を受け取るための blittable 1要素バッファ
+        public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
+
         // セグメント配列（長さ: TotalSegmentCount）
         public NativeArray<quaternion> Orientations;
         public NativeArray<quaternion> PrevOrientations;
@@ -56,6 +139,11 @@ namespace Babinski.Physics.Data
         public NativeArray<float3> LambdaRootOrientation;
         public NativeArray<float> LambdaGrabPin;
 
+        // ボディ SDF サブステップ内接触面別累積垂直押し出し・摩擦補正履歴
+        // （長さ: TotalNodeCount * MaxBodyContactSlotsPerNode および TotalNodeCount、毎サブステップ 0 クリア）
+        public NativeArray<BodyContactFrictionSlot> BodyContactSlots;
+        public NativeArray<int> BodyContactSlotCounts;
+
         // Stage 2 掴みピン監視テレメトリ（長さ: Stage2Input.MaxGrabPins）
         public NativeArray<float> GrabPinTensionsNewtons;
         public NativeArray<byte> GrabPinSlipped;
@@ -64,6 +152,22 @@ namespace Babinski.Physics.Data
         public NativeArray<int> SpatialHashHeads;
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
+        public NativeArray<int> SpatialHashContactCounts;
+
+        /// <summary>
+        /// 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック対称 SPD Thomas 法）用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）。
+        /// 単一スレッドのロッド逐次ループ共有バッファのため、将来ロッド並列 Job 化する際はロッド別／Job ローカルへ分離すること。
+        /// </summary>
+        public NativeArray<float3> StretchScratchDirs;
+        public NativeArray<double> StretchScratchDiag;
+        public NativeArray<double> StretchScratchUpper;
+        public NativeArray<double> StretchScratchRhs;
+        public NativeArray<double3x3> BendScratchLower;
+        public NativeArray<double3x3> BendScratchDiag;
+        public NativeArray<double3x3> BendScratchUpper;
+        public NativeArray<double3> BendScratchRhs;
+        public NativeArray<quaternion> BendScratchRefRotations;
+        public NativeArray<float3> BendScratchDeltaThetas;
 
         // 結び目ローカルの既定根元オフセット配列および Burst IJob 渡し用作業コピー（長さ: RodCount）
         public NativeArray<float3> DefaultRodRootOffsets;
@@ -79,39 +183,78 @@ namespace Babinski.Physics.Data
             TotalNodeCount = RodCount * NodesPerRod;
             TotalSegmentCount = RodCount * SegmentsPerRod;
 
-            Positions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            PrevPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            Velocities = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            InvMasses = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            CollisionRadii = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+            try
+            {
+                Positions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                PrevPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                Velocities = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                InvMasses = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                CollisionRadii = new NativeArray<float>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                Step45SplitImpulseBeforePositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                StrictDistancePositionDeltas = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                LastFinalViolationsBuffer = new NativeArray<FinalConstraintViolationsNative>(1, allocator, NativeArrayOptions.ClearMemory);
 
-            Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            AngularVelocities = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            RestDarboux = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            InvInertias = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            BendCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            TwistCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                AngularVelocities = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                RestDarboux = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                InvInertias = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                TwistCompliances = new NativeArray<float>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
 
-            LambdaStretchShear = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            LambdaBendTwist = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
-            LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
-            LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+                LambdaStretchShear = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                LambdaBendTwist = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                LambdaRootOrientation = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+                LambdaGrabPin = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
-            GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
-            GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+                BodyContactSlots = new NativeArray<BodyContactFrictionSlot>(
+                    TotalNodeCount * MaxBodyContactSlotsPerNode,
+                    allocator,
+                    NativeArrayOptions.ClearMemory);
+                BodyContactSlotCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
 
-            SpatialHashHeads = new NativeArray<int>(SpatialHashBucketCount, allocator, NativeArrayOptions.ClearMemory);
-            SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
-            SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                for (int i = 0; i < BodyContactSlots.Length; i++)
+                {
+                    BodyContactSlots[i] = BodyContactFrictionSlot.Empty;
+                }
 
-            DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
-            WorkingRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+                GrabPinTensionsNewtons = new NativeArray<float>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
+                GrabPinSlipped = new NativeArray<byte>(Stage2Input.MaxGrabPins, allocator, NativeArrayOptions.ClearMemory);
 
-            IsCreated = true;
+                SpatialHashHeads = new NativeArray<int>(SpatialHashBucketCount, allocator, NativeArrayOptions.ClearMemory);
+                SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
 
-            ApplyProfileParameters(profile);
-            ResetPose(TieFrame.Identity);
+                StretchScratchDirs = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchDiag = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchUpper = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchRhs = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchLower = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchDiag = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchUpper = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchRhs = new NativeArray<double3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchRefRotations = new NativeArray<quaternion>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchDeltaThetas = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+
+                for (int j = 0; j < SegmentsPerRod; j++)
+                {
+                    BendScratchRefRotations[j] = quaternion.identity;
+                }
+
+                DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+                WorkingRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+
+                IsCreated = true;
+
+                ApplyProfileParameters(profile);
+                ResetPose(TieFrame.Identity);
+            }
+            catch
+            {
+                DisposeInternal();
+                throw;
+            }
         }
 
         public int GetNodeIndex(int rodIndex, int localNodeIndex)
@@ -122,6 +265,43 @@ namespace Babinski.Physics.Data
         public int GetSegmentIndex(int rodIndex, int localSegmentIndex)
         {
             return rodIndex * SegmentsPerRod + localSegmentIndex;
+        }
+
+        public int GetBodyContactSlotIndex(int nodeIdx, int slotOffset)
+        {
+            return nodeIdx * MaxBodyContactSlotsPerNode + slotOffset;
+        }
+
+        /// <summary>
+        /// 指定ノードが現在のサブステップ内で保持している全アクティブ接触スロットの累積押し出し量合計を返す。
+        /// </summary>
+        public float GetTotalBodyAccumulatedPushout(int nodeIdx)
+        {
+            int count = BodyContactSlotCounts[nodeIdx];
+            int baseIdx = nodeIdx * MaxBodyContactSlotsPerNode;
+            float sum = 0.0f;
+            for (int s = 0; s < count; s++)
+            {
+                sum += BodyContactSlots[baseIdx + s].AccumulatedPushout;
+            }
+
+            return sum;
+        }
+
+        /// <summary>
+        /// 指定ノードが現在のサブステップ内で保持している全アクティブ接触スロットの既適用摩擦補正ベクトル合計を返す。
+        /// </summary>
+        public float3 GetTotalBodyAccumulatedFriction(int nodeIdx)
+        {
+            int count = BodyContactSlotCounts[nodeIdx];
+            int baseIdx = nodeIdx * MaxBodyContactSlotsPerNode;
+            float3 sum = float3.zero;
+            for (int s = 0; s < count; s++)
+            {
+                sum += BodyContactSlots[baseIdx + s].AccumulatedFrictionApplied;
+            }
+
+            return sum;
         }
 
         /// <summary>
@@ -281,10 +461,11 @@ namespace Babinski.Physics.Data
 
             ClearLagrangeMultipliers();
             ClearGrabPinSlipFlags();
+            LastFinalViolationsBuffer[0] = default;
         }
 
         /// <summary>
-        /// サブステップ開始時に全ラグランジュ乗数を Zero-GC でゼロクリアする。
+        /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする。
         /// </summary>
         public void ClearLagrangeMultipliers()
         {
@@ -304,6 +485,25 @@ namespace Babinski.Physics.Data
             for (int i = 0; i < LambdaGrabPin.Length; i++)
             {
                 LambdaGrabPin[i] = 0.0f;
+            }
+
+            for (int i = 0; i < TotalNodeCount; i++)
+            {
+                int activeCount = BodyContactSlotCounts[i];
+                if (activeCount > 0)
+                {
+                    int baseIdx = i * MaxBodyContactSlotsPerNode;
+                    int clearLimit = math.min(activeCount, MaxBodyContactSlotsPerNode);
+                    for (int s = 0; s < clearLimit; s++)
+                    {
+                        BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
+                    }
+
+                    BodyContactSlotCounts[i] = 0;
+                }
+
+                SpatialHashContactCounts[i] = 0;
+                StrictDistancePositionDeltas[i] = float3.zero;
             }
         }
 
@@ -328,11 +528,19 @@ namespace Babinski.Physics.Data
                 return;
             }
 
+            DisposeInternal();
+        }
+
+        private void DisposeInternal()
+        {
             if (Positions.IsCreated) Positions.Dispose();
             if (PrevPositions.IsCreated) PrevPositions.Dispose();
             if (Velocities.IsCreated) Velocities.Dispose();
             if (InvMasses.IsCreated) InvMasses.Dispose();
             if (CollisionRadii.IsCreated) CollisionRadii.Dispose();
+            if (Step45SplitImpulseBeforePositions.IsCreated) Step45SplitImpulseBeforePositions.Dispose();
+            if (StrictDistancePositionDeltas.IsCreated) StrictDistancePositionDeltas.Dispose();
+            if (LastFinalViolationsBuffer.IsCreated) LastFinalViolationsBuffer.Dispose();
 
             if (Orientations.IsCreated) Orientations.Dispose();
             if (PrevOrientations.IsCreated) PrevOrientations.Dispose();
@@ -347,12 +555,27 @@ namespace Babinski.Physics.Data
             if (LambdaRootOrientation.IsCreated) LambdaRootOrientation.Dispose();
             if (LambdaGrabPin.IsCreated) LambdaGrabPin.Dispose();
 
+            if (BodyContactSlots.IsCreated) BodyContactSlots.Dispose();
+            if (BodyContactSlotCounts.IsCreated) BodyContactSlotCounts.Dispose();
+
             if (GrabPinTensionsNewtons.IsCreated) GrabPinTensionsNewtons.Dispose();
             if (GrabPinSlipped.IsCreated) GrabPinSlipped.Dispose();
 
             if (SpatialHashHeads.IsCreated) SpatialHashHeads.Dispose();
             if (SpatialHashNext.IsCreated) SpatialHashNext.Dispose();
             if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
+            if (SpatialHashContactCounts.IsCreated) SpatialHashContactCounts.Dispose();
+
+            if (StretchScratchDirs.IsCreated) StretchScratchDirs.Dispose();
+            if (StretchScratchDiag.IsCreated) StretchScratchDiag.Dispose();
+            if (StretchScratchUpper.IsCreated) StretchScratchUpper.Dispose();
+            if (StretchScratchRhs.IsCreated) StretchScratchRhs.Dispose();
+            if (BendScratchLower.IsCreated) BendScratchLower.Dispose();
+            if (BendScratchDiag.IsCreated) BendScratchDiag.Dispose();
+            if (BendScratchUpper.IsCreated) BendScratchUpper.Dispose();
+            if (BendScratchRhs.IsCreated) BendScratchRhs.Dispose();
+            if (BendScratchRefRotations.IsCreated) BendScratchRefRotations.Dispose();
+            if (BendScratchDeltaThetas.IsCreated) BendScratchDeltaThetas.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
             if (WorkingRodRootOffsets.IsCreated) WorkingRodRootOffsets.Dispose();

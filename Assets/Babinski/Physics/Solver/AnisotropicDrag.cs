@@ -57,6 +57,36 @@ namespace Babinski.Physics.Solver
             return math.normalizesafe(rawTangent, fallbackDir);
         }
 
+        private static double3 ComputePrevNodeTangentDouble(PonytailState state, int rodIndex, int localNodeIndex)
+        {
+            int segmentsPerRod = state.SegmentsPerRod;
+            int nodeIdx = state.GetNodeIndex(rodIndex, localNodeIndex);
+
+            double3 rawTangent;
+            if (localNodeIndex <= 0)
+            {
+                rawTangent = (double3)state.PrevPositions[nodeIdx + 1] - (double3)state.PrevPositions[nodeIdx];
+            }
+            else if (localNodeIndex >= segmentsPerRod)
+            {
+                rawTangent = (double3)state.PrevPositions[nodeIdx] - (double3)state.PrevPositions[nodeIdx - 1];
+            }
+            else
+            {
+                rawTangent = (double3)state.PrevPositions[nodeIdx + 1] - (double3)state.PrevPositions[nodeIdx - 1];
+            }
+
+            int fallbackSeg = math.clamp(localNodeIndex - 1, 0, segmentsPerRod - 1);
+            double3 fallbackDir = CosseratMath.Director3Double(state.PrevOrientations[state.GetSegmentIndex(rodIndex, fallbackSeg)]);
+            double lenSq = math.dot(rawTangent, rawTangent);
+            if (!math.isfinite(lenSq) || lenSq <= 1.0e-30)
+            {
+                return fallbackDir;
+            }
+
+            return rawTangent / math.sqrt(lenSq);
+        }
+
         /// <summary>
         /// 自由粒子の重力＋半陰的異方性空気抵抗（局所風速反映）を速度へ適用し、位置と姿勢を予測更新する。
         /// </summary>
@@ -68,14 +98,15 @@ namespace Babinski.Physics.Solver
             float dt,
             float substepTimeOffset)
         {
-            float dragScale = math.max(0.0f, profile.EffectiveDragScale);
-            float c1Normal = config.DragLinearNormal * dragScale;
-            float c1Tangent = config.DragLinearTangent * dragScale;
-            float c2Normal = config.DragQuadNormal * dragScale;
-            float c2Tangent = config.DragQuadTangent * dragScale;
-            bool hasDrag = (c1Normal + c1Tangent + c2Normal + c2Tangent) > 0.0f;
+            double dragScale = math.max(0.0, (double)profile.EffectiveDragScale);
+            double c1Normal = (double)config.DragLinearNormal * dragScale;
+            double c1Tangent = (double)config.DragLinearTangent * dragScale;
+            double c2Normal = (double)config.DragQuadNormal * dragScale;
+            double c2Tangent = (double)config.DragQuadTangent * dragScale;
+            bool hasDrag = (c1Normal + c1Tangent + c2Normal + c2Tangent) > 0.0;
 
-            float3 gravityStep = config.Gravity * dt;
+            double dtD = dt;
+            double3 gravityStep = (double3)config.Gravity * dtD;
 
             for (int r = 0; r < state.RodCount; r++)
             {
@@ -89,32 +120,37 @@ namespace Babinski.Physics.Solver
                     }
 
                     float3 pos = state.Positions[nodeIdx];
-                    float3 vel = state.Velocities[nodeIdx] + gravityStep;
+                    double3 velD = (double3)state.Velocities[nodeIdx] + gravityStep;
 
                     if (hasDrag)
                     {
-                        float3 windVel = windField.SampleVelocity(pos, substepTimeOffset);
-                        float3 relVel = vel - windVel;
-                        float3 tangent = ComputePrevNodeTangent(state, r, i);
+                        float3 windVelF = windField.SampleVelocity(pos, substepTimeOffset);
+                        if (!math.all(math.isfinite(windVelF)))
+                        {
+                            windVelF = float3.zero;
+                        }
 
-                        float vTangScalar = math.dot(relVel, tangent);
-                        float3 vTang = tangent * vTangScalar;
-                        float3 vNorm = relVel - vTang;
+                        double3 windVel = (double3)windVelF;
+                        double3 relVel = velD - windVel;
+                        double3 tangentD = ComputePrevNodeTangentDouble(state, r, i);
 
-                        float tangSpeed = math.abs(vTangScalar);
-                        float normSpeed = math.length(vNorm);
+                        double vTangScalar = math.dot(relVel, tangentD);
+                        double3 vTang = tangentD * vTangScalar;
+                        double3 vNorm = relVel - vTang;
+
+                        double tangSpeed = math.abs(vTangScalar);
+                        double normSpeed = math.length(vNorm);
 
                         // 半陰的減衰: v_new = v / (1 + dt * (c1 + c2 * |v|))
-                        // 小刻みで陽的二次抗力と O(dt^2) 一致し、高速時も符号反転・発散しない
-                        float dampTang = 1.0f / (1.0f + dt * (c1Tangent + c2Tangent * tangSpeed));
-                        float dampNorm = 1.0f / (1.0f + dt * (c1Normal + c2Normal * normSpeed));
+                        double dampTang = 1.0 / (1.0 + dtD * (c1Tangent + c2Tangent * tangSpeed));
+                        double dampNorm = 1.0 / (1.0 + dtD * (c1Normal + c2Normal * normSpeed));
 
-                        vel = windVel + vTang * dampTang + vNorm * dampNorm;
+                        velD = windVel + vTang * dampTang + vNorm * dampNorm;
                     }
 
-                    vel = CosseratMath.ClampMagnitude(vel, config.MaxLinearSpeed);
-                    state.Velocities[nodeIdx] = vel;
-                    state.Positions[nodeIdx] = pos + vel * dt;
+                    float3 velF = CosseratMath.ClampMagnitude((float3)velD, config.MaxLinearSpeed);
+                    state.Velocities[nodeIdx] = velF;
+                    state.Positions[nodeIdx] = (float3)((double3)pos + (double3)velF * dtD);
                 }
 
                 // セグメント姿勢の角速度予測更新（人工的な全体角減衰は入れず物理純粋性を維持）

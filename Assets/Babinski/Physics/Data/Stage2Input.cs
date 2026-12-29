@@ -24,7 +24,8 @@ namespace Babinski.Physics.Data
                 return TargetWorldPos;
             }
 
-            return math.lerp(PrevTargetWorldPos, TargetWorldPos, math.clamp(tau, 0.0f, 1.0f));
+            double t = math.clamp((double)tau, 0.0, 1.0);
+            return (float3)((double3)PrevTargetWorldPos + ((double3)TargetWorldPos - (double3)PrevTargetWorldPos) * t);
         }
     }
 
@@ -41,7 +42,8 @@ namespace Babinski.Physics.Data
 
         public float3 EvaluateCenter(float tau)
         {
-            return math.lerp(PrevCenter, CurrCenter, math.clamp(tau, 0.0f, 1.0f));
+            double t = math.clamp((double)tau, 0.0, 1.0);
+            return (float3)((double3)PrevCenter + ((double3)CurrCenter - (double3)PrevCenter) * t);
         }
     }
 

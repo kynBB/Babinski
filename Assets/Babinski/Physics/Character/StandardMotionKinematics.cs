@@ -158,7 +158,9 @@ namespace Babinski.Physics.Character
 
                 case StandardMotionPresetId.ShoulderTiltTest:
                 {
-                    // 首＋頭を右へ 55° 向けたまま、体幹ロールを 8°（肩乗っかり静止）<-> 42°（滑り落ち）で往復
+                    // 首＋頭を右へ 55° 向けつつ体幹を 25° 軽く前傾させてポニーテールを肩・上背部 Smooth-Min SDF 上へ自然に乗せ、
+                    // 体幹ロールを 8°（肩乗っかり静止）<-> 42°（滑り落ち）で往復する
+                    const float forwardLeanDeg = 25.0f;
                     float cycle = t % 5.0f;
                     float rollDeg;
                     if (cycle < 1.8f)
@@ -182,8 +184,12 @@ namespace Babinski.Physics.Character
                         rollDeg = math.lerp(42.0f, 8.0f, smooth);
                     }
 
-                    delta.SpineRotationDelta = quaternion.RotateZ(math.radians(-rollDeg * 0.45f));
-                    delta.ChestRotationDelta = quaternion.RotateZ(math.radians(-rollDeg * 0.55f));
+                    delta.SpineRotationDelta = math.normalizesafe(math.mul(
+                        quaternion.RotateZ(math.radians(-rollDeg * 0.45f)),
+                        quaternion.RotateX(math.radians(forwardLeanDeg * 0.45f))));
+                    delta.ChestRotationDelta = math.normalizesafe(math.mul(
+                        quaternion.RotateZ(math.radians(-rollDeg * 0.55f)),
+                        quaternion.RotateX(math.radians(forwardLeanDeg * 0.55f))));
                     delta.NeckRotationDelta = quaternion.RotateY(math.radians(22.0f));
                     delta.HeadRotationDelta = quaternion.RotateY(math.radians(33.0f));
                     break;

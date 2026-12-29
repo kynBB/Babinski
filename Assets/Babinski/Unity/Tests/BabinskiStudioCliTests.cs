@@ -1,9 +1,13 @@
+using System;
+using System.Text.RegularExpressions;
 using Babinski.Unity.Editor;
 using Babinski.Unity.Harness;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.TestTools;
 
 namespace Babinski.Unity.Tests
 {
@@ -20,7 +24,10 @@ namespace Babinski.Unity.Tests
             Assert.AreEqual(BabinskiStudioSceneSetup.DefaultVerificationScenePath, defaults.SceneAssetPath);
             Assert.AreEqual(1280, defaults.Width);
             Assert.AreEqual(720, defaults.Height);
+            Assert.AreEqual(1.2f, defaults.SettleSeconds, 1e-4f);
             Assert.AreEqual(MotionPreset.SuddenTurn90, defaults.MotionPreset);
+            Assert.AreEqual(0.52f, defaults.MotionSampleSeconds, 1e-4f);
+            Assert.AreEqual(180.0, defaults.TimeoutSeconds, 1e-4);
             Assert.IsFalse(defaults.UseExistingScene);
             Assert.IsFalse(defaults.AllowCpuFallback);
             Assert.IsFalse(defaults.ShowHud);
@@ -75,6 +82,78 @@ namespace Babinski.Unity.Tests
             Assert.AreEqual(10.0f, parsed.MotionSampleSeconds, 1e-4f);
             Assert.AreEqual(15.0, parsed.TimeoutSeconds, 1e-4);
             Assert.AreEqual(MotionPreset.SuddenTurn90, parsed.MotionPreset);
+
+            CaptureCliOptions undefinedNumericPreset = BabinskiStudioCli.ParseCommandLineArgs(new[] { "-babinskiMotionPreset=999" });
+            Assert.AreEqual(MotionPreset.SuddenTurn90, undefinedNumericPreset.MotionPreset);
+        }
+
+        [Test]
+        public void ParseCommandLineArgs_BooleanSeparateFormsUpperClampsAndInvalidWarnings_MatchContracts()
+        {
+            // 1. ブールフラグ分離形式（false / true / 0 / 1）の正しい消費と上書き、および連続独立フラグの非誤消費
+            string[] separateBoolArgs =
+            {
+                "-babinskiAllowCpuFallback", "true",
+                "-babinskiAllowCpuFallback", "false",
+                "-babinskiShowHud", "true",
+                "-babinskiUseExistingScene", "1",
+                "-babinskiUseExistingScene", "0"
+            };
+            CaptureCliOptions sepBools = BabinskiStudioCli.ParseCommandLineArgs(separateBoolArgs);
+            Assert.IsFalse(sepBools.AllowCpuFallback, "Separate '-babinskiAllowCpuFallback false' must consume 'false' and disable the flag.");
+            Assert.IsTrue(sepBools.ShowHud, "Separate '-babinskiShowHud true' must enable HUD.");
+            Assert.IsFalse(sepBools.UseExistingScene, "Separate '-babinskiUseExistingScene 0' must disable UseExistingScene.");
+
+            CaptureCliOptions standaloneFlags = BabinskiStudioCli.ParseCommandLineArgs(new[]
+            {
+                "-babinskiUseExistingScene",
+                "-babinskiShowHud"
+            });
+            Assert.IsTrue(standaloneFlags.UseExistingScene);
+            Assert.IsTrue(standaloneFlags.ShowHud);
+
+            // 2. 逆側境界クランプおよび分離形式の負数（-5）消費
+            string[] otherBoundsArgs =
+            {
+                "-babinskiWidth", "99999",
+                "-babinskiHeight", "50",
+                "-babinskiSettleSeconds", "-5",
+                "-babinskiMotionSampleSeconds", "0.01",
+                "-babinskiTimeoutSeconds", "9999"
+            };
+            CaptureCliOptions otherBounds = BabinskiStudioCli.ParseCommandLineArgs(otherBoundsArgs);
+            Assert.AreEqual(3840, otherBounds.Width);
+            Assert.AreEqual(240, otherBounds.Height);
+            Assert.AreEqual(0.1f, otherBounds.SettleSeconds, 1e-4f);
+            Assert.AreEqual(0.1f, otherBounds.MotionSampleSeconds, 1e-4f);
+            Assert.AreEqual(600.0, otherBounds.TimeoutSeconds, 1e-4);
+
+            // 3. 不正ブール・不正数値・欠落値では既定値を維持しつつ警告ログを出力すること
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiAllowCpuFallback"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiWidth"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiHeight"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiSettleSeconds"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiMotionSampleSeconds"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiTimeoutSeconds"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"Missing or empty value for -babinskiWidth"));
+
+            CaptureCliOptions invalidParsed = BabinskiStudioCli.ParseCommandLineArgs(new[]
+            {
+                "-babinskiAllowCpuFallback=maybe",
+                "-babinskiWidth=abc",
+                "-babinskiHeight=12.5",
+                "-babinskiSettleSeconds=NaN",
+                "-babinskiMotionSampleSeconds=Infinity",
+                "-babinskiTimeoutSeconds=bad",
+                "-babinskiWidth"
+            });
+
+            Assert.IsFalse(invalidParsed.AllowCpuFallback);
+            Assert.AreEqual(1280, invalidParsed.Width);
+            Assert.AreEqual(720, invalidParsed.Height);
+            Assert.AreEqual(1.2f, invalidParsed.SettleSeconds, 1e-4f);
+            Assert.AreEqual(0.52f, invalidParsed.MotionSampleSeconds, 1e-4f);
+            Assert.AreEqual(180.0, invalidParsed.TimeoutSeconds, 1e-4);
         }
 
         [Test]
@@ -96,11 +175,46 @@ namespace Babinski.Unity.Tests
                 winErr);
             Assert.AreEqual("Assets/LocalAssets/Sub/Test.unity", normalizedWin);
 
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Logs/Outside.unity", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Assets/LocalAssets/../Escape.unity", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Assets/LocalAssets/NotAScene.prefab", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Assets/.unity", out _, out _));
+            string[] invalidPaths =
+            {
+                "",
+                "Logs/Outside.unity",
+                "Assets/LocalAssets/../Escape.unity",
+                "Assets/LocalAssets/NotAScene.prefab",
+                "Assets/.unity",
+                // Windows 末尾空白・末尾ドット・空セグメント
+                "Assets/LocalAssets/.. /Escape.unity",
+                "Assets/LocalAssets/. /Escape.unity",
+                "Assets/LocalAssets/Sub /Test.unity",
+                "Assets/LocalAssets/Sub./Test.unity",
+                "Assets/LocalAssets/Test .unity",
+                "Assets/LocalAssets/Test..unity",
+                "Assets/LocalAssets/Test.unity ",
+                " Assets/LocalAssets/Test.unity",
+                "Assets//LocalAssets/Test.unity",
+                // 不正文字
+                "Assets/LocalAssets/Bad:Name.unity",
+                "Assets/LocalAssets/Bad*Name.unity",
+                "Assets/LocalAssets/Bad?Name.unity",
+                "Assets/LocalAssets/Bad<Name>.unity",
+                "Assets/LocalAssets/Bad|Name.unity",
+                "Assets/LocalAssets/Bad\"Name.unity",
+                "Assets/LocalAssets/Bad\tName.unity",
+                // Windows 予約デバイス名（単一・複数ドット・フォルダ名）
+                "Assets/LocalAssets/CON.unity",
+                "Assets/LocalAssets/CON.foo.unity",
+                "Assets/LocalAssets/NUL.unity",
+                "Assets/CON/Test.unity",
+                "Assets/LocalAssets/com1.extra.unity"
+            };
+
+            for (int i = 0; i < invalidPaths.Length; i++)
+            {
+                Assert.IsFalse(
+                    BabinskiStudioSceneSetup.ValidateSceneAssetPath(invalidPaths[i], out _, out string invalidErr),
+                    $"Invalid scene path #{i} ('{invalidPaths[i]}') must be rejected.");
+                Assert.IsNotEmpty(invalidErr);
+            }
         }
 
         [Test]
@@ -153,9 +267,29 @@ namespace Babinski.Unity.Tests
                 Assert.IsTrue(result.Success, result.SummaryMessage);
                 Assert.IsNotNull(result.MainCamera);
                 Assert.AreEqual("MainCamera", result.MainCamera.tag);
+                Assert.IsTrue(result.MainCamera.allowMSAA);
+                Assert.AreEqual(38.0f, result.MainCamera.fieldOfView, 1e-4f);
+                Assert.AreEqual(0.05f, result.MainCamera.nearClipPlane, 1e-4f);
+                Assert.AreEqual(50.0f, result.MainCamera.farClipPlane, 1e-4f);
                 Assert.IsNotNull(result.Bootstrap);
                 Assert.IsTrue(result.HasComputeShader, "StrandExpand.compute must be resolved.");
                 Assert.IsTrue(result.HasHairShader, "BabinskiHair.shader must be resolved.");
+
+                GameObject keyGo = GameObject.Find("Key Directional Light");
+                GameObject rimGo = GameObject.Find("Rim Directional Light");
+                Assert.IsNotNull(keyGo, "Key Directional Light must be created.");
+                Assert.IsNotNull(rimGo, "Rim Directional Light must be created.");
+
+                Light keyLight = keyGo.GetComponent<Light>();
+                Light rimLight = rimGo.GetComponent<Light>();
+                Assert.IsNotNull(keyLight);
+                Assert.IsNotNull(rimLight);
+                Assert.AreEqual(LightType.Directional, keyLight.type);
+                Assert.AreEqual(1.35f, keyLight.intensity, 1e-4f);
+                Assert.AreEqual(LightShadows.Soft, keyLight.shadows);
+                Assert.AreEqual(LightType.Directional, rimLight.type);
+                Assert.AreEqual(0.85f, rimLight.intensity, 1e-4f);
+                Assert.AreEqual(LightShadows.None, rimLight.shadows);
 
                 SerializedObject serialized = new SerializedObject(result.Bootstrap);
                 Assert.AreEqual(result.MainCamera, serialized.FindProperty("_targetCamera").objectReferenceValue);
@@ -165,6 +299,228 @@ namespace Babinski.Unity.Tests
             }
             finally
             {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [Test]
+        public void BabinskiStudioSceneSetup_RejectsMissingOrMismatchedSerializedPropertiesAndInvalidSavePaths()
+        {
+            try
+            {
+                // 1. 不正パスは即座に Success=false で拒否すること
+                BabinskiStudioSceneSetup.SceneSetupResult badPathResult =
+                    BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
+                        saveScenePath: "Assets/LocalAssets/.. /Escape.unity",
+                        enableGpuPipeline: true);
+                Assert.IsFalse(badPathResult.Success);
+                Assert.IsNotEmpty(badPathResult.SummaryMessage);
+
+                // 2. SerializedProperty 未検出・型不一致は false＋エラー文で失敗を報告すること
+                BabinskiStudioSceneSetup.SceneSetupResult valid =
+                    BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
+                        saveScenePath: null,
+                        enableGpuPipeline: true);
+                Assert.IsTrue(valid.Success, valid.SummaryMessage);
+
+                SerializedObject serialized = new SerializedObject(valid.Bootstrap);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_nonExistentObjectProp"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetObjectReference(serialized, "_nonExistentObjectProp", null, out string missingObjErr));
+                Assert.IsNotEmpty(missingObjErr);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_nonExistentBoolProp"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetBoolValue(serialized, "_nonExistentBoolProp", true, out string missingBoolErr));
+                Assert.IsNotEmpty(missingBoolErr);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_targetCamera"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetBoolValue(serialized, "_targetCamera", true, out string wrongTypeBoolErr));
+                Assert.IsNotEmpty(wrongTypeBoolErr);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_enableGpuStrandPipeline"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetObjectReference(serialized, "_enableGpuStrandPipeline", null, out string wrongTypeObjErr));
+                Assert.IsNotEmpty(wrongTypeObjErr);
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [Test]
+        public void ResolveCaptureMsaaSamples_AndRenderPipelineDescription_MatchEnvironmentContracts()
+        {
+            Assert.AreEqual(1, BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 1));
+            Assert.AreEqual(1, BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 0));
+
+            RenderTextureDescriptor probeDesc = new RenderTextureDescriptor(128, 72, RenderTextureFormat.ARGB32, 24)
+            {
+                msaaSamples = 4,
+                sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear,
+                useMipMap = false,
+                autoGenerateMips = false
+            };
+            int hwSupported = SystemInfo.GetRenderTextureSupportedMSAASampleCount(probeDesc);
+            int expected4x = hwSupported >= 4 ? 4 : (hwSupported >= 2 ? 2 : 1);
+            int resolved4x = BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 4);
+            Assert.AreEqual(expected4x, resolved4x, $"ResolveCaptureMsaaSamples(4) must match hardware capability (supported={hwSupported}).");
+
+            string rpDesc = BabinskiStudioCli.DescribeActiveRenderPipeline(out bool isSrp);
+            Assert.IsNotEmpty(rpDesc);
+            Assert.AreEqual(GraphicsSettings.currentRenderPipeline != null, isSrp);
+        }
+
+        [Test]
+        public void BabinskiCliCaptureHook_CanBeAttachedAsRuntimeComponent()
+        {
+            Assert.AreEqual(
+                "Babinski.Unity",
+                typeof(BabinskiCliCaptureHook).Assembly.GetName().Name,
+                "BabinskiCliCaptureHook must live in the runtime Babinski.Unity assembly so AddComponent succeeds in Play Mode.");
+
+            DefaultExecutionOrder orderAttr = (DefaultExecutionOrder)Attribute.GetCustomAttribute(
+                typeof(BabinskiCliCaptureHook),
+                typeof(DefaultExecutionOrder));
+            Assert.IsNotNull(orderAttr, "BabinskiCliCaptureHook must declare [DefaultExecutionOrder(1000)].");
+            Assert.AreEqual(1000, orderAttr.order);
+
+            GameObject go = new GameObject("BabinskiHookAttachCheck")
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            try
+            {
+                BabinskiCliCaptureHook hook = go.AddComponent<BabinskiCliCaptureHook>();
+                Assert.IsNotNull(hook, "AddComponent<BabinskiCliCaptureHook>() must succeed (must not be an Editor-only script).");
+                hook.SetCallback(() => { });
+                hook.ClearCallback();
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void BabinskiHairShader_CompilesWithoutErrors()
+        {
+            Shader hairShader = AssetDatabase.LoadAssetAtPath<Shader>(BabinskiStudioSceneSetup.HairRibbonShaderAssetPath);
+            Assert.IsNotNull(hairShader, $"Hair shader asset not found at '{BabinskiStudioSceneSetup.HairRibbonShaderAssetPath}'.");
+            Assert.IsFalse(
+                ShaderUtil.ShaderHasError(hairShader),
+                "BabinskiHair.shader must compile without shader errors (e.g. URP 17 HLSL symbol collisions).");
+        }
+
+        [Test]
+        public void CaptureCameraToTexture2D_ValidatesArguments()
+        {
+            Assert.Throws<ArgumentNullException>(() =>
+                BabinskiStudioCli.CaptureCameraToTexture2D(null, 128, 72, requestedMsaa: 1, out _));
+
+            GameObject camGo = new GameObject("BabinskiArgCheckCam");
+            try
+            {
+                Camera cam = camGo.AddComponent<Camera>();
+                Assert.Throws<ArgumentOutOfRangeException>(() =>
+                    BabinskiStudioCli.CaptureCameraToTexture2D(cam, 0, 72, requestedMsaa: 1, out _));
+                Assert.Throws<ArgumentOutOfRangeException>(() =>
+                    BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, -1, requestedMsaa: 1, out _));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camGo);
+            }
+        }
+
+        [Test]
+        public void CaptureCameraToTexture2D_MsaaAndNonMsaaResolve_CapturesWhiteClearAndBlackGeometryWithoutFlatBlack()
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+            {
+                Assert.Ignore("GraphicsDeviceType.Null (-nographics) cannot render to RenderTexture.");
+                return;
+            }
+
+            GameObject camGo = null;
+            GameObject quadGo = null;
+            Material blackMat = null;
+            Texture2D tex4x = null;
+            Texture2D tex1x = null;
+            RenderTexture prevActive = RenderTexture.active;
+
+            try
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+                camGo = new GameObject("BabinskiCaptureTestCamera");
+                Camera cam = camGo.AddComponent<Camera>();
+                cam.transform.position = Vector3.zero;
+                cam.transform.rotation = Quaternion.identity;
+                cam.fieldOfView = 60.0f;
+                cam.nearClipPlane = 0.1f;
+                cam.farClipPlane = 20.0f;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = Color.white;
+                cam.allowMSAA = true;
+
+                quadGo = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                quadGo.transform.position = new Vector3(0.0f, 0.0f, 2.0f);
+                quadGo.transform.localScale = new Vector3(1.5f, 1.5f, 1.0f);
+
+                Shader shader = Shader.Find("Sprites/Default");
+                if (shader == null) shader = Shader.Find("Hidden/Internal-Colored");
+                if (shader == null) shader = Shader.Find("Universal Render Pipeline/Unlit");
+                Assert.IsNotNull(shader, "A built-in/URP compatible unlit shader must exist for capture verification.");
+
+                blackMat = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                if (blackMat.HasProperty("_Color")) blackMat.SetColor("_Color", Color.black);
+                if (blackMat.HasProperty("_BaseColor")) blackMat.SetColor("_BaseColor", Color.black);
+                quadGo.GetComponent<Renderer>().sharedMaterial = blackMat;
+
+                // 1. MSAA 経路の直接検証（GPU が 4x/2x MSAA 対応なら実際に >1x MSAA Resolve 経路を通過したことを厳格 assert）
+                int expectedMsaa = BabinskiStudioCli.ResolveCaptureMsaaSamples(128, 72, requestedMsaa: 4);
+                tex4x = BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, 72, requestedMsaa: 4, out int actual4x);
+                Assert.IsNotNull(tex4x);
+                Assert.AreEqual(expectedMsaa, actual4x, $"CaptureCameraToTexture2D must execute with expected MSAA sample count ({expectedMsaa}x).");
+                if (expectedMsaa > 1)
+                {
+                    Assert.Greater(actual4x, 1, "Hardware supports MSAA; capture must actually exercise the MSAA resolve path.");
+                }
+
+                Assert.AreEqual(128, tex4x.width);
+                Assert.AreEqual(72, tex4x.height);
+                Assert.IsNull(cam.targetTexture, "Camera.targetTexture must be restored after capture.");
+                Assert.IsTrue(cam.allowMSAA, "Camera.allowMSAA must be restored after capture.");
+                Assert.AreEqual(prevActive, RenderTexture.active, "RenderTexture.active must be restored after capture.");
+
+                PixelAnalysisResult analysis4x = BabinskiStudioCli.AnalyzeCapturedPixels(tex4x.GetPixels32());
+                Assert.IsFalse(analysis4x.IsFlatImage, $"MSAA ({actual4x}x) capture must not be flat/blank (luma {analysis4x.MinLuminance:F3}..{analysis4x.MaxLuminance:F3}).");
+                Assert.Greater(analysis4x.MaxLuminance, 0.90f, "White clear background must read back bright (not black 0.0).");
+                Assert.Greater(analysis4x.BrightPixelRatio, 0.30f, $"Expected white background ratio > 30%, got {analysis4x.BrightPixelRatio:P2}.");
+                Assert.Greater(analysis4x.DarkPixelRatio, 0.05f, $"Expected black quad foreground ratio > 5%, got {analysis4x.DarkPixelRatio:P2}.");
+
+                // 2. 1x 非 MSAA 直描画（リトライ経路と同一）
+                tex1x = BabinskiStudioCli.CaptureCameraToTexture2D(cam, 128, 72, requestedMsaa: 1, out int actual1x);
+                Assert.IsNotNull(tex1x);
+                Assert.AreEqual(1, actual1x);
+                Assert.IsNull(cam.targetTexture);
+                Assert.IsTrue(cam.allowMSAA);
+                Assert.AreEqual(prevActive, RenderTexture.active);
+
+                PixelAnalysisResult analysis1x = BabinskiStudioCli.AnalyzeCapturedPixels(tex1x.GetPixels32());
+                Assert.IsFalse(analysis1x.IsFlatImage, $"1x non-MSAA capture must not be flat/blank (luma {analysis1x.MinLuminance:F3}..{analysis1x.MaxLuminance:F3}).");
+                Assert.Greater(analysis1x.MaxLuminance, 0.90f, "White clear background must read back bright in 1x non-MSAA path.");
+                Assert.Greater(analysis1x.BrightPixelRatio, 0.30f);
+                Assert.Greater(analysis1x.DarkPixelRatio, 0.05f);
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+                if (tex4x != null) UnityEngine.Object.DestroyImmediate(tex4x);
+                if (tex1x != null) UnityEngine.Object.DestroyImmediate(tex1x);
+                if (blackMat != null) UnityEngine.Object.DestroyImmediate(blackMat);
+                if (quadGo != null) UnityEngine.Object.DestroyImmediate(quadGo);
+                if (camGo != null) UnityEngine.Object.DestroyImmediate(camGo);
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             }
         }

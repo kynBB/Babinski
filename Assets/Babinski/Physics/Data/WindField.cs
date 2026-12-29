@@ -30,15 +30,15 @@ namespace Babinski.Physics.Data
                 return BaseVelocity;
             }
 
-            float t = (Time + timeOffset) * math.max(0.0f, TurbulenceFrequency) * (2.0f * math.PI);
-            float3 spatial = worldPosition * 3.1f;
+            double t = ((double)Time + (double)timeOffset) * math.max(0.0, (double)TurbulenceFrequency) * (2.0 * (double)math.PI);
+            double3 spatial = (double3)worldPosition * 3.1;
 
-            float3 gust = new float3(
-                math.sin(t + spatial.y + spatial.z * 0.7f),
-                math.sin(t * 0.73f + spatial.x * 1.1f + 1.3f) * 0.45f,
-                math.cos(t * 0.89f + spatial.x * 0.8f - spatial.y * 0.6f));
+            double3 gust = new double3(
+                math.sin(t + spatial.y + spatial.z * 0.7),
+                math.sin(t * 0.73 + spatial.x * 1.1 + 1.3) * 0.45,
+                math.cos(t * 0.89 + spatial.x * 0.8 - spatial.y * 0.6));
 
-            return BaseVelocity + gust * TurbulenceAmplitude;
+            return (float3)((double3)BaseVelocity + gust * (double)TurbulenceAmplitude);
         }
     }
 }

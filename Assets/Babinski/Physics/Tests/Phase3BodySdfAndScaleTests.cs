@@ -524,6 +524,102 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(hasOcciput, "Synthetic scalp samples should cover occiput.");
         }
 
+        [Test]
+        public void ScalpMeshSampler_SyntheticHeadCap48Samples_CoversVerticalRangeWithoutCrownOversamplingOrDuplicates()
+        {
+            // Issue #54 (PR #52 §7 Minor 1) 回帰テスト:
+            // - 生成点数 == 48（および 64）の厳密一致と決定論性
+            // - 正規化 y レンジ [-0.46, 0.995] の両端被覆と範囲遵守
+            // - 頭頂帯 y in [0.85, 0.995] の二重被覆・過密が発生しないこと
+            // - 全ペアの最小距離（単位楕円球方向・実 3D 距離）により重複・超近接点が排除されていること
+            BodySdfFitProfile fit = BodySdfFitProfile.DefaultHs2;
+
+            ScalpSamplePoint[] samples48 = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(
+                fit.HeadLocalCenter,
+                fit.HeadRadii,
+                targetSampleCount: 48);
+            ScalpSamplePoint[] samples48Repeat = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(
+                fit.HeadLocalCenter,
+                fit.HeadRadii,
+                targetSampleCount: 48);
+
+            Assert.AreEqual(48, samples48.Length, "GenerateSyntheticHeadCapSamples must return exact 48 samples.");
+            AssertSamplesIdentical(samples48, samples48Repeat, "SyntheticHeadCap48");
+
+            float minNormY = float.PositiveInfinity;
+            float maxNormY = float.NegativeInfinity;
+            int crownBandCount = 0;
+            bool hasHairline = false;
+            bool hasCrown = false;
+            bool hasLeft = false;
+            bool hasRight = false;
+            bool hasOcciput = false;
+
+            float3[] unitDirs = new float3[samples48.Length];
+            for (int i = 0; i < samples48.Length; i++)
+            {
+                ScalpSamplePoint s = samples48[i];
+                Assert.IsTrue(math.all(math.isfinite(s.LocalPosition)));
+                Assert.AreEqual(1.0f, math.length(s.LocalNormal), 1e-4f);
+
+                float3 rel = (s.LocalPosition - fit.HeadLocalCenter) / fit.HeadRadii;
+                float rNorm = math.length(rel);
+                Assert.That(rNorm, Is.InRange(0.98f, 1.02f), $"Sample {i} must lie on head ellipsoid surface.");
+
+                unitDirs[i] = rel / rNorm;
+                minNormY = math.min(minNormY, unitDirs[i].y);
+                maxNormY = math.max(maxNormY, unitDirs[i].y);
+
+                Assert.GreaterOrEqual(unitDirs[i].y, -0.46f - 1e-3f, $"Sample {i} y fell below -0.46 bound ({unitDirs[i].y:F4}).");
+                Assert.LessOrEqual(unitDirs[i].y, 0.995f + 1e-3f, $"Sample {i} y exceeded 0.995 bound ({unitDirs[i].y:F4}).");
+
+                if (unitDirs[i].y >= 0.85f)
+                {
+                    crownBandCount++;
+                }
+
+                switch (s.Region)
+                {
+                    case ScalpRegion.Hairline: hasHairline = true; break;
+                    case ScalpRegion.Crown: hasCrown = true; break;
+                    case ScalpRegion.SideLeft: hasLeft = true; break;
+                    case ScalpRegion.SideRight: hasRight = true; break;
+                    case ScalpRegion.Occiput: hasOcciput = true; break;
+                }
+            }
+
+            // [-0.46, 0.995] の上下端までしっかり被覆されていること
+            Assert.LessOrEqual(minNormY, -0.40f, $"48-sample cap must cover lower occiput near y=-0.46 (minNormY={minNormY:F4}).");
+            Assert.GreaterOrEqual(maxNormY, 0.95f, $"48-sample cap must cover crown apex near y=0.995 (maxNormY={maxNormY:F4}).");
+
+            // 頭頂帯 y in [0.85, 0.995] の面積比は全頭皮の約 14%（48 点中 ~6.7 点想定）であり、二重被覆による過密がないこと
+            Assert.GreaterOrEqual(crownBandCount, 3, $"Crown band y>=0.85 is under-sampled (count={crownBandCount}).");
+            Assert.LessOrEqual(crownBandCount, 11, $"Crown band y>=0.85 is over-sampled / double-covered (count={crownBandCount}).");
+
+            // 全ペア最小距離で重複・近接点ゼロを厳密検証
+            float minUnitPairDist = float.PositiveInfinity;
+            float minWorldPairDist = float.PositiveInfinity;
+            for (int i = 0; i < samples48.Length; i++)
+            {
+                for (int j = i + 1; j < samples48.Length; j++)
+                {
+                    minUnitPairDist = math.min(minUnitPairDist, math.distance(unitDirs[i], unitDirs[j]));
+                    minWorldPairDist = math.min(minWorldPairDist, math.distance(samples48[i].LocalPosition, samples48[j].LocalPosition));
+                }
+            }
+
+            Assert.GreaterOrEqual(
+                minUnitPairDist,
+                0.24f,
+                $"Minimum unit-sphere pair distance among 48 samples is too small (possible duplicate/cluster): {minUnitPairDist:F4}.");
+            Assert.GreaterOrEqual(
+                minWorldPairDist,
+                0.018f,
+                $"Minimum 3D pair distance among 48 samples is too small: {minWorldPairDist:F4} m.");
+
+            Assert.IsTrue(hasHairline && hasCrown && hasLeft && hasRight && hasOcciput, "48 synthetic samples must cover all 5 scalp regions.");
+        }
+
         private static float ComputeEllipsoidElevationDegrees(float3 localPos, float3 headCenter, float3 headRadii)
         {
             float3 rel = math.normalizesafe((localPos - headCenter) / headRadii, new float3(0.0f, 1.0f, 0.0f));

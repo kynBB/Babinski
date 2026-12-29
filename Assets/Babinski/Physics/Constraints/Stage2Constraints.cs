@@ -1,5 +1,6 @@
 using Babinski.Physics.Collision;
 using Babinski.Physics.Data;
+using Babinski.Physics.Solver;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Constraints
@@ -64,8 +65,8 @@ namespace Babinski.Physics.Constraints
                 return;
             }
 
-            float dtSq = dt * dt;
-            float invDtSq = 1.0f / dtSq;
+            double dtSq = (double)dt * (double)dt;
+            double invDtSq = 1.0 / dtSq;
 
             for (int p = 0; p < count; p++)
             {
@@ -91,8 +92,8 @@ namespace Babinski.Physics.Constraints
                 }
 
                 int nodeIdx = state.GetNodeIndex(pin.RodIndex, pin.NodeIndex);
-                float w = state.InvMasses[nodeIdx];
-                if (w <= 0.0f)
+                double w = state.InvMasses[nodeIdx];
+                if (w <= 0.0)
                 {
                     state.LambdaGrabPin[p] = 0.0f;
                     state.GrabPinTensionsNewtons[p] = 0.0f;
@@ -105,9 +106,9 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                float3 x = state.Positions[nodeIdx];
-                float3 diff = x - targetPos;
-                float dist = math.length(diff);
+                double3 x = (double3)state.Positions[nodeIdx];
+                double3 diff = x - (double3)targetPos;
+                double dist = math.length(diff);
                 if (!math.isfinite(dist))
                 {
                     state.GrabPinTensionsNewtons[p] = 0.0f;
@@ -117,42 +118,43 @@ namespace Babinski.Physics.Constraints
                 if (dist <= DistanceEpsilon)
                 {
                     // 同サブステップの前反復で収束済みならその累積張力を維持し、初回から目標一致なら 0 N を反映する
-                    state.GrabPinTensionsNewtons[p] = math.abs(state.LambdaGrabPin[p]) * invDtSq;
+                    state.GrabPinTensionsNewtons[p] = (float)(math.abs((double)state.LambdaGrabPin[p]) * invDtSq);
                     continue;
                 }
 
-                float3 dir = diff / dist;
-                float alphaTilde = math.max(0.0f, pin.Compliance) * invDtSq;
-                float denom = w + alphaTilde;
-                if (denom <= 1.0e-20f)
+                double3 dir = diff / dist;
+                double alphaTilde = math.max(0.0, (double)pin.Compliance) * invDtSq;
+                double denom = w + alphaTilde;
+                if (denom <= 1.0e-20)
                 {
-                    state.GrabPinTensionsNewtons[p] = math.abs(state.LambdaGrabPin[p]) * invDtSq;
+                    state.GrabPinTensionsNewtons[p] = (float)(math.abs((double)state.LambdaGrabPin[p]) * invDtSq);
                     continue;
                 }
 
-                float lambda = state.LambdaGrabPin[p];
-                float dLambda = -(dist + alphaTilde * lambda) / denom;
-                float nextLambda = lambda + dLambda;
-                float tensionNewtons = math.abs(nextLambda) * invDtSq;
+                double lambda = state.LambdaGrabPin[p];
+                double dLambda = -(dist + alphaTilde * lambda) / denom;
+                double nextLambda = lambda + dLambda;
+                double tensionNewtons = math.abs(nextLambda) * invDtSq;
 
                 // 保持限界張力を超えたら指からすり抜け解除する
-                if (pin.MaxTensionNewtons > 0.0f && tensionNewtons > pin.MaxTensionNewtons)
+                double maxTension = pin.MaxTensionNewtons;
+                if (maxTension > 0.0 && tensionNewtons > maxTension)
                 {
                     state.GrabPinSlipped[p] = 1;
 
                     // 破断瞬間のみ保持上限までにクランプし、以降の反復・サブステップでは完全解放
-                    float maxLambda = pin.MaxTensionNewtons * dtSq;
-                    float clampedNextLambda = math.clamp(nextLambda, -maxLambda, maxLambda);
-                    float clampedDeltaLambda = clampedNextLambda - lambda;
-                    state.LambdaGrabPin[p] = clampedNextLambda;
-                    state.GrabPinTensionsNewtons[p] = math.abs(clampedNextLambda) * invDtSq;
-                    state.Positions[nodeIdx] = x + (w * clampedDeltaLambda) * dir;
+                    double maxLambda = maxTension * dtSq;
+                    double clampedNextLambda = math.clamp(nextLambda, -maxLambda, maxLambda);
+                    double clampedDeltaLambda = clampedNextLambda - lambda;
+                    state.LambdaGrabPin[p] = (float)clampedNextLambda;
+                    state.GrabPinTensionsNewtons[p] = (float)(math.abs(clampedNextLambda) * invDtSq);
+                    state.Positions[nodeIdx] = (float3)(x + (w * clampedDeltaLambda) * dir);
                     continue;
                 }
 
-                state.LambdaGrabPin[p] = nextLambda;
-                state.GrabPinTensionsNewtons[p] = tensionNewtons;
-                state.Positions[nodeIdx] = x + (w * dLambda) * dir;
+                state.LambdaGrabPin[p] = (float)nextLambda;
+                state.GrabPinTensionsNewtons[p] = (float)tensionNewtons;
+                state.Positions[nodeIdx] = (float3)(x + (w * dLambda) * dir);
             }
         }
 
@@ -190,103 +192,106 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                float3 deltaSphere = currCenter - prevCenter;
+                double3 prevCenterD = (double3)prevCenter;
+                double3 currCenterD = (double3)currCenter;
+                double3 deltaSphereD = currCenterD - prevCenterD;
+                float3 deltaSphere = (float3)deltaSphereD;
 
-                float muStatic = math.max(0.0f, sphere.Friction);
-                float muDynamic = muStatic * (2.0f / 3.0f);
+                double muStaticD = math.max(0.0, (double)sphere.Friction);
+                double muDynamicD = muStaticD * (2.0 / 3.0);
+                float muStatic = (float)muStaticD;
+                float muDynamic = (float)muDynamicD;
+                double sphereRadiusD = sphere.Radius;
 
                 for (int r = 0; r < state.RodCount; r++)
                 {
                     // 1. 線分最近点を用いた capsule-segment 射影（細い指球の弦すり抜け防止）
-                    //    最近点 q = b0 * xA + b1 * xB (b0 = 1 - t, b1 = t, t in [0, 1]) に対し、
-                    //    XPBD の有効逆質量 wEff = wA * b0^2 + wB * b1^2 を用いて
-                    //      pushA = pen * (wA * b0 / wEff), pushB = pen * (wB * b1 / wEff)
-                    //    を配分する（中点 t=0.5 では pushA = 2 * pen * wA / (wA + wB) となり、q が厳密に pen だけ動く）。
                     for (int i = 0; i < state.SegmentsPerRod; i++)
                     {
                         int idxA = state.GetNodeIndex(r, i);
                         int idxB = idxA + 1;
-                        float wA = state.InvMasses[idxA];
-                        float wB = state.InvMasses[idxB];
-                        if (wA + wB <= 0.0f)
+                        double wA = state.InvMasses[idxA];
+                        double wB = state.InvMasses[idxB];
+                        if (wA + wB <= 0.0)
                         {
                             continue;
                         }
 
-                        float3 xA = state.Positions[idxA];
-                        float3 xB = state.Positions[idxB];
-                        float3 seg = xB - xA;
-                        float segLenSq = math.lengthsq(seg);
+                        double3 xA = (double3)state.Positions[idxA];
+                        double3 xB = (double3)state.Positions[idxB];
+                        double3 seg = xB - xA;
+                        double segLenSq = math.lengthsq(seg);
 
-                        float t;
+                        double t;
                         if (segLenSq <= degenerateSegLenSq)
                         {
                             // 退化ケース（セグメント長ゼロ）: 可動端点側へ安全に重みを寄せる
-                            t = wA <= 0.0f ? 1.0f : (wB <= 0.0f ? 0.0f : 0.5f);
+                            t = wA <= 0.0 ? 1.0 : (wB <= 0.0 ? 0.0 : 0.5);
                         }
                         else
                         {
-                            t = math.saturate(math.dot(currCenter - xA, seg) / segLenSq);
+                            t = math.saturate(math.dot(currCenterD - xA, seg) / segLenSq);
                         }
 
-                        float b0 = 1.0f - t;
-                        float b1 = t;
-                        float3 closest = b0 * xA + b1 * xB;
-                        float segRadius = b0 * state.CollisionRadii[idxA] + b1 * state.CollisionRadii[idxB];
-                        float minDist = sphere.Radius + segRadius;
+                        double b0 = 1.0 - t;
+                        double b1 = t;
+                        double3 closest = b0 * xA + b1 * xB;
+                        double segRadius = b0 * (double)state.CollisionRadii[idxA] + b1 * (double)state.CollisionRadii[idxB];
+                        double minDist = sphereRadiusD + segRadius;
 
-                        float3 diff = closest - currCenter;
-                        float distSq = math.lengthsq(diff);
+                        double3 diff = closest - currCenterD;
+                        double distSq = math.lengthsq(diff);
                         if (distSq >= minDist * minDist)
                         {
                             continue;
                         }
 
-                        float wEff = wA * (b0 * b0) + wB * (b1 * b1);
-                        if (wEff <= 1.0e-12f)
+                        double wEff = wA * (b0 * b0) + wB * (b1 * b1);
+                        if (wEff <= 1.0e-12)
                         {
                             continue;
                         }
 
-                        float dist = math.sqrt(distSq);
-                        float3 normal = dist > DistanceEpsilon
+                        double dist = math.sqrt(distSq);
+                        double3 normalD = dist > DistanceEpsilon
                             ? diff / dist
-                            : math.normalizesafe(deltaSphere, new float3(0.0f, 1.0f, 0.0f));
-                        float pen = minDist - dist;
-                        float invWEff = 1.0f / wEff;
+                            : CosseratMath.NormalizeVec3D(deltaSphereD, new double3(0.0, 1.0, 0.0));
+                        float3 normal = (float3)normalD;
+                        double pen = minDist - dist;
+                        double invWEff = 1.0 / wEff;
 
-                        if (wA > 0.0f && b0 > 0.0f)
+                        if (wA > 0.0 && b0 > 0.0)
                         {
-                            float pushA = pen * (wA * b0 * invWEff);
-                            if (wB <= 0.0f)
+                            double pushA = pen * (wA * b0 * invWEff);
+                            if (wB <= 0.0)
                             {
                                 pushA = math.min(pushA, pen * maxSinglePinnedLeverRatio);
                             }
 
                             state.Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
-                                xA + normal * pushA,
+                                (float3)(xA + normalD * pushA),
                                 state.PrevPositions[idxA],
                                 deltaSphere,
                                 normal,
-                                pushA,
+                                (float)pushA,
                                 muStatic,
                                 muDynamic);
                         }
 
-                        if (wB > 0.0f && b1 > 0.0f)
+                        if (wB > 0.0 && b1 > 0.0)
                         {
-                            float pushB = pen * (wB * b1 * invWEff);
-                            if (wA <= 0.0f)
+                            double pushB = pen * (wB * b1 * invWEff);
+                            if (wA <= 0.0)
                             {
                                 pushB = math.min(pushB, pen * maxSinglePinnedLeverRatio);
                             }
 
                             state.Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
-                                xB + normal * pushB,
+                                (float3)(xB + normalD * pushB),
                                 state.PrevPositions[idxB],
                                 deltaSphere,
                                 normal,
-                                pushB,
+                                (float)pushB,
                                 muStatic,
                                 muDynamic);
                         }
@@ -301,29 +306,29 @@ namespace Babinski.Physics.Constraints
                             continue;
                         }
 
-                        float3 x = state.Positions[nodeIdx];
-                        float minDist = sphere.Radius + state.CollisionRadii[nodeIdx];
-                        float3 diff = x - currCenter;
-                        float distSq = math.lengthsq(diff);
+                        double3 x = (double3)state.Positions[nodeIdx];
+                        double minDist = sphereRadiusD + (double)state.CollisionRadii[nodeIdx];
+                        double3 diff = x - currCenterD;
+                        double distSq = math.lengthsq(diff);
 
                         if (distSq >= minDist * minDist)
                         {
                             continue;
                         }
 
-                        float dist = math.sqrt(distSq);
-                        float3 normal = dist > DistanceEpsilon
+                        double dist = math.sqrt(distSq);
+                        double3 normalD = dist > DistanceEpsilon
                             ? diff / dist
-                            : math.normalizesafe(deltaSphere, new float3(0.0f, 1.0f, 0.0f));
+                            : CosseratMath.NormalizeVec3D(deltaSphereD, new double3(0.0, 1.0, 0.0));
 
-                        float penetration = minDist - dist;
-                        float3 xPushed = x + normal * penetration;
+                        double penetration = minDist - dist;
+                        float3 xPushed = (float3)(x + normalD * penetration);
                         state.Positions[nodeIdx] = BodySdfCollision.ApplyCoulombFriction(
                             xPushed,
                             state.PrevPositions[nodeIdx],
                             deltaSphere,
-                            normal,
-                            penetration,
+                            (float3)normalD,
+                            (float)penetration,
                             muStatic,
                             muDynamic);
                     }

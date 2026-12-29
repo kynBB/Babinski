@@ -348,20 +348,27 @@ namespace Babinski.Physics.Tests
             }
 
             // カスタム根元オフセット指定時でも各ロッド第0粒子が厳密に一致すること
-            using var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
-            customOffsets[0] = new float3(0.01f, 0.005f, 0.0f);
-            customOffsets[1] = new float3(-0.008f, 0.012f, 0.002f);
-            customOffsets[2] = new float3(0.003f, -0.011f, -0.001f);
-
-            TieFrame nextTie = new TieFrame(new float3(0.30f, 1.55f, -0.10f), quaternion.RotateY(1.4f));
-            TieFramePair customPair = new TieFramePair(endTie, nextTie, customOffsets);
-            solver.StepSubsteps(8, dt, customPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
-
-            for (int r = 0; r < profile.RodCount; r++)
+            var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
+            try
             {
-                int rootIdx = solver.State.GetNodeIndex(r, 0);
-                float3 expectedRoot = nextTie.TransformPoint(customOffsets[r]);
-                AssertFloat3Close(expectedRoot, solver.State.Positions[rootIdx], 1e-6f);
+                customOffsets[0] = new float3(0.01f, 0.005f, 0.0f);
+                customOffsets[1] = new float3(-0.008f, 0.012f, 0.002f);
+                customOffsets[2] = new float3(0.003f, -0.011f, -0.001f);
+
+                TieFrame nextTie = new TieFrame(new float3(0.30f, 1.55f, -0.10f), quaternion.RotateY(1.4f));
+                TieFramePair customPair = new TieFramePair(endTie, nextTie, customOffsets);
+                solver.StepSubsteps(8, dt, customPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    int rootIdx = solver.State.GetNodeIndex(r, 0);
+                    float3 expectedRoot = nextTie.TransformPoint(customOffsets[r]);
+                    AssertFloat3Close(expectedRoot, solver.State.Positions[rootIdx], 1e-6f);
+                }
+            }
+            finally
+            {
+                customOffsets.Dispose();
             }
         }
 

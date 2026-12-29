@@ -10,6 +10,29 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Solver
 {
     /// <summary>
+    /// サブステップ終了時に実測した4制約（長さ・ボディ SDF・動的球・ロッド間反発）の残存違反量（Zero-GC）。
+    /// </summary>
+    public struct FinalConstraintViolations
+    {
+        public float MaxRodTotalLengthRelError;
+        public float MaxSegmentLengthRelError;
+        public float MaxBodySdfNodePenetration;
+        public float MaxBodySdfMidpointPenetration;
+        public float MaxDynamicSpherePenetration;
+        public float MaxRepulsionOverlapRatio;
+        public bool HasLengthViolation;
+        public bool HasBodySdfViolation;
+        public bool HasDynamicSphereViolation;
+        public bool HasRepulsionViolation;
+
+        public bool AllSatisfied =>
+            !HasLengthViolation &&
+            !HasBodySdfViolation &&
+            !HasDynamicSphereViolation &&
+            !HasRepulsionViolation;
+    }
+
+    /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
     /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
     /// 既定で <see cref="SolverExecutionMode.BurstJob"/>（<see cref="PonytailSubstepBurstJob"/>）を使用し、
@@ -18,6 +41,14 @@ namespace Babinski.Physics.Solver
     public sealed class PonytailSolver : IDisposable
     {
         private const float StepCountEpsilon = 1.0e-5f;
+        private const int ElasticSubIterationsPerConstraintIteration = 6;
+        private const float StrictPolishRodTriggerRelError = 0.0045f;
+        private const float StrictPolishSegmentTriggerRelError = 0.050f;
+        private const float FinalSdfViolationToleranceMeters = 5.0e-4f;
+        private const float FinalMidpointSdfViolationToleranceMeters = 1.0e-3f;
+        private const float FinalDynamicSphereViolationToleranceMeters = 5.0e-4f;
+        private const float FinalRepulsionMaxOverlapRatio = 0.45f;
+        private const int MaxFinalCoexistencePasses = 4;
 
         private readonly Allocator _allocator;
 
@@ -40,12 +71,15 @@ namespace Babinski.Physics.Solver
         /// <summary>直近のサブステップで補間評価された TieFrame。</summary>
         public TieFrame LastEvaluatedTieFrame { get; private set; }
 
+        /// <summary>直近のサブステップ終了時に実測された4制約の残存違反状態。</summary>
+        public FinalConstraintViolations LastFinalViolations { get; private set; }
+
         public bool IsDisposed { get; private set; }
 
         /// <summary>
         /// ソルバを初期化する。
-        /// Burst Job は <see cref="Allocator.Temp"/> の NativeArray を受け付けないため、
-        /// <paramref name="allocator"/> に <see cref="Allocator.Temp"/> が指定された場合は Job 安全な
+        /// Burst Job は <see cref="Allocator.Temp"/> を受け付けず、<see cref="Allocator.TempJob"/> は 4 フレーム寿命上限のため
+        /// 複数フレーム生存するソルバ状態に適さないことから、いずれも Job 安全な
         /// <see cref="Allocator.Persistent"/> で確保する（<see cref="Dispose"/> で確実に解放される）。
         /// </summary>
         public PonytailSolver(
@@ -55,7 +89,9 @@ namespace Babinski.Physics.Solver
             Allocator allocator = Allocator.Persistent,
             SolverExecutionMode executionMode = SolverExecutionMode.BurstJob)
         {
-            _allocator = allocator == Allocator.Temp ? Allocator.Persistent : allocator;
+            _allocator = (allocator == Allocator.Temp || allocator == Allocator.TempJob)
+                ? Allocator.Persistent
+                : allocator;
             ExecutionMode = executionMode;
             Profile = profile.Sanitized();
             Config = config.Sanitized();
@@ -73,12 +109,13 @@ namespace Babinski.Physics.Solver
             HairProfile next = rawProfile.Sanitized();
 
             bool topologyChanged = next.RodCount != Profile.RodCount || next.SegmentsPerRod != Profile.SegmentsPerRod;
-            Profile = next;
 
             if (topologyChanged)
             {
+                PonytailState nextState = new PonytailState(next, _allocator);
                 State.Dispose();
-                State = new PonytailState(Profile, _allocator);
+                State = nextState;
+                Profile = next;
                 TieFrame frame = math.lengthsq(fallbackResetFrame.Rotation.value) > 0.0f
                     ? fallbackResetFrame
                     : LastEvaluatedTieFrame;
@@ -86,10 +123,12 @@ namespace Babinski.Physics.Solver
                 TotalSimulatedTime = 0.0;
                 LastSubstepCount = 0;
                 LastEvaluatedTieFrame = frame;
+                LastFinalViolations = default;
                 State.ResetPose(frame);
             }
             else
             {
+                Profile = next;
                 State.ApplyProfileParameters(Profile);
             }
         }
@@ -107,6 +146,7 @@ namespace Babinski.Physics.Solver
             TotalSimulatedTime = 0.0;
             LastSubstepCount = 0;
             LastEvaluatedTieFrame = tieFrame;
+            LastFinalViolations = default;
             State.ResetPose(tieFrame, customRootOffsets);
         }
 
@@ -195,6 +235,7 @@ namespace Babinski.Physics.Solver
 
                 job.Run();
 
+                LastFinalViolations = ConvertFromNative(State.LastFinalViolationsBuffer[0]);
                 LastEvaluatedTieFrame = tieFramePair.Evaluate(1.0f);
                 for (int k = 0; k < substepCount; k++)
                 {
@@ -229,7 +270,7 @@ namespace Babinski.Physics.Solver
             ValidateTieFramePair(tieFramePair);
             if (substepCount > 0 && dt > 0.0f && math.isfinite(dt))
             {
-                ValidateCompliancesForBurstJob();
+                ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
             }
 
             // 呼び出し側が Allocator.Temp のカスタムオフセットを渡した場合でも Job 安全に実行できるよう、
@@ -282,6 +323,9 @@ namespace Babinski.Physics.Solver
                 Velocities = State.Velocities,
                 InvMasses = State.InvMasses,
                 CollisionRadii = State.CollisionRadii,
+                Step45SplitImpulseBeforePositions = State.Step45SplitImpulseBeforePositions,
+                StrictDistancePositionDeltas = State.StrictDistancePositionDeltas,
+                LastFinalViolationsBuffer = State.LastFinalViolationsBuffer,
 
                 Orientations = State.Orientations,
                 PrevOrientations = State.PrevOrientations,
@@ -295,12 +339,26 @@ namespace Babinski.Physics.Solver
                 LambdaBendTwist = State.LambdaBendTwist,
                 LambdaRootOrientation = State.LambdaRootOrientation,
                 LambdaGrabPin = State.LambdaGrabPin,
+                BodyContactSlots = State.BodyContactSlots,
+                BodyContactSlotCounts = State.BodyContactSlotCounts,
                 GrabPinTensionsNewtons = State.GrabPinTensionsNewtons,
                 GrabPinSlipped = State.GrabPinSlipped,
 
                 SpatialHashHeads = State.SpatialHashHeads,
                 SpatialHashNext = State.SpatialHashNext,
                 SpatialHashCellCoords = State.SpatialHashCellCoords,
+                SpatialHashContactCounts = State.SpatialHashContactCounts,
+
+                StretchScratchDirs = State.StretchScratchDirs,
+                StretchScratchDiag = State.StretchScratchDiag,
+                StretchScratchUpper = State.StretchScratchUpper,
+                StretchScratchRhs = State.StretchScratchRhs,
+                BendScratchLower = State.BendScratchLower,
+                BendScratchDiag = State.BendScratchDiag,
+                BendScratchUpper = State.BendScratchUpper,
+                BendScratchRhs = State.BendScratchRhs,
+                BendScratchRefRotations = State.BendScratchRefRotations,
+                BendScratchDeltaThetas = State.BendScratchDeltaThetas,
 
                 RodRootOffsets = rootOffsets
             };
@@ -322,7 +380,7 @@ namespace Babinski.Physics.Solver
             LastEvaluatedTieFrame = currTie;
             TotalSimulatedTime += dt;
 
-            // Step 1: 前状態退避・ラグランジュ乗数ゼロクリア・非アクティブ掴みピンのリセット
+            // Step 1: 前状態退避・ラグランジュ乗数＆累積接触履歴ゼロクリア・非アクティブ掴みピンのリセット
             State.ClearLagrangeMultipliers();
             Stage2Constraints.PrepareGrabPinsForSubstep(State, stage2Input);
 
@@ -361,28 +419,34 @@ namespace Babinski.Physics.Solver
             }
 
             // Step 4: XPBD 制約射影ループ
-            // 掴みピン・ロッド間反発を先に解決し、Stretch-Shear (Root-to-Tip) で厳格非伸縮性を保った上で
-            // 最終段の動的インタラクション球・ボディ SDF 衝突で貫通ゼロとクーロン摩擦を確定させる。
+            // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（Root-to-Tip Stretch-Shear →
+            // O(N) 三重対角 Axial Stretch → 完全 3x3 ブロック対称 SPD Bend-Twist/Root）→ 動的インタラクション球 → ボディ SDF 衝突。
+            // 臨界減衰比 zeta ~ beta * sqrt(k) を硬さスライダー全域で一定に保つため、実効減衰比を 1 / sqrt(StiffnessScale) で正規化する
+            // （標準 StiffnessScale = 1.0 では完全不変）。
             int iterations = Config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
+            float effectiveDampingBeta = (float)((double)Config.ConstraintDampingBeta / math.sqrt(math.max((double)HairProfile.MinStiffnessScale, (double)Profile.StiffnessScale)));
 
             for (int iter = 0; iter < iterations; iter++)
             {
                 Stage2Constraints.ProjectGrabPins(State, stage2Input, dt, currTau);
                 RodRepulsionConstraints.Project(State, Profile, Config, dt, repulsionRelaxation);
 
-                for (int r = 0; r < State.RodCount; r++)
+                for (int elasticSub = 0; elasticSub < ElasticSubIterationsPerConstraintIteration; elasticSub++)
                 {
-                    CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
-                    CosseratRodConstraints.ProjectBendTwistRootToTip(State, r, dt, Config.ConstraintDampingBeta);
-                    CosseratRodConstraints.ProjectRootOrientation(
-                        State,
-                        r,
-                        currTie.Rotation,
-                        prevTie.Rotation,
-                        Config.RootOrientationCompliance,
-                        Config.ConstraintDampingBeta,
-                        dt);
+                    for (int r = 0; r < State.RodCount; r++)
+                    {
+                        CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
+                        CosseratRodConstraints.SolveAxialStretchTridiagonal(State, r);
+                        CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                            State,
+                            r,
+                            currTie.Rotation,
+                            prevTie.Rotation,
+                            Config.RootOrientationCompliance,
+                            effectiveDampingBeta,
+                            dt);
+                    }
                 }
 
                 // 動的インタラクション球で毛束を押した直後にボディ SDF を最終確定させることで、
@@ -391,11 +455,190 @@ namespace Babinski.Physics.Solver
                 BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
             }
 
+            // Step 4.5: 最終状態共存保証ループ（非伸縮・ボディ SDF 非貫通・動的球非貫通・ロッド間反発）
+            // pass 0 から全4制約の残存違反量を無条件に実測し、clean 終了は実測結果 AllSatisfied のみで判定する。
+            // 位置更新の有無だけで収束扱いせず、動けずに違反が残る場合は明示的に LastFinalViolations へ記録する。
+            bool hasBodySdf = bodySdfRigPair.PrimitiveCount > 0;
+            bool hasDynamicSpheres = stage2Input.DynamicSphereCount > 0;
+            bool hasRodRepulsion = State.RodCount >= 2 && State.MaxCollisionRadius > 0.0f;
+
+            FinalConstraintViolations violations = MeasureFinalViolations(
+                bodySdfRigPair,
+                stage2Input,
+                hasBodySdf,
+                hasDynamicSpheres,
+                hasRodRepulsion,
+                currTau);
+
+            bool stalledNoMovement = false;
+
+            for (int pass = 0; pass < MaxFinalCoexistencePasses && !violations.AllSatisfied; pass++)
+            {
+                bool anyMoved = false;
+
+                if (violations.HasLengthViolation)
+                {
+                    for (int r = 0; r < State.RodCount; r++)
+                    {
+                        if (ExceedsRodLengthTolerance(State, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
+                        {
+                            ApplyStrictDistancePolishTracked(
+                                r,
+                                bodySdfRigPair,
+                                prevTau,
+                                currTau,
+                                out StrictDistanceProjectionResult rodResult);
+                            anyMoved |= rodResult.AnyMoved;
+                        }
+                    }
+                }
+
+                if ((anyMoved || violations.HasRepulsionViolation) && hasRodRepulsion)
+                {
+                    float repRelax = violations.HasRepulsionViolation ? 0.25f : 0.10f;
+                    anyMoved |= ApplyRodRepulsionSplitImpulse(dt, repRelax);
+                }
+
+                if ((anyMoved || violations.HasDynamicSphereViolation) && hasDynamicSpheres)
+                {
+                    Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
+                    anyMoved = true;
+                }
+
+                if ((anyMoved || violations.HasBodySdfViolation) && hasBodySdf)
+                {
+                    BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
+                    anyMoved = true;
+                }
+
+                violations = MeasureFinalViolations(
+                    bodySdfRigPair,
+                    stage2Input,
+                    hasBodySdf,
+                    hasDynamicSpheres,
+                    hasRodRepulsion,
+                    currTau);
+
+                if (violations.AllSatisfied)
+                {
+                    break;
+                }
+
+                if (!anyMoved)
+                {
+                    stalledNoMovement = true;
+                    break;
+                }
+            }
+
+            // ループ上限後の最終ガード: すべての判定を実測残存違反量で行い、最後の射影後に必ず4違反量を再検証する
+            const int maxFinalGuardPasses = 2;
+            for (int guardPass = 0; guardPass < maxFinalGuardPasses && !violations.AllSatisfied && !stalledNoMovement; guardPass++)
+            {
+                bool guardMoved = false;
+
+                if (violations.HasLengthViolation)
+                {
+                    for (int r = 0; r < State.RodCount; r++)
+                    {
+                        if (ExceedsRodLengthTolerance(State, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
+                        {
+                            ApplyStrictDistancePolishTracked(
+                                r,
+                                bodySdfRigPair,
+                                prevTau,
+                                currTau,
+                                out StrictDistanceProjectionResult rodResult);
+                            guardMoved |= rodResult.AnyMoved;
+                        }
+                    }
+
+                    violations = MeasureFinalViolations(
+                        bodySdfRigPair,
+                        stage2Input,
+                        hasBodySdf,
+                        hasDynamicSpheres,
+                        hasRodRepulsion,
+                        currTau);
+
+                    if (violations.AllSatisfied)
+                    {
+                        break;
+                    }
+                }
+
+                bool postMoved = false;
+                if (violations.HasRepulsionViolation && hasRodRepulsion)
+                {
+                    postMoved |= ApplyRodRepulsionSplitImpulse(dt, 0.25f);
+                }
+
+                if (violations.HasDynamicSphereViolation && hasDynamicSpheres)
+                {
+                    Stage2Constraints.ProjectDynamicSpheres(State, stage2Input, prevTau, currTau);
+                    postMoved = true;
+                }
+
+                if (violations.HasBodySdfViolation && hasBodySdf)
+                {
+                    BodySdfCollision.Project(State, bodySdfRigPair, Config, prevTau, currTau);
+                    postMoved = true;
+                }
+
+                if (postMoved)
+                {
+                    guardMoved = true;
+                    violations = MeasureFinalViolations(
+                        bodySdfRigPair,
+                        stage2Input,
+                        hasBodySdf,
+                        hasDynamicSpheres,
+                        hasRodRepulsion,
+                        currTau);
+
+                    if (violations.HasLengthViolation)
+                    {
+                        for (int r = 0; r < State.RodCount; r++)
+                        {
+                            if (ExceedsRodLengthTolerance(State, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
+                            {
+                                ApplyStrictDistancePolishTracked(
+                                    r,
+                                    bodySdfRigPair,
+                                    prevTau,
+                                    currTau,
+                                    out _);
+                            }
+                        }
+
+                        violations = MeasureFinalViolations(
+                            bodySdfRigPair,
+                            stage2Input,
+                            hasBodySdf,
+                            hasDynamicSpheres,
+                            hasRodRepulsion,
+                            currTau);
+                    }
+                }
+
+                if (violations.AllSatisfied || !guardMoved)
+                {
+                    break;
+                }
+            }
+
+            LastFinalViolations = violations;
+
             // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
+            // Step 4.5 の厳格非伸縮ポリッシュおよび幾何共存用ロッド間反発による位置補正は
+            // 呼び出しごとに PrevPositions へ即時 Split-Impulse 分離済みのため、
+            // Positions - PrevPositions は後段の非厳格補正の有無・向き・大きさによらず
+            // Split-Impulse 分のみを厳密除外した純物理変位となる。
             float invDt = 1.0f / dt;
+            double invDtD = 1.0 / (double)dt;
             for (int i = 0; i < nodeCount; i++)
             {
-                float3 vel = (State.Positions[i] - State.PrevPositions[i]) * invDt;
+                float3 vel = (float3)(((double3)State.Positions[i] - (double3)State.PrevPositions[i]) * invDtD);
                 State.Velocities[i] = CosseratMath.ClampMagnitude(vel, Config.MaxLinearSpeed);
             }
 
@@ -436,33 +679,363 @@ namespace Babinski.Physics.Solver
         /// Burst IJob 内部に例外送出を持ち込まずに、CosseratRodConstraints（PR #35）と同一の
         /// NaN / NegativeInfinity コンプライアンス契約を事前検証する（Zero-GC）。
         /// </summary>
-        private void ValidateCompliancesForBurstJob()
+        private static void ValidateCompliancesForBurstJob(PonytailState state, float rootCompliance)
         {
-            if (math.isnan(Config.RootOrientationCompliance) || float.IsNegativeInfinity(Config.RootOrientationCompliance))
+            if (math.isnan(rootCompliance) || float.IsNegativeInfinity(rootCompliance))
             {
-                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.");
+                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(rootCompliance));
             }
 
-            int jointCount = State.SegmentsPerRod - 1;
-            for (int r = 0; r < State.RodCount; r++)
+            int jointCount = state.SegmentsPerRod - 1;
+            for (int r = 0; r < state.RodCount; r++)
             {
                 for (int j = 0; j < jointCount; j++)
                 {
-                    int segA = State.GetSegmentIndex(r, j);
-                    float alphaBend = State.BendCompliances[segA];
-                    float alphaTwist = State.TwistCompliances[segA];
+                    int segA = state.GetSegmentIndex(r, j);
+                    float alphaBend = state.BendCompliances[segA];
+                    float alphaTwist = state.TwistCompliances[segA];
 
                     if (math.isnan(alphaBend) || float.IsNegativeInfinity(alphaBend))
                     {
-                        throw new ArgumentException("Bend compliance must not be NaN or NegativeInfinity.");
+                        throw new ArgumentException("Bend compliance must not be NaN or NegativeInfinity.", nameof(state));
                     }
 
                     if (math.isnan(alphaTwist) || float.IsNegativeInfinity(alphaTwist))
                     {
-                        throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.");
+                        throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.", nameof(state));
                     }
                 }
             }
+        }
+
+        private static FinalConstraintViolations ConvertFromNative(in FinalConstraintViolationsNative n)
+        {
+            return new FinalConstraintViolations
+            {
+                MaxRodTotalLengthRelError = n.MaxRodTotalLengthRelError,
+                MaxSegmentLengthRelError = n.MaxSegmentLengthRelError,
+                MaxBodySdfNodePenetration = n.MaxBodySdfNodePenetration,
+                MaxBodySdfMidpointPenetration = n.MaxBodySdfMidpointPenetration,
+                MaxDynamicSpherePenetration = n.MaxDynamicSpherePenetration,
+                MaxRepulsionOverlapRatio = n.MaxRepulsionOverlapRatio,
+                HasLengthViolation = n.HasLengthViolation != 0,
+                HasBodySdfViolation = n.HasBodySdfViolation != 0,
+                HasDynamicSphereViolation = n.HasDynamicSphereViolation != 0,
+                HasRepulsionViolation = n.HasRepulsionViolation != 0
+            };
+        }
+
+        private FinalConstraintViolations MeasureFinalViolations(
+            in BodySdfRigPair rigPair,
+            in Stage2Input stage2Input,
+            bool hasBodySdf,
+            bool hasDynamicSpheres,
+            bool hasRodRepulsion,
+            float currTau)
+        {
+            FinalConstraintViolations v = default;
+
+            // 1. 長さ違反量（全ロッド・全セグメントを無条件実測）
+            float segLen = State.SegmentLength;
+            if (segLen > 0.0f && math.isfinite(segLen))
+            {
+                double segLenD = segLen;
+                double expectedTotalD = segLenD * State.SegmentsPerRod;
+                double maxSegRelErrD = 0.0;
+                double maxTotalRelErrD = 0.0;
+                for (int r = 0; r < State.RodCount; r++)
+                {
+                    double totalLenD = 0.0;
+                    bool rodFinite = true;
+                    for (int j = 0; j < State.SegmentsPerRod; j++)
+                    {
+                        int idxA = State.GetNodeIndex(r, j);
+                        int idxB = idxA + 1;
+                        double dist = math.length((double3)State.Positions[idxB] - (double3)State.Positions[idxA]);
+                        if (!math.isfinite(dist))
+                        {
+                            maxSegRelErrD = double.PositiveInfinity;
+                            maxTotalRelErrD = double.PositiveInfinity;
+                            rodFinite = false;
+                            break;
+                        }
+
+                        double segRelErr = math.abs(dist - segLenD) / segLenD;
+                        maxSegRelErrD = math.max(maxSegRelErrD, segRelErr);
+                        totalLenD += dist;
+                    }
+
+                    if (rodFinite)
+                    {
+                        double totalRelErr = math.abs(totalLenD - expectedTotalD) / expectedTotalD;
+                        maxTotalRelErrD = math.max(maxTotalRelErrD, totalRelErr);
+                    }
+                }
+
+                v.MaxSegmentLengthRelError = (float)maxSegRelErrD;
+                v.MaxRodTotalLengthRelError = (float)maxTotalRelErrD;
+                v.HasLengthViolation =
+                    !math.isfinite(v.MaxRodTotalLengthRelError) ||
+                    !math.isfinite(v.MaxSegmentLengthRelError) ||
+                    v.MaxRodTotalLengthRelError > StrictPolishRodTriggerRelError ||
+                    v.MaxSegmentLengthRelError > StrictPolishSegmentTriggerRelError;
+            }
+
+            // 2. ボディ SDF 貫通量（節点は midpoint 設定や pass 番号に依存せず無条件実測）
+            if (hasBodySdf)
+            {
+                double clearanceD = math.max(0.0, (double)Config.BodySurfaceClearanceMeters);
+                bool checkMidpoints = Config.EnableSegmentMidpointSdfProjection;
+
+                for (int r = 0; r < State.RodCount; r++)
+                {
+                    for (int i = 1; i < State.NodesPerRod; i++)
+                    {
+                        int nodeIdx = State.GetNodeIndex(r, i);
+                        if (State.InvMasses[nodeIdx] <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        float contactMargin = (float)((double)State.CollisionRadii[nodeIdx] + clearanceD);
+                        float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, State.Positions[nodeIdx]);
+                        if (!math.isfinite(d))
+                        {
+                            v.MaxBodySdfNodePenetration = float.PositiveInfinity;
+                            continue;
+                        }
+
+                        v.MaxBodySdfNodePenetration = math.max(v.MaxBodySdfNodePenetration, contactMargin - d);
+                    }
+
+                    if (checkMidpoints)
+                    {
+                        for (int i = 0; i < State.SegmentsPerRod; i++)
+                        {
+                            int idxA = State.GetNodeIndex(r, i);
+                            int idxB = idxA + 1;
+                            if ((double)State.InvMasses[idxA] + (double)State.InvMasses[idxB] <= 0.0)
+                            {
+                                continue;
+                            }
+
+                            float3 mid = (float3)(0.5 * ((double3)State.Positions[idxA] + (double3)State.Positions[idxB]));
+                            float midMargin = (float)(0.5 * ((double)State.CollisionRadii[idxA] + (double)State.CollisionRadii[idxB]) + clearanceD);
+                            float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
+                            if (!math.isfinite(dMid))
+                            {
+                                v.MaxBodySdfMidpointPenetration = float.PositiveInfinity;
+                                continue;
+                            }
+
+                            v.MaxBodySdfMidpointPenetration = math.max(v.MaxBodySdfMidpointPenetration, midMargin - dMid);
+                        }
+                    }
+                }
+
+                v.HasBodySdfViolation =
+                    !math.isfinite(v.MaxBodySdfNodePenetration) ||
+                    v.MaxBodySdfNodePenetration > FinalSdfViolationToleranceMeters ||
+                    (checkMidpoints && (
+                        !math.isfinite(v.MaxBodySdfMidpointPenetration) ||
+                        v.MaxBodySdfMidpointPenetration > FinalMidpointSdfViolationToleranceMeters));
+            }
+
+            // 3. 動的インタラクション球貫通量（自由節点＋可動線分最近点）
+            if (hasDynamicSpheres)
+            {
+                const double degenerateSegLenSq = 1.0e-12;
+                int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
+                for (int s = 0; s < count; s++)
+                {
+                    DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
+                    if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    double3 centerD = (double3)sphere.EvaluateCenter(currTau);
+                    if (!math.all(math.isfinite(centerD)))
+                    {
+                        continue;
+                    }
+
+                    double sphereRadiusD = sphere.Radius;
+                    for (int r = 0; r < State.RodCount; r++)
+                    {
+                        for (int i = 1; i < State.NodesPerRod; i++)
+                        {
+                            int idx = State.GetNodeIndex(r, i);
+                            if (State.InvMasses[idx] <= 0.0f)
+                            {
+                                continue;
+                            }
+
+                            double minDist = sphereRadiusD + (double)State.CollisionRadii[idx];
+                            double dist = math.length((double3)State.Positions[idx] - centerD);
+                            if (!math.isfinite(dist))
+                            {
+                                v.MaxDynamicSpherePenetration = float.PositiveInfinity;
+                                continue;
+                            }
+
+                            v.MaxDynamicSpherePenetration = math.max(v.MaxDynamicSpherePenetration, (float)(minDist - dist));
+                        }
+
+                        for (int i = 0; i < State.SegmentsPerRod; i++)
+                        {
+                            int idxA = State.GetNodeIndex(r, i);
+                            int idxB = idxA + 1;
+                            if (State.InvMasses[idxA] <= 0.0f || State.InvMasses[idxB] <= 0.0f)
+                            {
+                                continue;
+                            }
+
+                            double3 xA = (double3)State.Positions[idxA];
+                            double3 xB = (double3)State.Positions[idxB];
+                            double3 seg = xB - xA;
+                            double segLenSq = math.lengthsq(seg);
+                            double t = segLenSq > degenerateSegLenSq
+                                ? math.saturate(math.dot(centerD - xA, seg) / segLenSq)
+                                : 0.5;
+                            double b0 = 1.0 - t;
+                            double3 closest = b0 * xA + t * xB;
+                            double segRadius = b0 * (double)State.CollisionRadii[idxA] + t * (double)State.CollisionRadii[idxB];
+                            double minDist = sphereRadiusD + segRadius;
+                            double dist = math.length(closest - centerD);
+                            if (!math.isfinite(dist))
+                            {
+                                v.MaxDynamicSpherePenetration = float.PositiveInfinity;
+                                continue;
+                            }
+
+                            v.MaxDynamicSpherePenetration = math.max(v.MaxDynamicSpherePenetration, (float)(minDist - dist));
+                        }
+                    }
+                }
+
+                v.HasDynamicSphereViolation =
+                    !math.isfinite(v.MaxDynamicSpherePenetration) ||
+                    v.MaxDynamicSpherePenetration > FinalDynamicSphereViolationToleranceMeters;
+            }
+
+            // 4. ロッド間反発重なり率（body/dynamic の有無や pass 番号に依存せず無条件実測）
+            if (hasRodRepulsion)
+            {
+                v.MaxRepulsionOverlapRatio = RodRepulsionConstraints.ComputeMaxPairwiseOverlapRatio(State, minLocalNodeIndex: 2);
+                v.HasRepulsionViolation =
+                    !math.isfinite(v.MaxRepulsionOverlapRatio) ||
+                    v.MaxRepulsionOverlapRatio > FinalRepulsionMaxOverlapRatio;
+            }
+
+            return v;
+        }
+
+        private bool ApplyStrictDistancePolishTracked(
+            int rodIndex,
+            in BodySdfRigPair bodySdfRigPair,
+            float prevTau,
+            float currTau,
+            out StrictDistanceProjectionResult rodResult)
+        {
+            int baseNode = State.GetNodeIndex(rodIndex, 0);
+            int nodesPerRod = State.NodesPerRod;
+            for (int local = 0; local < nodesPerRod; local++)
+            {
+                int idx = baseNode + local;
+                State.Step45SplitImpulseBeforePositions[idx] = State.Positions[idx];
+            }
+
+            bool moved = CosseratRodConstraints.ProjectDistanceStrictRootToTip(
+                State,
+                rodIndex,
+                bodySdfRigPair,
+                Config,
+                prevTau,
+                currTau,
+                out rodResult);
+
+            if (moved)
+            {
+                for (int local = 0; local < nodesPerRod; local++)
+                {
+                    int idx = baseNode + local;
+                    if (State.InvMasses[idx] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 delta = State.Positions[idx] - State.Step45SplitImpulseBeforePositions[idx];
+                    if (math.all(math.isfinite(delta)) && math.lengthsq(delta) > 0.0f)
+                    {
+                        State.PrevPositions[idx] += delta;
+                        State.StrictDistancePositionDeltas[idx] += delta;
+                    }
+                }
+            }
+
+            return moved;
+        }
+
+        private bool ApplyRodRepulsionSplitImpulse(float dt, float relaxation)
+        {
+            int nodeCount = State.TotalNodeCount;
+            for (int i = 0; i < nodeCount; i++)
+            {
+                State.Step45SplitImpulseBeforePositions[i] = State.Positions[i];
+            }
+
+            bool moved = RodRepulsionConstraints.Project(State, Profile, Config, dt, relaxation);
+            if (moved)
+            {
+                for (int i = 0; i < nodeCount; i++)
+                {
+                    if (State.InvMasses[i] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 delta = State.Positions[i] - State.Step45SplitImpulseBeforePositions[i];
+                    if (math.all(math.isfinite(delta)) && math.lengthsq(delta) > 0.0f)
+                    {
+                        State.PrevPositions[i] += delta;
+                    }
+                }
+            }
+
+            return moved;
+        }
+
+        private static bool ExceedsRodLengthTolerance(
+            PonytailState state,
+            int rodIndex,
+            float maxTotalRelError,
+            float maxSegmentRelError)
+        {
+            float segLen = state.SegmentLength;
+            if (segLen <= 0.0f || !math.isfinite(segLen))
+            {
+                return false;
+            }
+
+            double segLenD = segLen;
+            double segTol = segLenD * (double)maxSegmentRelError;
+            double totalLen = 0.0;
+            for (int j = 0; j < state.SegmentsPerRod; j++)
+            {
+                int idxA = state.GetNodeIndex(rodIndex, j);
+                int idxB = idxA + 1;
+                double dist = math.length((double3)state.Positions[idxB] - (double3)state.Positions[idxA]);
+                if (!math.isfinite(dist) || math.abs(dist - segLenD) > segTol)
+                {
+                    return true;
+                }
+
+                totalLen += dist;
+            }
+
+            double expectedTotal = segLenD * state.SegmentsPerRod;
+            return math.abs(totalLen - expectedTotal) > expectedTotal * (double)maxTotalRelError;
         }
 
         private void EnsureNotDisposed()
