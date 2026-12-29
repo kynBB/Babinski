@@ -233,6 +233,9 @@ namespace Babinski.Unity.Tests
                 // 5. OnDisable で外部抑止フラグがすべて解除されること
                 controller.SetMode(Stage2InteractionMode.HeadDrag);
                 controller.enabled = false;
+                typeof(Stage2InteractionController)
+                    .GetMethod("OnDisable", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(controller, null);
                 Assert.IsFalse(orbitCam.ExternalSuppressLeftDragOrbit);
                 Assert.IsFalse(lookAt.ExternalSuppression);
                 Assert.IsFalse(motionDriver.ExternalSuppression);
