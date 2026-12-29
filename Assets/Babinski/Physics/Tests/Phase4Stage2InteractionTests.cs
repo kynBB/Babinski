@@ -18,7 +18,7 @@ namespace Babinski.Physics.Tests
     /// - レイキャスト最寄り自由節ピッキング＆最大4本つまみクラスタ構築（第0固定根元除外）
     /// - 複数ロッド掴みクラスタのサブステップ補間追従・非伸縮性維持・保持限界超過時の自然すり抜け＆再掴み復帰
     /// - 指球体によるかき分けおよび手のひら球体による肩前運びでのボディ SDF 貫通ゼロ・速度クランプ・非伸縮性
-    /// - 頭ドラッグドライバの角速度・角加速度ハードクランプ・可動域ガード・NaN 耐性・1フレーム遅延ゼロ同期
+    /// - 頭ドラッグドライバの角速度・角加速度ハードクランプ・実角度差分整合・境界テレメトリ整合・可動域ガード・NaN 耐性・1フレーム遅延ゼロ同期
     /// </summary>
     public sealed class Phase4Stage2InteractionTests
     {
@@ -313,10 +313,15 @@ namespace Babinski.Physics.Tests
 
             bool observedSpeedClamp = false;
             bool observedAccelClamp = false;
+            float maxMeasuredFrameAngSpeed = 0.0f;
+            float3 prevOutputAngles = float3.zero;
 
             // 1. +1000 deg / -1000 deg への極端なフルスイング反転（15フレーム保持）を与え、角加速度・角速度クランプ双方を発火させる
             for (int f = 0; f < 60; f++)
             {
+                float3 prevStateAngles = state.AnglesDeg;
+                float3 prevStateAngVel = state.AngularVelocityDegPerSec;
+
                 float sign = (f % 30 < 15) ? 1.0f : -1.0f;
                 HeadDragInput violent = new HeadDragInput
                 {
@@ -339,17 +344,41 @@ namespace Babinski.Physics.Tests
                 Assert.LessOrEqual(math.abs(output.AnglesDeg.z), cfg.MaxRollDegrees + 1e-3f);
                 Assert.LessOrEqual(math.length(output.RootPositionOffset), cfg.MaxLinearOffsetMeters + 1e-4f);
 
-                // 角速度・角加速度ハードクランプ
+                // 角速度・角加速度ハードクランプ（出力メトリクス）
                 Assert.LessOrEqual(output.AngularSpeedDegPerSec, cfg.MaxAngularSpeedDegPerSec + 1e-2f);
                 Assert.LessOrEqual(output.AngularAccelDegPerSecSq, cfg.MaxAngularAccelDegPerSecSq + 1.0f);
                 Assert.LessOrEqual(output.LinearSpeedMetersPerSec, cfg.MaxLinearSpeedMetersPerSec + 1e-3f);
 
+                // Issue #41 回帰: 出力メトリクス任せにせず、前フレーム実角度・実角速度差分との整合を独立検証する
+                float measuredStateAngSpeed = math.length(state.AnglesDeg - prevStateAngles) / frameDt;
+                float measuredStateAngAccel = math.length(state.AngularVelocityDegPerSec - prevStateAngVel) / frameDt;
+                float measuredOutputPitchYawSpeed = math.length(output.AnglesDeg.xy - prevOutputAngles.xy) / frameDt;
+                maxMeasuredFrameAngSpeed = math.max(maxMeasuredFrameAngSpeed, measuredStateAngSpeed);
+
+                Assert.LessOrEqual(
+                    measuredStateAngSpeed,
+                    cfg.MaxAngularSpeedDegPerSec + 1e-2f,
+                    $"Actual frame angle delta speed ({measuredStateAngSpeed:F2} deg/s) exceeded clamp at frame {f}.");
+                Assert.LessOrEqual(
+                    measuredStateAngAccel,
+                    cfg.MaxAngularAccelDegPerSecSq + 1.0f,
+                    $"Actual frame angular velocity delta accel ({measuredStateAngAccel:F2} deg/s^2) exceeded clamp at frame {f}.");
+                Assert.LessOrEqual(
+                    measuredOutputPitchYawSpeed,
+                    cfg.MaxAngularSpeedDegPerSec + 1e-2f,
+                    $"Actual output pitch/yaw delta speed ({measuredOutputPitchYawSpeed:F2} deg/s) exceeded clamp at frame {f}.");
+
+                prevOutputAngles = output.AnglesDeg;
                 observedSpeedClamp |= output.WasAngularSpeedClamped;
                 observedAccelClamp |= output.WasAngularAccelClamped;
             }
 
             Assert.IsTrue(observedAccelClamp, "Violent reversals must engage angular acceleration clamp.");
             Assert.IsTrue(observedSpeedClamp, "Sustained full-range violent swings must engage angular speed clamp.");
+            Assert.Greater(
+                maxMeasuredFrameAngSpeed,
+                cfg.MaxAngularSpeedDegPerSec * 0.5f,
+                $"Actual angle delta speed must reflect genuine swing motion rather than remaining near zero (max={maxMeasuredFrameAngSpeed:F2} deg/s).");
 
             // 2. M3: NaN 入力でも出力（HumanoidDelta・RootPositionOffset・各回転）および state の角度・並進すべてが有限であること
             HeadDragInput nanInput = new HeadDragInput
@@ -391,6 +420,62 @@ namespace Babinski.Physics.Tests
 
             Assert.Less(math.length(released.AnglesDeg), 1.0f, "Head should smoothly return to neutral after release.");
             Assert.Less(math.length(released.RootPositionOffset), 0.002f);
+        }
+
+        [Test]
+        public void HeadDragSolver_AngularAccelTelemetryMatchesPostClampVelocityAtBounds()
+        {
+            // Issue #41 回帰:
+            // 可動域境界で ClampAnglesAndVelocityAtBounds が外向き角速度をゼロ化した際、
+            // LastAngularAccelDegPerSecSq / AngularAccelDegPerSecSq が並進側と対称に
+            // クランプ後の実速度変化 (nextVel - prevVel) / subDt と厳密一致することを検証する。
+            HeadDragConfig cfg = HeadDragConfig.Default;
+            const float singleSubstepDt = 1.0f / 240.0f;
+
+            HeadDragState state = HeadDragState.Zero;
+            state.AnglesDeg = new float3(0.0f, cfg.MaxYawDegrees, 0.0f);
+            state.AngularVelocityDegPerSec = new float3(0.0f, 120.0f, 0.0f);
+            state.LinearOffsetMeters = new float3(cfg.MaxLinearOffsetMeters, 0.0f, 0.0f);
+            state.LinearVelocityMetersPerSec = new float3(0.5f, 0.0f, 0.0f);
+
+            HeadDragInput pushIntoBound = new HeadDragInput
+            {
+                TargetAnglesDeg = new float3(0.0f, cfg.MaxYawDegrees + 50.0f, 0.0f),
+                TargetLinearOffsetMeters = new float3(cfg.MaxLinearOffsetMeters + 0.10f, 0.0f, 0.0f),
+                IsDragging = true,
+                AutoReturnOnRelease = false
+            };
+
+            float3 prevAngVel = state.AngularVelocityDegPerSec;
+            float3 prevLinVel = state.LinearVelocityMetersPerSec;
+            HeadDragOutput clampStep = HeadDragSolver.Step(ref state, pushIntoBound, singleSubstepDt, cfg);
+
+            Assert.AreEqual(cfg.MaxYawDegrees, state.AnglesDeg.y, 1e-5f);
+            Assert.AreEqual(0.0f, state.AngularVelocityDegPerSec.y, 1e-6f, "Outward yaw velocity must be clamped to 0 at MaxYawDegrees.");
+            Assert.AreEqual(0.0f, state.LinearVelocityMetersPerSec.x, 1e-6f, "Outward linear velocity must be clamped to 0 at MaxLinearOffsetMeters.");
+
+            float expectedYawAccel = (state.AngularVelocityDegPerSec.y - prevAngVel.y) / singleSubstepDt;
+            float expectedLinAccel = (state.LinearVelocityMetersPerSec.x - prevLinVel.x) / singleSubstepDt;
+            Assert.AreEqual(
+                expectedYawAccel,
+                state.LastAngularAccelDegPerSecSq.y,
+                1e-2f,
+                "LastAngularAccelDegPerSecSq must reflect post-clamp velocity change symmetrically with linear acceleration.");
+            Assert.AreEqual(
+                math.length(state.LastAngularAccelDegPerSecSq),
+                clampStep.AngularAccelDegPerSecSq,
+                1e-2f,
+                "HeadDragOutput.AngularAccelDegPerSecSq must match LastAngularAccelDegPerSecSq magnitude.");
+            Assert.AreEqual(
+                expectedLinAccel,
+                state.LastLinearAccelMetersPerSecSq.x,
+                1e-3f);
+
+            // 境界に張り付き続ける次サブステップでは角・並進ともに速度変化ゼロ -> 実効加速度ゼロとなること
+            HeadDragOutput heldStep = HeadDragSolver.Step(ref state, pushIntoBound, singleSubstepDt, cfg);
+            Assert.AreEqual(0.0f, math.length(state.LastAngularAccelDegPerSecSq), 1e-5f, "Held bound state must report 0 angular acceleration.");
+            Assert.AreEqual(0.0f, heldStep.AngularAccelDegPerSecSq, 1e-5f, "Held bound output must report 0 angular acceleration.");
+            Assert.AreEqual(0.0f, math.length(state.LastLinearAccelMetersPerSecSq), 1e-5f, "Held bound state must report 0 linear acceleration.");
         }
 
         [Test]

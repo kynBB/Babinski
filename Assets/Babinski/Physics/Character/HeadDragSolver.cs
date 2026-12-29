@@ -227,15 +227,15 @@ namespace Babinski.Physics.Character
                     }
 
                     float3 nextAngVel = CosseratMath.ClampMagnitude(nextAngVelRaw, cfg.MaxAngularSpeedDegPerSec);
-                    float3 effectiveAngAccel = (nextAngVel - state.AngularVelocityDegPerSec) / subDt;
                     float3 nextAngles = state.AnglesDeg + nextAngVel * subDt;
 
-                    // 可動域境界で外向き速度をゼロ化して張り付き・振動を防止
+                    // 可動域境界で外向き速度をゼロ化して張り付き・振動を防止し、
+                    // 並進側と対称に境界クランプ後の実速度変化から実効角加速度を確定する
                     ClampAnglesAndVelocityAtBounds(ref nextAngles, ref nextAngVel, cfg);
 
+                    state.LastAngularAccelDegPerSecSq = (nextAngVel - state.AngularVelocityDegPerSec) / subDt;
                     state.AnglesDeg = nextAngles;
                     state.AngularVelocityDegPerSec = nextAngVel;
-                    state.LastAngularAccelDegPerSecSq = effectiveAngAccel;
 
                     // 2. 並進スウェイ（加速度・速度・最大変位クランプ）
                     float3 rawLinAccel = kLin * (targetLinear - state.LinearOffsetMeters) - cLin * state.LinearVelocityMetersPerSec;
@@ -274,7 +274,7 @@ namespace Babinski.Physics.Character
                 state.LastLinearAccelMetersPerSecSq = float3.zero;
             }
 
-            return BuildOutput(state, cfg, speedClamped, accelClamped);
+            return BuildOutputSanitized(state, cfg, speedClamped, accelClamped);
         }
 
         public static HeadDragOutput BuildOutput(
@@ -284,7 +284,15 @@ namespace Babinski.Physics.Character
             bool accelClamped = false)
         {
             HeadDragConfig cfg = rawConfig.Sanitized();
+            return BuildOutputSanitized(state, cfg, speedClamped, accelClamped);
+        }
 
+        private static HeadDragOutput BuildOutputSanitized(
+            in HeadDragState state,
+            in HeadDragConfig cfg,
+            bool speedClamped,
+            bool accelClamped)
+        {
             float pitchDeg = state.AnglesDeg.x;
             float yawDeg = state.AnglesDeg.y;
             float rollDeg = math.clamp(

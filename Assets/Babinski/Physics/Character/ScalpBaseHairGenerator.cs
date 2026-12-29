@@ -63,7 +63,7 @@ namespace Babinski.Physics.Character
         public BaseHairGenerationConfig Sanitized()
         {
             BaseHairGenerationConfig c = this;
-            c.HeadRadiiLocal = math.max(c.HeadRadiiLocal, new float3(0.03f));
+            c.HeadRadiiLocal = math.max(c.HeadRadiiLocal, new float3(ScalpBaseHairGenerator.MinHeadEllipsoidRadiusMeters));
             c.SurfaceLoftMeters = math.clamp(c.SurfaceLoftMeters, 0.0005f, 0.025f);
             c.CrownLoftBoostMeters = math.clamp(c.CrownLoftBoostMeters, 0.0f, 0.020f);
             c.TieBundleDiskRadiusMeters = math.clamp(c.TieBundleDiskRadiusMeters, 0.003f, 0.035f);
@@ -83,6 +83,9 @@ namespace Babinski.Physics.Character
     /// </summary>
     public static class ScalpBaseHairGenerator
     {
+        /// <summary>頭部楕円球 SDF 距離評価・外側射影で共通適用する最小半径下限 [m]。</summary>
+        internal const float MinHeadEllipsoidRadiusMeters = 0.03f;
+
         /// <summary>
         /// 頭皮サンプル群から頭部ローカル空間の集束ガイドカーブ群を生成して outputNodes へ書き込む。
         /// 結び目位置スライダー（ハイポニー〜ローポニー）操作時のみ呼び出し、通常フレームは頭ボーン変換のみ行う。
@@ -129,19 +132,18 @@ namespace Babinski.Physics.Character
                 float3 midDirEllipsoid = ComputeSafeMidpointDirection(startDirEllipsoid, tieDirEllipsoid, sample.Region);
 
                 // 結び目開口内の進入オフセット（頭頂は上・左右側頭は左右・後頭下部は下へ自然整列させねじれ交差を防止）
+                // 射影が退化した場合も零ベクトルへ潰さず math.normalizesafe による決定的な単位方向へフォールバックする
                 float3 startFromTie = startPos - tiePos;
                 float2 tiePlaneProj = new float2(
                     math.dot(startFromTie, tieRight),
                     math.dot(startFromTie, tieUp));
                 float projLen = math.length(tiePlaneProj);
+                float2 fallbackPlaneDir = math.normalizesafe(
+                    new float2(startDirEllipsoid.x, startDirEllipsoid.y),
+                    new float2(0.0f, 1.0f));
                 float2 tiePlaneDir = projLen > 1e-5f
                     ? (tiePlaneProj / projLen)
-                    : new float2(math.clamp(startDirEllipsoid.x, -1.0f, 1.0f), math.clamp(startDirEllipsoid.y, -1.0f, 1.0f));
-                float dirNorm = math.length(tiePlaneDir);
-                if (dirNorm > 1.0f)
-                {
-                    tiePlaneDir /= dirNorm;
-                }
+                    : fallbackPlaneDir;
 
                 // 結び目開口の内側 75% 以内に収束させ、ヘアゴムから毛束がはみ出さないようにする
                 float ringFrac = sample.Region == ScalpRegion.Crown ? 0.55f : 0.72f;
@@ -247,7 +249,7 @@ namespace Babinski.Physics.Character
         /// </summary>
         public static float EvaluateHeadEllipsoidDistance(float3 localPos, float3 headCenterLocal, float3 headRadiiLocal)
         {
-            float3 r = math.max(headRadiiLocal, new float3(0.03f));
+            float3 r = math.max(headRadiiLocal, new float3(MinHeadEllipsoidRadiusMeters));
             float3 p = localPos - headCenterLocal;
             float k0 = math.length(p / r);
             if (k0 < 1e-6f)
@@ -334,14 +336,15 @@ namespace Babinski.Physics.Character
 
         private static float3 ProjectOutsideHeadEllipsoid(float3 localPos, float3 headCenter, float3 headRadii, float minClearance)
         {
-            float d = EvaluateHeadEllipsoidDistance(localPos, headCenter, headRadii);
+            float3 clampedRadii = math.max(headRadii, new float3(MinHeadEllipsoidRadiusMeters));
+            float d = EvaluateHeadEllipsoidDistance(localPos, headCenter, clampedRadii);
             if (d >= minClearance)
             {
                 return localPos;
             }
 
             float3 rel = localPos - headCenter;
-            float3 normal = math.normalizesafe(rel / (headRadii * headRadii), math.normalizesafe(rel, new float3(0.0f, 1.0f, 0.0f)));
+            float3 normal = math.normalizesafe(rel / (clampedRadii * clampedRadii), math.normalizesafe(rel, new float3(0.0f, 1.0f, 0.0f)));
             return localPos + normal * (minClearance - d);
         }
 
