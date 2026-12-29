@@ -308,6 +308,10 @@ namespace Babinski.Physics.Tests
         [Test]
         public void Hs2ShoulderTuning_RestsOnShoulderAtGentleTiltAndSlidesOffAtSteepTilt()
         {
+            // 本テストは肩上へ接地・静定済みの定常状態における「8° 緩傾斜での静止摩擦保持」と
+            // 「8° -> 42° 連続遷移での肩滑り落ち」を分離検証する。
+            // 水平 ResetPose からの初期落下・静定時間自体は別テスト
+            // Hs2ShoulderTuning_SettlesFromResetPoseOntoGentleShoulderWithinExpectedTime で独立担保する。
             HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
             BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
 
@@ -324,16 +328,17 @@ namespace Babinski.Physics.Tests
             HumanoidBonePoseSnapshot prevPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, initialDelta);
             TieFrame prevTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(prevPose, fit, tieElevationDegrees: 8.0f);
 
-            // 単一ソルバで「緩傾斜(8°)保持 -> 急傾斜(42°)へ連続遷移 -> 急傾斜保持」を通しで検証する
+            // 単一ソルバで「事前静定 -> 緩傾斜(8°)定常保持 -> 急傾斜(42°)へ連続遷移 -> 急傾斜滑り落ち」を通しで検証する
             using var solver = new PonytailSolver(hairProfile, tunedConfig, prevTie, Allocator.Temp);
 
             float3 gentleTipLocalAtSettle = float3.zero;
             float3 gentleTipLocalEnd = float3.zero;
             int gentleContactNodes = 0;
+            float preSettleMaxPenetration = 0.0f;
             float maxPenetration = 0.0f;
 
-            // 水平 ResetPose から 8° 緩傾斜の肩・上背部 Smooth-Min SDF 上へ全ロッドが確実に接地・静定するまで事前静定（1.5 s）する
-            // （高減衰 beta=0.024 s では未静定のまま開始すると f=72 時点で一部ロッドが空中降下中のままになるため）
+            // 事前静定（1.5 s = 90 frames）: 水平 ResetPose から 8° 緩傾斜の肩・上背部 Smooth-Min SDF 上へ接地させ、
+            // 過渡落下時のめり込みは本計測の maxPenetration とは別変数 preSettleMaxPenetration で独立監査する
             TieFramePair initialStationaryTie = TieFramePair.Stationary(prevTie);
             BodySdfRigPair initialStationarySdf = BodySdfBoneRigBuilder.BuildRigPair(prevPose, prevPose, fit);
             for (int f = 0; f < 90; f++)
@@ -345,12 +350,16 @@ namespace Babinski.Physics.Tests
                     {
                         int idx = solver.State.GetNodeIndex(r, i);
                         float d = BodySdfEvaluator.EvaluateDistance(initialStationarySdf, 1.0f, solver.State.Positions[idx]);
-                        maxPenetration = math.max(maxPenetration, solver.State.CollisionRadii[idx] - d);
+                        preSettleMaxPenetration = math.max(preSettleMaxPenetration, solver.State.CollisionRadii[idx] - d);
                     }
                 }
             }
 
-            // t = 0.0..1.8s (108 frames): 8° 緩傾斜で肩・上背部 Smooth-Min SDF 上へ静定・保持
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+            Assert.LessOrEqual(preSettleMaxPenetration, 1.5e-3f, $"Shoulder tilt pre-settle penetration exceeded tolerance: {preSettleMaxPenetration:F5} m");
+
+            // 本計測（t = 0.0..4.0 s）:
+            // t = 0.0..1.8s (108 frames): 8° 緩傾斜での定常静止摩擦保持（f=72..108 のローカルドリフトを計測）
             // t = 1.8..2.6s (48 frames):  8° -> 42° へ連続遷移
             // t = 2.6..4.0s (84 frames): 42° 急傾斜で静止摩擦コーンを超えて肩から相対滑り落ち
             HumanoidBonePoseSnapshot currPose = prevPose;
@@ -374,7 +383,7 @@ namespace Babinski.Physics.Tests
                     }
                 }
 
-                if (f == 72) // t = 1.2s（緩傾斜静定後）
+                if (f == 72) // t = 1.2s（緩傾斜定常保持スナップショット開始）
                 {
                     gentleTipLocalAtSettle = ToTorsoLocal(currPose, ComputeMeanTipPosition(solver.State));
                 }
@@ -412,6 +421,79 @@ namespace Babinski.Physics.Tests
                 steepTipLocalEnd.x,
                 gentleTipLocalEnd.x + 0.03f,
                 $"Ponytail tip should slide downhill (+X in torso-local frame) at 42 deg tilt (gentleX={gentleTipLocalEnd.x:F4}, steepX={steepTipLocalEnd.x:F4}).");
+        }
+
+        [Test]
+        public void Hs2ShoulderTuning_SettlesFromResetPoseOntoGentleShoulderWithinExpectedTime()
+        {
+            // PR #57 §7 回帰: 事前静定なしの水平 ResetPose から 8° 緩傾斜の肩・上背部 SDF 上へ落下させ、
+            // 1.8 s 以内に複数節点が接地し、2.7 s までに静止摩擦保持状態へ静定完了することを独立検証する
+            // （静定速度の退行が事前静定テストで隠蔽されないことを担保）。
+            HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
+            BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
+
+            HairProfile hairProfile = HairProfile.Default;
+            hairProfile.RodCount = 4;
+            hairProfile.SegmentsPerRod = 16;
+            hairProfile.LengthMeters = 0.36f;
+
+            SolverConfig tunedConfig = SolverConfig.Default;
+            BodyCollisionTuningProfile.Hs2ShoulderTuned.ApplyTo(ref tunedConfig);
+
+            const float frameDt = 1.0f / 60.0f;
+            HumanoidMotionPoseDelta gentleDelta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.ShoulderTiltTest, simTime: 0.0f);
+            HumanoidBonePoseSnapshot gentlePose = StandardMotionKinematics.ApplyDeltaToPose(restPose, gentleDelta);
+            TieFrame gentleTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(gentlePose, fit, tieElevationDegrees: 8.0f);
+            TieFramePair stationaryTie = TieFramePair.Stationary(gentleTie);
+            BodySdfRigPair stationarySdf = BodySdfBoneRigBuilder.BuildRigPair(gentlePose, gentlePose, fit);
+
+            using var solver = new PonytailSolver(hairProfile, tunedConfig, gentleTie, Allocator.Temp);
+
+            float maxPenetration = 0.0f;
+            int contactNodesAt18s = 0;
+            int contactNodesAt33s = 0;
+            float3 tipLocalAt27s = float3.zero;
+            float3 tipLocalAt33s = float3.zero;
+
+            for (int f = 1; f <= 198; f++) // t = 0.0..3.3 s（事前静定なし）
+            {
+                solver.StepFrame(frameDt, stationaryTie, stationarySdf, WindField.Calm, Stage2Input.Empty);
+
+                for (int r = 0; r < solver.State.RodCount; r++)
+                {
+                    for (int i = 1; i < solver.State.NodesPerRod; i++)
+                    {
+                        int idx = solver.State.GetNodeIndex(r, i);
+                        float d = BodySdfEvaluator.EvaluateDistance(stationarySdf, 1.0f, solver.State.Positions[idx]);
+                        maxPenetration = math.max(maxPenetration, solver.State.CollisionRadii[idx] - d);
+                    }
+                }
+
+                if (f == 108) // t = 1.8 s
+                {
+                    contactNodesAt18s = CountBodyContactNodes(solver.State, stationarySdf, tunedConfig.BodySurfaceClearanceMeters + 0.005f);
+                }
+                else if (f == 162) // t = 2.7 s
+                {
+                    tipLocalAt27s = ToTorsoLocal(gentlePose, ComputeMeanTipPosition(solver.State));
+                }
+                else if (f == 198) // t = 3.3 s
+                {
+                    tipLocalAt33s = ToTorsoLocal(gentlePose, ComputeMeanTipPosition(solver.State));
+                    contactNodesAt33s = CountBodyContactNodes(solver.State, stationarySdf, tunedConfig.BodySurfaceClearanceMeters + 0.005f);
+                }
+            }
+
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
+            Assert.LessOrEqual(maxPenetration, 1.5e-3f, $"Un-presettled shoulder drop penetration exceeded tolerance: {maxPenetration:F5} m");
+            Assert.GreaterOrEqual(contactNodesAt18s, 2, "Ponytail dropped from ResetPose must establish multi-node shoulder contact within 1.8 s.");
+            Assert.GreaterOrEqual(contactNodesAt33s, 2, "Ponytail must retain multi-node shoulder contact once settled.");
+
+            float settledHoldDrift = math.distance(tipLocalAt33s, tipLocalAt27s);
+            Assert.Less(
+                settledHoldDrift,
+                0.025f,
+                $"Ponytail dropped from ResetPose must settle into static-friction hold by 2.7 s (2.7s..3.3s drift={settledHoldDrift:F4} m).");
         }
 
         [Test]

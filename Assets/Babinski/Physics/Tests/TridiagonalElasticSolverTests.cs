@@ -421,6 +421,113 @@ namespace Babinski.Physics.Tests
             Assert.Greater(waveSpeed, 1.0f, $"Kymograph mean wave speed must exceed 1.0 m/s (got {waveSpeed:F3} m/s).");
         }
 
+        [Test]
+        public void SolveTridiagonal_FallsBackCleanlyOnMissingScratchAndHandlesExtremeScaleWithoutOverflow()
+        {
+            // PR #57 §7 回帰:
+            // 1. スクラッチ配列の一部が未作成でも例外・無言スキップせず GS フォールバックで確実に制約解決すること
+            // 2. float 逆質量和オーバーフロー（wA + wB == Inf）や極大距離（float lengthsq == Inf）でも退化誤認せず有限収束すること
+            TieFrame tie = new TieFrame(float3.zero, quaternion.identity);
+            HairProfile twoSegProfile = HairProfile.Default;
+            twoSegProfile.RodCount = 1;
+            twoSegProfile.SegmentsPerRod = 2;
+            twoSegProfile.LengthMeters = 0.04f; // l = 0.02 m
+
+            using (var state = new PonytailState(twoSegProfile, Allocator.Temp))
+            {
+                state.ResetPose(tie);
+                state.Positions[1] = new float3(0.0f, 0.0f, 0.024f); // +20%
+                state.Positions[2] = new float3(0.0f, 0.0f, 0.048f); // +20%
+                float stretchErrBefore = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(state, twoSegProfile.LengthMeters);
+
+                NativeArray<double> savedDiag = state.StretchScratchDiag;
+                try
+                {
+                    state.StretchScratchDiag = default;
+                    Assert.DoesNotThrow(() => CosseratRodConstraints.SolveAxialStretchTridiagonal(state, 0));
+                }
+                finally
+                {
+                    state.StretchScratchDiag = savedDiag;
+                }
+
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(state));
+                float stretchErrAfter = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(state, twoSegProfile.LengthMeters);
+                Assert.Less(stretchErrAfter, stretchErrBefore * 0.5f, $"Missing StretchScratchDiag must fall back to GS and reduce stretch error (before={stretchErrBefore:P2}, after={stretchErrAfter:P2}).");
+
+                // Bend-Twist スクラッチ欠落時も GS フォールバックで曲率誤差を低減すること
+                state.ResetPose(tie);
+                quaternion tilted = quaternion.RotateX(math.radians(20.0f));
+                state.Orientations[0] = tilted;
+                state.PrevOrientations[0] = tilted;
+                state.Orientations[1] = quaternion.RotateX(math.radians(40.0f));
+                state.PrevOrientations[1] = state.Orientations[1];
+                float bendErrBefore = ComputeTotalDarbouxErrorNorm(state, 0, tie.Rotation);
+
+                NativeArray<double3x3> savedBendUpper = state.BendScratchUpper;
+                try
+                {
+                    state.BendScratchUpper = default;
+                    Assert.DoesNotThrow(() =>
+                        CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                            state, 0, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.0f, SolverConfig.Default.FixedSubstepDt));
+                }
+                finally
+                {
+                    state.BendScratchUpper = savedBendUpper;
+                }
+
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(state));
+                float bendErrAfter = ComputeTotalDarbouxErrorNorm(state, 0, tie.Rotation);
+                Assert.Less(bendErrAfter, bendErrBefore * 0.6f, $"Missing BendScratchUpper must fall back to GS and reduce curvature error (before={bendErrBefore:F4}, after={bendErrAfter:F4}).");
+
+                // float wA + wB が +Infinity になる極大逆質量（1e38 + 1e38）でも倍精度 GS フォールバックがスキップせず収束すること
+                state.ResetPose(tie);
+                state.InvMasses[0] = 0.0f;
+                state.InvMasses[1] = 1.0e38f;
+                state.InvMasses[2] = 1.0e38f;
+                state.Positions[1] = new float3(0.0f, 0.0f, 0.024f);
+                state.Positions[2] = new float3(0.0f, 0.0f, 0.048f);
+
+                NativeArray<double> savedRhs = state.StretchScratchRhs;
+                try
+                {
+                    state.StretchScratchRhs = default;
+                    CosseratRodConstraints.SolveAxialStretchTridiagonal(state, 0);
+                }
+                finally
+                {
+                    state.StretchScratchRhs = savedRhs;
+                }
+
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(state));
+                float hugeMassErrAfter = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(state, twoSegProfile.LengthMeters);
+                Assert.Less(hugeMassErrAfter, 0.10f, $"GS fallback must not skip correction when float wA+wB overflows (after={hugeMassErrAfter:P2}).");
+            }
+
+            // float lengthsq が +Infinity になる極大距離（1e20 m）でも退化誤認せず実方向 (+Z) を保持して収束すること
+            HairProfile oneSegProfile = HairProfile.Default;
+            oneSegProfile.RodCount = 1;
+            oneSegProfile.SegmentsPerRod = 1;
+            oneSegProfile.LengthMeters = 0.02f;
+
+            using (var hugeDistState = new PonytailState(oneSegProfile, Allocator.Temp))
+            {
+                hugeDistState.ResetPose(tie);
+                hugeDistState.InvMasses[0] = 0.0f;
+                hugeDistState.InvMasses[1] = 1.0f;
+                // Director3 を +X へ向けた状態で粒子 1 を +Z 方向 1e20 m へ配置（退化誤認すれば +X へ飛ばされる）
+                hugeDistState.Orientations[0] = quaternion.RotateY(math.radians(90.0f));
+                hugeDistState.Positions[1] = new float3(0.0f, 0.0f, 1.0e20f);
+
+                CosseratRodConstraints.SolveAxialStretchTridiagonal(hugeDistState, 0);
+
+                Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(hugeDistState));
+                Assert.AreEqual(0.0f, hugeDistState.Positions[1].x, 1e-3f, "Large separation overflowing float lengthsq must keep true +Z direction instead of falling back to +X director.");
+                Assert.Less(math.abs(hugeDistState.Positions[1].z), 1.0e14f, $"Large separation along +Z must collapse instead of remaining at 1e20 (z={hugeDistState.Positions[1].z:E3}).");
+            }
+        }
+
         private static float ComputeTotalDarbouxErrorNorm(PonytailState state, int rodIndex, quaternion tieRot)
         {
             float sum = math.length(CosseratMath.ComputeDarbouxError(tieRot, state.Orientations[state.GetSegmentIndex(rodIndex, 0)], 0.0f, float3.zero));

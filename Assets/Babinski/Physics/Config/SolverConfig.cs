@@ -22,7 +22,12 @@ namespace Babinski.Physics.Config
         /// <summary>根元固定端クォータニオン拘束の極小コンプライアンス。</summary>
         public float RootOrientationCompliance;
 
-        /// <summary>Bend-Twist 制約内粘性減衰比 beta_bt [s]（既定: 0.024 s）。</summary>
+        /// <summary>
+        /// Bend-Twist 制約内粘性減衰比 beta_bt [s]（既定: 0.024 s）。
+        /// O(N) 三重対角直接法導入に伴い、固定空気抵抗 4 係数を変更せず §4.2 KPI（30°解放 10% 減衰 [2.0, 3.5] s・
+        /// 伝播遅延 [40, 100] ms）と Test4 パラメトリック共振（>= 8 cm）を両立する校正値として旧既定 0.004 s から更新
+        /// （TridiagonalElasticSolverTests で既定値・KPI レンジ・旧値比短縮を固定検証）。
+        /// </summary>
         public float ConstraintDampingBeta;
 
         /// <summary>異方性空気抵抗（単位質量あたり：低速線形 [1/s]・高速二次 [1/m]）。</summary>
