@@ -19,6 +19,8 @@ namespace Babinski.Unity.UI
     /// <summary>
     /// IMGUI Event ベースの自由オービットカメラ（New Input System のみ環境でも例外ゼロで動作）。
     /// 左／右ドラッグ：オービット回転（HUD 上は除外）、中ドラッグ：パン、マウスホイール：ズーム。
+    /// Stage 2 インタラクション抑止（<see cref="ExternalSuppressLeftDragOrbit"/> == true）時は、
+    /// 左ドラッグオービットと Shift + マウスホイールズームを外部操作へ譲歩し、右ドラッグ・中ドラッグ・通常ホイールズームは維持する。
     /// スローモーション（0.25x / 0.1x）や一時停止中でも Time.unscaledDeltaTime で滑らかに追従する。
     /// </summary>
     public sealed class DebugOrbitCamera : MonoBehaviour
@@ -60,12 +62,37 @@ namespace Babinski.Unity.UI
         }
 
         /// <summary>
-        /// Stage 2 インタラクション（掴む・撫でる・頭ドラッグ）使用中に左ドラッグオービットのみ排他抑止する。
+        /// Stage 2 インタラクション（掴む・撫でる・頭ドラッグ）使用中に、
+        /// 左ドラッグによるオービット回転および Shift + マウスホイールによるズーム消費（Stroke モードのドラッグ面奥行き調整用）を
+        /// 外部操作へ譲歩（排他抑止）する。
+        /// 右ドラッグオービット・中ドラッグパン・Shift なしの通常マウスホイールズームは抑止中も有効に維持される。
         /// </summary>
         public bool ExternalSuppressLeftDragOrbit
         {
             get => _externalSuppressLeftDragOrbit;
             set => _externalSuppressLeftDragOrbit = value;
+        }
+
+        /// <summary>
+        /// 指定マウスボタンのドラッグをオービット回転として消費すべきか判定する（Zero-GC）。
+        /// </summary>
+        public bool ShouldConsumeOrbitDrag(int mouseButton)
+        {
+            if (mouseButton == 1)
+            {
+                return true;
+            }
+
+            return mouseButton == 0 && _allowLeftDragOrbit && !_externalSuppressLeftDragOrbit;
+        }
+
+        /// <summary>
+        /// マウスホイール入力をカメラズームとして消費すべきか判定する（Zero-GC）。
+        /// <see cref="ExternalSuppressLeftDragOrbit"/> が true かつ Shift 押下中は Stage 2 操作へ譲歩する。
+        /// </summary>
+        public bool ShouldConsumeScrollWheel(bool shiftHeld)
+        {
+            return !(shiftHeld && _externalSuppressLeftDragOrbit);
         }
 
         public void Configure(PonytailSimulationRunner runner, KpiHudOverlay hudOverlay)
@@ -166,10 +193,7 @@ namespace Babinski.Unity.UI
                 return;
             }
 
-            bool allowLeft = _allowLeftDragOrbit && !_externalSuppressLeftDragOrbit;
-            bool isOrbitDrag = e.type == EventType.MouseDrag &&
-                               (e.button == 1 || (allowLeft && e.button == 0));
-
+            bool isOrbitDrag = e.type == EventType.MouseDrag && ShouldConsumeOrbitDrag(e.button);
             if (isOrbitDrag)
             {
                 _yawDegrees += e.delta.x * 0.35f;
@@ -183,7 +207,8 @@ namespace Babinski.Unity.UI
                 _targetPosition += transform.up * (e.delta.y * panScale);
                 e.Use();
             }
-            else if (e.type == EventType.ScrollWheel && !(e.shift && _externalSuppressLeftDragOrbit))
+            // ExternalSuppressLeftDragOrbit 有効時は Shift + ホイールを Stage 2 側の奥行き調整へ譲歩する
+            else if (e.type == EventType.ScrollWheel && ShouldConsumeScrollWheel(e.shift))
             {
                 _distanceMeters = math.clamp(_distanceMeters + e.delta.y * 0.06f, 0.30f, 3.5f);
                 e.Use();
