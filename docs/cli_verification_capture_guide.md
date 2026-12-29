@@ -18,11 +18,15 @@
 
 ## 2. Unity CLI 実行コマンド（Windows / GPU 有効）
 
-> **重要**: スクリーンショット撮影および ComputeShader 展開には GPU コンテキストが必要です。**`-nographics` は付けず、Play Mode 完了を待つため `-quit` も付けずに起動してください**（完了時またはエラー／タイムアウト時に `BabinskiStudioCli` が自動で `EditorApplication.Exit` を呼びます）。
+> **重要**:
+> - スクリーンショット撮影および ComputeShader 展開には GPU コンテキストが必要です。**`-nographics` は付けず、Play Mode 完了を待つため `-quit` も付けずに起動してください**（完了時またはエラー／タイムアウト時に `BabinskiStudioCli` が自動で `EditorApplication.Exit` を呼びます）。
+> - **`-logFile` の親ディレクトリ前提**: Unity CLI は `-logFile` で指定したパスの親ディレクトリが存在しない場合、ログファイルを作成できず起動直後に失敗することがあります。実行前に必ず親ディレクトリ（例: `Logs/BabinskiVerification`）を作成してください。
 
 ### A. ワンショット一括撮影（推奨）
 
 ```powershell
+New-Item -ItemType Directory -Force -Path "Logs/BabinskiVerification" | Out-Null
+
 & "<Unity.exe のパス>" `
   -batchmode `
   -projectPath "<Babinski リポジトリパス>" `
@@ -39,6 +43,8 @@
 ### B. シーン自動生成のみ（`-quit` 併用可）
 
 ```powershell
+New-Item -ItemType Directory -Force -Path "Logs/BabinskiVerification" | Out-Null
+
 & "<Unity.exe のパス>" `
   -batchmode -quit `
   -projectPath "<Babinski リポジトリパス>" `
@@ -51,18 +57,20 @@
 
 ## 3. CLI オプション一覧
 
-| 引数 | 既定値 | 説明 |
-|---|---|---|
-| `-babinskiOutDir` | `Logs/BabinskiVerification` | PNG と `capture_report.json` の出力先（`.gitignore` 除外推奨） |
-| `-babinskiScenePath` | `Assets/LocalAssets/BabinskiVerificationStudio.unity` | 自動生成／開くシーンの `Assets/.../*.unity` パス |
-| `-babinskiWidth` / `-babinskiHeight` | `1280` / `720` | 撮影解像度（幅 `320–3840`、高さ `240–2160`） |
-| `-babinskiSettleSeconds` | `1.2` | 静止ショット前の重力静定シミュレーション時間 `[s]` |
-| `-babinskiMotionPreset` | `SuddenTurn90` | 動作中ショット用プリセット（`Idle` / `SuddenTurn90` / `Nodding` / `FigureEightJogging` / `JumpLanding` / `ShoulderTiltTest`） |
-| `-babinskiMotionSampleSeconds` | `0.52` | 動作中ショットを撮影するシミュレーション時刻 `[s]` |
-| `-babinskiTimeoutSeconds` | `180` | ハング防止の最大タイムアウト `[s]` |
-| `-babinskiUseExistingScene` | `false` | 既存シーンを開いて撮影する場合に指定 |
-| `-babinskiAllowCpuFallback` | `false` | ComputeShader 非対応環境で白い線のみ撮影し GPU ショットを skip する場合に指定 |
-| `-babinskiShowHud` | `false` | HUD オーバーレイを表示したままにする場合に指定 |
+すべてのオプションは `-key=value` 形式と `-key value` 分離形式の両方に対応しています。ブールフラグは単独指定（`-flag` → `true`）、`=` 形式（`-flag=true|false|1|0`）、分離形式（`-flag true|false|1|0`）のいずれも指定可能です。数値・ブール・`MotionPreset` に不正値や空値が渡された場合は警告ログを出力し、既定値（または直前の有効値）を維持します。
+
+| 引数 | 既定値 | クランプ／許容範囲 | 説明 |
+|---|---|---|---|
+| `-babinskiOutDir` | `Logs/BabinskiVerification` | 非空パス | PNG と `capture_report.json` の出力先（`.gitignore` 除外推奨） |
+| `-babinskiScenePath` | `Assets/LocalAssets/BabinskiVerificationStudio.unity` | `Assets/.../*.unity` | 自動生成／開くシーンの Unity アセットパス（トラバーサル・末尾空白／ドット・OS 予約名は拒否） |
+| `-babinskiWidth` / `-babinskiHeight` | `1280` / `720` | 幅 `320–3840` / 高さ `240–2160` | 撮影解像度 `[px]`（範囲外は上下限へクランプ） |
+| `-babinskiSettleSeconds` | `1.2` | `0.1–10.0` `[s]` | 静止ショット前の重力静定シミュレーション時間（範囲外はクランプ） |
+| `-babinskiMotionPreset` | `SuddenTurn90` | 定義済み enum 名のみ | 動作中ショット用プリセット（`Idle` / `SuddenTurn90` / `Nodding` / `FigureEightJogging` / `JumpLanding` / `ShoulderTiltTest`、未定義数値は無視） |
+| `-babinskiMotionSampleSeconds` | `0.52` | `0.1–10.0` `[s]` | 動作中ショットを撮影するシミュレーション時刻（範囲外はクランプ） |
+| `-babinskiTimeoutSeconds` | `180` | `15–600` `[s]` | ハング防止の最大タイムアウト（範囲外はクランプ） |
+| `-babinskiUseExistingScene` | `false` | `true` / `false` / `1` / `0` / 単独 | 既存シーンを開いて撮影する場合に指定 |
+| `-babinskiAllowCpuFallback` | `false` | `true` / `false` / `1` / `0` / 単独 | ComputeShader 非対応環境で白い線のみ撮影し GPU ショットを skip する場合に指定 |
+| `-babinskiShowHud` | `false` | `true` / `false` / `1` / `0` / 単独 | HUD オーバーレイを表示したままにする場合に指定 |
 
 ---
 
