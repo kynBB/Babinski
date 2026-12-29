@@ -12,13 +12,104 @@ namespace Babinski.Physics.Config
     /// 外部依存ゼロの Pure C# シリアライザ（UnityEngine / Newtonsoft / System.Text.Json 非依存）。
     ///
     /// - 浮動小数点は <c>CultureInfo.InvariantCulture</c> ＋ <c>"G9"</c>（IEEE-754 float 往復保証）で出力する。
-    /// - NaN / Infinity を含むプリセットは RFC 8259 違反 JSON を出さないようシリアライズ時点で拒否する。
-    /// - 構文エラー・重複キー・末尾トークン・ネスト深度超過・サイズ超過・型不一致・未来スキーマを厳密検知する。
+    /// - NaN / Infinity や未対応スキーマバージョンを含むプリセットはシリアライズ時点で拒否する。
+    /// - 構文エラー・重複キー・末尾トークン・ネスト深度超過・サイズ超過・型不一致・未知プロパティ（strict 時）・単独サロゲート・未来スキーマを厳密検知する。
+    /// - RFC 8259 §8.1 に準拠し、文字列先頭の UTF-8 BOM (U+FEFF) を安全にスキップする。
     /// </summary>
     public static class StudioPresetJsonSerializer
     {
         public const int MaxJsonLengthChars = 1024 * 1024;
         public const int MaxNestingDepth = 32;
+
+        private static readonly HashSet<string> KnownRootKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "schemaVersion",
+            "presetName",
+            "description",
+            "createdUtcIso8601",
+            "physics",
+            "tiePlacement",
+            "hairAppearance",
+            "bodySdfFit"
+        };
+
+        private static readonly HashSet<string> KnownPhysicsKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "lengthMeters",
+            "totalMassKg",
+            "scaleMassWithLength",
+            "stiffnessScale",
+            "wetness",
+            "activeStrandCount",
+            "rodCount",
+            "segmentsPerRod",
+            "bodyStaticFriction",
+            "bodyDynamicFriction",
+            "bodySurfaceClearanceMeters",
+            "enableSegmentMidpointSdfProjection",
+            "hairFriction"
+        };
+
+        private static readonly HashSet<string> KnownTiePlacementKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "tieElevationDegrees",
+            "tieDiskRadiusMeters",
+            "enableBaseHair",
+            "enableHairTie"
+        };
+
+        private static readonly HashSet<string> KnownHairAppearanceKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "baseColor",
+            "tipColor",
+            "primarySpecColor",
+            "secondarySpecColor",
+            "transmissionColor",
+            "hairTieColor",
+            "minPixelWidth",
+            "opacity"
+        };
+
+        private static readonly HashSet<string> KnownBodySdfFitKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "smoothMinK",
+            "headLocalCenter",
+            "headRadii",
+            "tieSurfaceMarginMeters",
+            "neckRadius",
+            "neckMinHalfLength",
+            "clavicleInnerRadius",
+            "clavicleOuterRadius",
+            "clavicleVerticalOffset",
+            "clavicleBackOffset",
+            "upperTorsoLocalOffset",
+            "upperTorsoRadii",
+            "lowerTorsoRadius",
+            "lowerTorsoHalfLength",
+            "upperArmRadius",
+            "defaultUpperArmLength",
+            "includeUpperBackScapula",
+            "upperBackLocalOffset",
+            "upperBackRadii",
+            "includePelvisHip",
+            "pelvisLocalOffset",
+            "pelvisRadii"
+        };
+
+        private static readonly HashSet<string> KnownFloat3Keys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "x",
+            "y",
+            "z"
+        };
+
+        private static readonly HashSet<string> KnownColorKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "r",
+            "g",
+            "b",
+            "a"
+        };
 
         /// <summary>
         /// プリセットを JSON 文字列へシリアライズする。失敗時は <see cref="InvalidOperationException"/> を送出する。
@@ -38,7 +129,8 @@ namespace Babinski.Physics.Config
 
         /// <summary>
         /// プリセットを JSON 文字列へシリアライズする。
-        /// validateBeforeSerialize=true（既定）時は全 SI レンジ検証を行い、false 時も非有限値（NaN/Inf）は拒否する。
+        /// validateBeforeSerialize=true（既定）時は全 SI レンジ検証を行い、
+        /// false 時も <see cref="StudioPreset.SchemaVersion"/> の一致と非有限値（NaN/Inf）は必ず拒否する。
         /// </summary>
         public static bool TrySerialize(
             in StudioPreset preset,
@@ -50,7 +142,7 @@ namespace Babinski.Physics.Config
             json = string.Empty;
             validation = validateBeforeSerialize
                 ? StudioPresetValidator.Validate(preset)
-                : ValidateFiniteOnly(preset);
+                : ValidateSchemaAndFiniteOnly(preset);
 
             if (!validation.IsValid)
             {
@@ -95,9 +187,9 @@ namespace Babinski.Physics.Config
 
         /// <summary>
         /// JSON 文字列から <see cref="StudioPreset"/> をパース・検証・復元する。
-        /// strictValidation=true（既定）: 欠落フィールドや SI レンジ外をエラーとして false を返す。
-        /// strictValidation=false: 構文・スキーマバージョン・型が正しければ、欠落フィールドを既定値補完・範囲外値を
-        /// <see cref="StudioPreset.Sanitized"/> で救済しつつ警告を記録して true を返す。
+        /// strictValidation=true（既定）: 欠落フィールド・未知プロパティ・SI レンジ外をエラーとして false を返す。
+        /// strictValidation=false: 構文・スキーマバージョン・型が正しければ、未知プロパティを警告無視・欠落フィールドを既定値補完・
+        /// 範囲外値を <see cref="StudioPreset.Sanitized"/> で救済しつつ警告を記録して true を返す。
         /// </summary>
         public static bool TryDeserialize(
             string json,
@@ -155,6 +247,8 @@ namespace Babinski.Physics.Config
                 return false;
             }
 
+            CheckUnknownProperties(rootObj, KnownRootKeys, string.Empty, validation, strictValidation);
+
             if (rootObj.TryGetValue("presetName", out JsonValue nameNode))
             {
                 if (nameNode.Kind != JsonValueKind.String)
@@ -196,7 +290,7 @@ namespace Babinski.Physics.Config
             ReadHairAppearanceSection(rootObj, ref parsed.HairAppearance, validation, strictValidation);
             ReadBodySdfFitSection(rootObj, ref parsed.BodySdfFit, validation, strictValidation);
 
-            // 型不一致・必須欠落（strict 時）があればここで終了
+            // 型不一致・必須欠落・未知プロパティ（strict 時）があればここで終了
             if (!validation.IsValid)
             {
                 return false;
@@ -226,9 +320,16 @@ namespace Babinski.Physics.Config
             return true;
         }
 
-        private static StudioPresetValidationResult ValidateFiniteOnly(in StudioPreset preset)
+        private static StudioPresetValidationResult ValidateSchemaAndFiniteOnly(in StudioPreset preset)
         {
             StudioPresetValidationResult res = new StudioPresetValidationResult();
+            if (preset.SchemaVersion != StudioPreset.CurrentSchemaVersion)
+            {
+                res.AddError(
+                    "schemaVersion",
+                    $"Unsupported schemaVersion {preset.SchemaVersion} (expected {StudioPreset.CurrentSchemaVersion}).");
+            }
+
             CheckFinite(res, "physics.lengthMeters", preset.Physics.LengthMeters);
             CheckFinite(res, "physics.totalMassKg", preset.Physics.TotalMassKg);
             CheckFinite(res, "physics.stiffnessScale", preset.Physics.StiffnessScale);
@@ -295,6 +396,30 @@ namespace Babinski.Physics.Config
             CheckFinite(res, path + ".g", c.G);
             CheckFinite(res, path + ".b", c.B);
             CheckFinite(res, path + ".a", c.A);
+        }
+
+        private static void CheckUnknownProperties(
+            Dictionary<string, JsonValue> obj,
+            HashSet<string> allowedKeys,
+            string sectionPath,
+            StudioPresetValidationResult validation,
+            bool strict)
+        {
+            foreach (string key in obj.Keys)
+            {
+                if (!allowedKeys.Contains(key))
+                {
+                    string path = string.IsNullOrEmpty(sectionPath) ? key : (sectionPath + "." + key);
+                    if (strict)
+                    {
+                        validation.AddError(path, $"Unknown property '{key}' is not allowed in strict mode.");
+                    }
+                    else
+                    {
+                        validation.AddWarning(path, $"Unknown property '{key}' ignored.");
+                    }
+                }
+            }
         }
 
         private static void WritePhysics(JsonWriter w, in StudioPhysicsPreset p)
@@ -398,6 +523,8 @@ namespace Babinski.Physics.Config
                 return;
             }
 
+            CheckUnknownProperties(obj, KnownPhysicsKeys, "physics", validation, strict);
+
             ReadFloatField(obj, "lengthMeters", "physics.lengthMeters", ref p.LengthMeters, validation, strict);
             ReadFloatField(obj, "totalMassKg", "physics.totalMassKg", ref p.TotalMassKg, validation, strict);
             ReadBoolField(obj, "scaleMassWithLength", "physics.scaleMassWithLength", ref p.ScaleMassWithLength, validation, strict);
@@ -424,6 +551,8 @@ namespace Babinski.Physics.Config
                 return;
             }
 
+            CheckUnknownProperties(obj, KnownTiePlacementKeys, "tiePlacement", validation, strict);
+
             ReadFloatField(obj, "tieElevationDegrees", "tiePlacement.tieElevationDegrees", ref t.TieElevationDegrees, validation, strict);
             ReadFloatField(obj, "tieDiskRadiusMeters", "tiePlacement.tieDiskRadiusMeters", ref t.TieDiskRadiusMeters, validation, strict);
             ReadBoolField(obj, "enableBaseHair", "tiePlacement.enableBaseHair", ref t.EnableBaseHair, validation, strict);
@@ -440,6 +569,8 @@ namespace Babinski.Physics.Config
             {
                 return;
             }
+
+            CheckUnknownProperties(obj, KnownHairAppearanceKeys, "hairAppearance", validation, strict);
 
             ReadColorField(obj, "baseColor", "hairAppearance.baseColor", ref a.BaseColor, validation, strict);
             ReadColorField(obj, "tipColor", "hairAppearance.tipColor", ref a.TipColor, validation, strict);
@@ -461,6 +592,8 @@ namespace Babinski.Physics.Config
             {
                 return;
             }
+
+            CheckUnknownProperties(obj, KnownBodySdfFitKeys, "bodySdfFit", validation, strict);
 
             ReadFloatField(obj, "smoothMinK", "bodySdfFit.smoothMinK", ref s.SmoothMinK, validation, strict);
             ReadFloat3Field(obj, "headLocalCenter", "bodySdfFit.headLocalCenter", ref s.HeadLocalCenter, validation, strict);
@@ -637,6 +770,8 @@ namespace Babinski.Physics.Config
                 return;
             }
 
+            CheckUnknownProperties(node.ObjectValue, KnownFloat3Keys, path, validation, strict);
+
             float x = target.x;
             float y = target.y;
             float z = target.z;
@@ -677,6 +812,8 @@ namespace Babinski.Physics.Config
                 validation.AddError(path, "Expected JSON color object {r, g, b, a} or hex string.");
                 return;
             }
+
+            CheckUnknownProperties(node.ObjectValue, KnownColorKeys, path, validation, strict);
 
             float r = target.R;
             float g = target.G;
@@ -823,11 +960,28 @@ namespace Babinski.Physics.Config
                         case '\n': _sb.Append("\\n"); break;
                         case '\r': _sb.Append("\\r"); break;
                         case '\t': _sb.Append("\\t"); break;
+                        case '\u2028': _sb.Append("\\u2028"); break;
+                        case '\u2029': _sb.Append("\\u2029"); break;
                         default:
                             if (c < 0x20)
                             {
-                                _sb.Append("\\u");
-                                _sb.Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
+                                AppendUnicodeEscape(c);
+                            }
+                            else if (char.IsHighSurrogate(c))
+                            {
+                                if (i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                                {
+                                    _sb.Append(c);
+                                    _sb.Append(s[++i]);
+                                }
+                                else
+                                {
+                                    AppendUnicodeEscape(c);
+                                }
+                            }
+                            else if (char.IsLowSurrogate(c))
+                            {
+                                AppendUnicodeEscape(c);
                             }
                             else
                             {
@@ -839,6 +993,12 @@ namespace Babinski.Physics.Config
                 }
 
                 _sb.Append('"');
+            }
+
+            private void AppendUnicodeEscape(char c)
+            {
+                _sb.Append("\\u");
+                _sb.Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
             }
         }
 
@@ -877,6 +1037,12 @@ namespace Babinski.Physics.Config
             {
                 value = default;
                 error = string.Empty;
+
+                // RFC 8259 §8.1: 入力先頭の UTF-8 BOM (U+FEFF) のみ安全にスキップする（文書途中の BOM は拒否）
+                if (_pos == 0 && _text.Length > 0 && _text[0] == '\uFEFF')
+                {
+                    _pos = 1;
+                }
 
                 SkipWhitespace();
                 if (!TryParseValue(0, out value, out error))
@@ -967,6 +1133,12 @@ namespace Babinski.Physics.Config
             {
                 value = default;
                 error = string.Empty;
+                if (depth > MaxNestingDepth)
+                {
+                    error = $"JSON nesting depth exceeded maximum limit ({MaxNestingDepth}).";
+                    return false;
+                }
+
                 _pos++; // '{'
 
                 Dictionary<string, JsonValue> dict = new Dictionary<string, JsonValue>(StringComparer.Ordinal);
@@ -1042,6 +1214,12 @@ namespace Babinski.Physics.Config
             {
                 value = default;
                 error = string.Empty;
+                if (depth > MaxNestingDepth)
+                {
+                    error = $"JSON nesting depth exceeded maximum limit ({MaxNestingDepth}).";
+                    return false;
+                }
+
                 _pos++; // '['
 
                 List<JsonValue> list = new List<JsonValue>();
@@ -1111,6 +1289,25 @@ namespace Babinski.Physics.Config
 
                     if (c != '\\')
                     {
+                        if (char.IsHighSurrogate(c))
+                        {
+                            if (_pos < _text.Length && char.IsLowSurrogate(_text[_pos]))
+                            {
+                                sb.Append(c);
+                                sb.Append(_text[_pos++]);
+                                continue;
+                            }
+
+                            error = $"Unpaired high surrogate U+{(int)c:X4} in JSON string at offset {_pos - 1}.";
+                            return false;
+                        }
+
+                        if (char.IsLowSurrogate(c))
+                        {
+                            error = $"Unpaired low surrogate U+{(int)c:X4} in JSON string at offset {_pos - 1}.";
+                            return false;
+                        }
+
                         sb.Append(c);
                         continue;
                     }
@@ -1139,15 +1336,45 @@ namespace Babinski.Physics.Config
                                 return false;
                             }
 
-                            string hex = _text.Substring(_pos, 4);
-                            if (!ushort.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort codeUnit))
+                            int escapeStart = _pos - 2;
+                            if (!TryParseHex4(_text, _pos, out ushort codeUnit))
                             {
-                                error = $"Invalid unicode escape '\\u{hex}'.";
+                                string rawHex = _text.Substring(_pos, 4);
+                                error = $"Invalid unicode escape '\\u{rawHex}' at offset {escapeStart}.";
                                 return false;
                             }
 
                             _pos += 4;
-                            sb.Append((char)codeUnit);
+                            char decoded = (char)codeUnit;
+                            if (char.IsLowSurrogate(decoded))
+                            {
+                                error = $"Unpaired low surrogate escape '\\u{codeUnit:X4}' at offset {escapeStart}.";
+                                return false;
+                            }
+
+                            if (char.IsHighSurrogate(decoded))
+                            {
+                                if (_pos + 6 <= _text.Length &&
+                                    _text[_pos] == '\\' &&
+                                    _text[_pos + 1] == 'u' &&
+                                    TryParseHex4(_text, _pos + 2, out ushort lowUnit) &&
+                                    char.IsLowSurrogate((char)lowUnit))
+                                {
+                                    _pos += 6;
+                                    sb.Append(decoded);
+                                    sb.Append((char)lowUnit);
+                                }
+                                else
+                                {
+                                    error = $"Unpaired high surrogate escape '\\u{codeUnit:X4}' at offset {escapeStart}.";
+                                    return false;
+                                }
+                            }
+                            else
+                            {
+                                sb.Append(decoded);
+                            }
+
                             break;
                         default:
                             error = $"Invalid escape character '\\{esc}' at offset {_pos - 1}.";
@@ -1157,6 +1384,43 @@ namespace Babinski.Physics.Config
 
                 error = "Unterminated JSON string.";
                 return false;
+            }
+
+            private static bool TryParseHex4(string text, int startIndex, out ushort value)
+            {
+                value = 0;
+                if (startIndex < 0 || startIndex + 4 > text.Length)
+                {
+                    return false;
+                }
+
+                int acc = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    char ch = text[startIndex + i];
+                    int digit;
+                    if (ch >= '0' && ch <= '9')
+                    {
+                        digit = ch - '0';
+                    }
+                    else if (ch >= 'a' && ch <= 'f')
+                    {
+                        digit = ch - 'a' + 10;
+                    }
+                    else if (ch >= 'A' && ch <= 'F')
+                    {
+                        digit = ch - 'A' + 10;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+
+                    acc = (acc << 4) | digit;
+                }
+
+                value = (ushort)acc;
+                return true;
             }
 
             private bool TryParseNumber(out JsonValue value, out string error)
