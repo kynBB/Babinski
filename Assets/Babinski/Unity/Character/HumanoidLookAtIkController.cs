@@ -60,6 +60,8 @@ namespace Babinski.Unity.Character
         private Transform _leftEyeBone;
         private Transform _rightEyeBone;
         private bool _hasCapturedRestPose;
+        private bool _hasResolvedEyeBones;
+        private Animator _resolvedEyeAnimator;
         private Quaternion _restNeckLocalRot = Quaternion.identity;
         private Quaternion _restHeadLocalRot = Quaternion.identity;
         private Quaternion _restLeftEyeLocalRot = Quaternion.identity;
@@ -97,6 +99,10 @@ namespace Babinski.Unity.Character
 
         public LookAtIkOutput LastOutput => _lastOutput;
         public bool HasBoundRig => _rigBinding != null && _rigBinding.IsBound;
+        public bool HasCapturedRestPose => _hasCapturedRestPose;
+        public bool HasResolvedEyeBones => _hasResolvedEyeBones;
+        public Transform LeftEyeBone => _leftEyeBone;
+        public Transform RightEyeBone => _rightEyeBone;
         public bool IsEffectivelyActive => ComputeEffectiveWeight() > 1e-4f;
 
         public void SetSimulationRunner(PonytailSimulationRunner runner)
@@ -151,8 +157,12 @@ namespace Babinski.Unity.Character
             if (rigChanged)
             {
                 _hasCapturedRestPose = false;
+                _hasResolvedEyeBones = false;
+                _resolvedEyeAnimator = null;
                 _leftEyeBone = null;
                 _rightEyeBone = null;
+                _restLeftEyeLocalRot = Quaternion.identity;
+                _restRightEyeLocalRot = Quaternion.identity;
             }
 
             ResolveEyeBones();
@@ -192,7 +202,9 @@ namespace Babinski.Unity.Character
                 return;
             }
 
-            if (!_hasCapturedRestPose)
+            if (!_hasCapturedRestPose ||
+                !_hasResolvedEyeBones ||
+                _resolvedEyeAnimator != _rigBinding.TargetAnimator)
             {
                 ResolveEyeBones();
                 if (!_hasCapturedRestPose)
@@ -419,30 +431,48 @@ namespace Babinski.Unity.Character
 
         private void ResolveEyeBones()
         {
-            if (_hasCapturedRestPose || _rigBinding == null)
+            if (_rigBinding == null)
             {
                 return;
             }
 
-            if (_rigBinding.NeckBone == null && _rigBinding.HeadBone == null)
+            // 1. 首・頭の静止基準姿勢は Humanoid 目ボーン解決とは独立して初回のみ記録する（IK 適用後の再取得・ドリフト防止）
+            if (!_hasCapturedRestPose && (_rigBinding.NeckBone != null || _rigBinding.HeadBone != null))
+            {
+                if (_rigBinding.NeckBone != null) _restNeckLocalRot = _rigBinding.NeckBone.localRotation;
+                if (_rigBinding.HeadBone != null) _restHeadLocalRot = _rigBinding.HeadBone.localRotation;
+                _hasCapturedRestPose = true;
+            }
+
+            // 2. 目ボーンの解決フラグは首・頭 rest 取得フラグから分離し、
+            //    初回に TargetAnimator が null / 非 Humanoid だった場合でも後から Humanoid 構成になった際に再解決できるようにする。
+            Animator targetAnimator = _rigBinding.TargetAnimator;
+            if (targetAnimator == null || !targetAnimator.isHuman)
+            {
+                if (_hasResolvedEyeBones || _resolvedEyeAnimator != null)
+                {
+                    _hasResolvedEyeBones = false;
+                    _resolvedEyeAnimator = null;
+                    _leftEyeBone = null;
+                    _rightEyeBone = null;
+                    _restLeftEyeLocalRot = Quaternion.identity;
+                    _restRightEyeLocalRot = Quaternion.identity;
+                }
+
+                return;
+            }
+
+            if (_hasResolvedEyeBones && _resolvedEyeAnimator == targetAnimator)
             {
                 return;
             }
 
-            // 首・頭の静止基準姿勢は Humanoid 目ボーン解決とは独立して確実に記録する
-            if (_rigBinding.NeckBone != null) _restNeckLocalRot = _rigBinding.NeckBone.localRotation;
-            if (_rigBinding.HeadBone != null) _restHeadLocalRot = _rigBinding.HeadBone.localRotation;
-
-            if (_rigBinding.TargetAnimator != null && _rigBinding.TargetAnimator.isHuman)
-            {
-                _leftEyeBone = _rigBinding.TargetAnimator.GetBoneTransform(HumanBodyBones.LeftEye);
-                _rightEyeBone = _rigBinding.TargetAnimator.GetBoneTransform(HumanBodyBones.RightEye);
-
-                if (_leftEyeBone != null) _restLeftEyeLocalRot = _leftEyeBone.localRotation;
-                if (_rightEyeBone != null) _restRightEyeLocalRot = _rightEyeBone.localRotation;
-            }
-
-            _hasCapturedRestPose = true;
+            _leftEyeBone = targetAnimator.GetBoneTransform(HumanBodyBones.LeftEye);
+            _rightEyeBone = targetAnimator.GetBoneTransform(HumanBodyBones.RightEye);
+            _restLeftEyeLocalRot = _leftEyeBone != null ? _leftEyeBone.localRotation : Quaternion.identity;
+            _restRightEyeLocalRot = _rightEyeBone != null ? _rightEyeBone.localRotation : Quaternion.identity;
+            _resolvedEyeAnimator = targetAnimator;
+            _hasResolvedEyeBones = true;
         }
 
         private LookAtIkConfig BuildIkConfig()
