@@ -63,8 +63,12 @@ namespace Babinski.Physics.Tests
             Assert.IsTrue(math.all(math.isfinite(nanSafe.LeftEyeLocalDelta.value)));
             Assert.IsTrue(math.all(math.isfinite(nanSafe.RightEyeLocalDelta.value)));
 
-            // 4. M2: EyeLeadWeight（0.95 -> 定常合計 98.7°）を踏まえた実効クランプ境界付近へ十分到達させた上で、
-            //    真後ろ（±180°境界）を小刻みに連続スイープしてもフリップしないこと
+            // 4. M2: LookAtIkSolver.Step の仕様突合（Issue #54 / PR #52 §7 Minor 4）:
+            //    cfg.EyeLeadWeight は per-frame の lerp 収束重み（それは EyeResponsiveness の責務）ではなく、
+            //    頭＋首の残差 (desiredTotalYawDeg - (Neck + Head)) に乗じる定常目標スケール係数である。
+            //    したがって背後クランプ定常時は Neck+Head = maxHeadNeck (74°)、Eye = min(26°, 26° * 0.95) = 24.7°、
+            //    定常合計 expectedMaxTotalYaw = 98.7° へ収束する。
+            //    実効クランプ境界へ十分到達させた上で真後ろ（±180°境界）を小刻みに連続スイープしてもフリップしないことを検証する。
             float maxCombinedYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees + cfg.MaxEyeYawDegrees;
             float maxHeadNeckYaw = cfg.MaxNeckYawDegrees + cfg.MaxHeadYawDegrees;
             float expectedMaxTotalYaw = maxHeadNeckYaw + math.min(cfg.MaxEyeYawDegrees, (maxCombinedYaw - maxHeadNeckYaw) * cfg.EyeLeadWeight);
@@ -80,6 +84,7 @@ namespace Babinski.Physics.Tests
             float totalBeforeRearCross = rearState.NeckYawDeg + rearState.HeadYawDeg + rearState.EyeYawDeg;
             float headNeckBeforeRearCross = rearState.NeckYawDeg + rearState.HeadYawDeg;
             Assert.GreaterOrEqual(totalBeforeRearCross, expectedMaxTotalYaw - 1.5f, $"State must reach right combined yaw clamp boundary (expected >= {expectedMaxTotalYaw - 1.5f:F2}, actual={totalBeforeRearCross:F2}).");
+            Assert.LessOrEqual(totalBeforeRearCross, expectedMaxTotalYaw + 0.5f, $"Steady combined yaw must honor EyeLeadWeight steady-state scale (expected <= {expectedMaxTotalYaw + 0.5f:F2}, actual={totalBeforeRearCross:F2}).");
             Assert.GreaterOrEqual(headNeckBeforeRearCross, maxHeadNeckYaw - 2.0f, "Head+Neck must reach right clamp boundary before crossing ±180 deg.");
 
             float[] rearSweepAzimuths = { 175.0f, 177.0f, 179.0f, 179.5f, -179.5f, -179.0f, -177.0f, -175.0f };
