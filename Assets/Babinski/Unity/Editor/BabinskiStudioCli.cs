@@ -278,6 +278,7 @@ namespace Babinski.Unity.Editor
 
         /// <summary>
         /// コマンドライン引数配列（-key=value および -key value 双方に対応）をパースして検証済みオプションを返す。
+        /// ブールフラグの分離形式（例: -babinskiAllowCpuFallback false）も正しく消費し、不正値や欠落時は警告ログを出力して既定／現在値を維持する。
         /// </summary>
         public static CaptureCliOptions ParseCommandLineArgs(string[] args)
         {
@@ -310,79 +311,119 @@ namespace Babinski.Unity.Editor
 
                 if (key.Equals("-babinskiUseExistingScene", StringComparison.OrdinalIgnoreCase))
                 {
-                    opts.UseExistingScene = ParseBoolOrTrue(value);
+                    opts.UseExistingScene = ConsumeBoolFlag(args, ref i, value, key, opts.UseExistingScene);
                     continue;
                 }
 
                 if (key.Equals("-babinskiAllowCpuFallback", StringComparison.OrdinalIgnoreCase))
                 {
-                    opts.AllowCpuFallback = ParseBoolOrTrue(value);
+                    opts.AllowCpuFallback = ConsumeBoolFlag(args, ref i, value, key, opts.AllowCpuFallback);
                     continue;
                 }
 
                 if (key.Equals("-babinskiShowHud", StringComparison.OrdinalIgnoreCase))
                 {
-                    opts.ShowHud = ParseBoolOrTrue(value);
+                    opts.ShowHud = ConsumeBoolFlag(args, ref i, value, key, opts.ShowHud);
                     continue;
                 }
 
-                if (value == null && i + 1 < args.Length && !string.IsNullOrEmpty(args[i + 1]) && args[i + 1][0] != '-')
+                bool isOutDir = key.Equals("-babinskiOutDir", StringComparison.OrdinalIgnoreCase);
+                bool isScenePath = !isOutDir && key.Equals("-babinskiScenePath", StringComparison.OrdinalIgnoreCase);
+                bool isWidth = !isOutDir && !isScenePath && key.Equals("-babinskiWidth", StringComparison.OrdinalIgnoreCase);
+                bool isHeight = !isOutDir && !isScenePath && !isWidth && key.Equals("-babinskiHeight", StringComparison.OrdinalIgnoreCase);
+                bool isSettle = !isOutDir && !isScenePath && !isWidth && !isHeight && key.Equals("-babinskiSettleSeconds", StringComparison.OrdinalIgnoreCase);
+                bool isMotionSample = !isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && key.Equals("-babinskiMotionSampleSeconds", StringComparison.OrdinalIgnoreCase);
+                bool isTimeout = !isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && key.Equals("-babinskiTimeoutSeconds", StringComparison.OrdinalIgnoreCase);
+                bool isMotionPreset = !isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && !isTimeout && key.Equals("-babinskiMotionPreset", StringComparison.OrdinalIgnoreCase);
+
+                if (!isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && !isTimeout && !isMotionPreset)
                 {
-                    value = args[++i];
+                    continue;
+                }
+
+                bool isNumericOption = isWidth || isHeight || isSettle || isMotionSample || isTimeout;
+                if (value == null && i + 1 < args.Length && !string.IsNullOrEmpty(args[i + 1]))
+                {
+                    string nextToken = args[i + 1];
+                    if (nextToken[0] != '-' || (isNumericOption && LooksLikeNegativeNumber(nextToken)))
+                    {
+                        value = args[++i];
+                    }
                 }
 
                 if (string.IsNullOrWhiteSpace(value))
                 {
+                    Debug.LogWarning($"[Babinski Studio CLI] Missing or empty value for {key}. Keeping default/current value.");
                     continue;
                 }
 
-                if (key.Equals("-babinskiOutDir", StringComparison.OrdinalIgnoreCase))
+                if (isOutDir)
                 {
                     opts.OutputDirectory = value.Trim();
                 }
-                else if (key.Equals("-babinskiScenePath", StringComparison.OrdinalIgnoreCase))
+                else if (isScenePath)
                 {
                     opts.SceneAssetPath = value.Trim();
                 }
-                else if (key.Equals("-babinskiWidth", StringComparison.OrdinalIgnoreCase))
+                else if (isWidth)
                 {
                     if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w))
                     {
                         opts.Width = Mathf.Clamp(w, 320, 3840);
                     }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid -babinskiWidth value '{value}'. Keeping {opts.Width.ToString(CultureInfo.InvariantCulture)}.");
+                    }
                 }
-                else if (key.Equals("-babinskiHeight", StringComparison.OrdinalIgnoreCase))
+                else if (isHeight)
                 {
                     if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h))
                     {
                         opts.Height = Mathf.Clamp(h, 240, 2160);
                     }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid -babinskiHeight value '{value}'. Keeping {opts.Height.ToString(CultureInfo.InvariantCulture)}.");
+                    }
                 }
-                else if (key.Equals("-babinskiSettleSeconds", StringComparison.OrdinalIgnoreCase))
+                else if (isSettle)
                 {
                     if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float sec) &&
                         !float.IsNaN(sec) && !float.IsInfinity(sec))
                     {
                         opts.SettleSeconds = Mathf.Clamp(sec, 0.1f, 10.0f);
                     }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid -babinskiSettleSeconds value '{value}'. Keeping {opts.SettleSeconds.ToString(CultureInfo.InvariantCulture)}.");
+                    }
                 }
-                else if (key.Equals("-babinskiMotionSampleSeconds", StringComparison.OrdinalIgnoreCase))
+                else if (isMotionSample)
                 {
                     if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float msec) &&
                         !float.IsNaN(msec) && !float.IsInfinity(msec))
                     {
                         opts.MotionSampleSeconds = Mathf.Clamp(msec, 0.1f, 10.0f);
                     }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid -babinskiMotionSampleSeconds value '{value}'. Keeping {opts.MotionSampleSeconds.ToString(CultureInfo.InvariantCulture)}.");
+                    }
                 }
-                else if (key.Equals("-babinskiTimeoutSeconds", StringComparison.OrdinalIgnoreCase))
+                else if (isTimeout)
                 {
                     if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double tsec) &&
                         !double.IsNaN(tsec) && !double.IsInfinity(tsec))
                     {
                         opts.TimeoutSeconds = Math.Max(15.0, Math.Min(600.0, tsec));
                     }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid -babinskiTimeoutSeconds value '{value}'. Keeping {opts.TimeoutSeconds.ToString(CultureInfo.InvariantCulture)}.");
+                    }
                 }
-                else if (key.Equals("-babinskiMotionPreset", StringComparison.OrdinalIgnoreCase))
+                else if (isMotionPreset)
                 {
                     if (Enum.TryParse(value, ignoreCase: true, out MotionPreset parsedPreset) &&
                         Enum.IsDefined(typeof(MotionPreset), parsedPreset))
@@ -817,9 +858,9 @@ namespace Babinski.Unity.Editor
 
             if (state == PlayModeStateChange.ExitingPlayMode)
             {
-                // Play Mode 終了時はフェーズを問わずグローバルシルエットフラグと撮影リソースを確実に解放する
+                // Play Mode 終了時はフェーズを問わずグローバルシルエットフラグ・表示状態・撮影リソースを確実に解放する
                 ReleaseCaptureResources();
-                BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
+                ResetVisualOverrides();
 
                 if (SessionState.GetBool(KeyActive, false) && _phase != CapturePhase.Finishing)
                 {
@@ -1458,6 +1499,21 @@ namespace Babinski.Unity.Editor
             }
         }
 
+        private static void ResetVisualOverrides()
+        {
+            if (_hairRenderer != null)
+            {
+                _hairRenderer.SilhouetteMode = false;
+            }
+
+            if (_baseHair != null)
+            {
+                _baseHair.EnableBaseHair = true;
+            }
+
+            BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
+        }
+
         private static void CompleteJobSuccessOrFail()
         {
             RuntimeKpiSnapshot kpi = _runner != null ? _runner.LatestKpi : default;
@@ -1475,17 +1531,7 @@ namespace Babinski.Unity.Editor
             }
 
             // シルエットフラグおよびベース髪表示状態を必ず既定へ戻してから終了
-            if (_hairRenderer != null)
-            {
-                _hairRenderer.SilhouetteMode = false;
-            }
-
-            if (_baseHair != null)
-            {
-                _baseHair.EnableBaseHair = true;
-            }
-
-            BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
+            ResetVisualOverrides();
 
             List<string> failures = new List<string>();
             if (!kpi.IsAllFinite)
@@ -1562,12 +1608,7 @@ namespace Babinski.Unity.Editor
         private static void FailJob(int exitCode, string errorMessage)
         {
             ReleaseCaptureResources();
-            if (_hairRenderer != null)
-            {
-                _hairRenderer.SilhouetteMode = false;
-            }
-
-            BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
+            ResetVisualOverrides();
 
             if (_report == null)
             {
@@ -1622,7 +1663,7 @@ namespace Babinski.Unity.Editor
 
         private static void WriteFailureAndExitNow(CaptureCliOptions opts, bool exitOnComplete, int exitCode, string errorMessage)
         {
-            BabinskiHairRenderer.SetGlobalSilhouetteFlag(false);
+            ResetVisualOverrides();
             VerificationCaptureReport report = CreateInitialReport(opts);
             report.Status = "FAILED";
             report.ExitCode = exitCode;
@@ -1705,19 +1746,61 @@ namespace Babinski.Unity.Editor
             SessionState.EraseString(KeyExitRequestedUtcTicks);
         }
 
-        private static bool ParseBoolOrTrue(string value)
+        private static bool ConsumeBoolFlag(string[] args, ref int index, string inlineValue, string key, bool currentValue)
         {
-            if (string.IsNullOrWhiteSpace(value))
+            if (inlineValue != null)
             {
+                if (TryParseStrictBool(inlineValue, out bool parsedInline))
+                {
+                    return parsedInline;
+                }
+
+                Debug.LogWarning($"[Babinski Studio CLI] Ignoring invalid boolean value '{inlineValue}' for {key}. Keeping '{currentValue}'.");
+                return currentValue;
+            }
+
+            if (index + 1 < args.Length && TryParseStrictBool(args[index + 1], out bool parsedNext))
+            {
+                index++;
+                return parsedNext;
+            }
+
+            return true;
+        }
+
+        private static bool TryParseStrictBool(string raw, out bool value)
+        {
+            value = false;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            string trimmed = raw.Trim();
+            if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) || trimmed == "1")
+            {
+                value = true;
                 return true;
             }
 
-            if (bool.TryParse(value, out bool parsed))
+            if (trimmed.Equals("false", StringComparison.OrdinalIgnoreCase) || trimmed == "0")
             {
-                return parsed;
+                value = false;
+                return true;
             }
 
-            return value == "1";
+            return false;
+        }
+
+        private static bool LooksLikeNegativeNumber(string token)
+        {
+            if (string.IsNullOrEmpty(token) || token.Length < 2 || token[0] != '-')
+            {
+                return false;
+            }
+
+            char second = token[1];
+            return (second >= '0' && second <= '9') || second == '.';
         }
 
         private static T FindFirstComponent<T>() where T : UnityEngine.Object

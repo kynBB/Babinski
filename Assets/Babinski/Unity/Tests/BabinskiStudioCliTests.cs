@@ -1,4 +1,5 @@
 using System;
+using System.Text.RegularExpressions;
 using Babinski.Unity.Editor;
 using Babinski.Unity.Harness;
 using NUnit.Framework;
@@ -6,6 +7,7 @@ using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.TestTools;
 
 namespace Babinski.Unity.Tests
 {
@@ -22,7 +24,10 @@ namespace Babinski.Unity.Tests
             Assert.AreEqual(BabinskiStudioSceneSetup.DefaultVerificationScenePath, defaults.SceneAssetPath);
             Assert.AreEqual(1280, defaults.Width);
             Assert.AreEqual(720, defaults.Height);
+            Assert.AreEqual(1.2f, defaults.SettleSeconds, 1e-4f);
             Assert.AreEqual(MotionPreset.SuddenTurn90, defaults.MotionPreset);
+            Assert.AreEqual(0.52f, defaults.MotionSampleSeconds, 1e-4f);
+            Assert.AreEqual(180.0, defaults.TimeoutSeconds, 1e-4);
             Assert.IsFalse(defaults.UseExistingScene);
             Assert.IsFalse(defaults.AllowCpuFallback);
             Assert.IsFalse(defaults.ShowHud);
@@ -83,6 +88,75 @@ namespace Babinski.Unity.Tests
         }
 
         [Test]
+        public void ParseCommandLineArgs_BooleanSeparateFormsUpperClampsAndInvalidWarnings_MatchContracts()
+        {
+            // 1. ブールフラグ分離形式（false / true / 0 / 1）の正しい消費と上書き、および連続独立フラグの非誤消費
+            string[] separateBoolArgs =
+            {
+                "-babinskiAllowCpuFallback", "true",
+                "-babinskiAllowCpuFallback", "false",
+                "-babinskiShowHud", "true",
+                "-babinskiUseExistingScene", "1",
+                "-babinskiUseExistingScene", "0"
+            };
+            CaptureCliOptions sepBools = BabinskiStudioCli.ParseCommandLineArgs(separateBoolArgs);
+            Assert.IsFalse(sepBools.AllowCpuFallback, "Separate '-babinskiAllowCpuFallback false' must consume 'false' and disable the flag.");
+            Assert.IsTrue(sepBools.ShowHud, "Separate '-babinskiShowHud true' must enable HUD.");
+            Assert.IsFalse(sepBools.UseExistingScene, "Separate '-babinskiUseExistingScene 0' must disable UseExistingScene.");
+
+            CaptureCliOptions standaloneFlags = BabinskiStudioCli.ParseCommandLineArgs(new[]
+            {
+                "-babinskiUseExistingScene",
+                "-babinskiShowHud"
+            });
+            Assert.IsTrue(standaloneFlags.UseExistingScene);
+            Assert.IsTrue(standaloneFlags.ShowHud);
+
+            // 2. 逆側境界クランプおよび分離形式の負数（-5）消費
+            string[] otherBoundsArgs =
+            {
+                "-babinskiWidth", "99999",
+                "-babinskiHeight", "50",
+                "-babinskiSettleSeconds", "-5",
+                "-babinskiMotionSampleSeconds", "0.01",
+                "-babinskiTimeoutSeconds", "9999"
+            };
+            CaptureCliOptions otherBounds = BabinskiStudioCli.ParseCommandLineArgs(otherBoundsArgs);
+            Assert.AreEqual(3840, otherBounds.Width);
+            Assert.AreEqual(240, otherBounds.Height);
+            Assert.AreEqual(0.1f, otherBounds.SettleSeconds, 1e-4f);
+            Assert.AreEqual(0.1f, otherBounds.MotionSampleSeconds, 1e-4f);
+            Assert.AreEqual(600.0, otherBounds.TimeoutSeconds, 1e-4);
+
+            // 3. 不正ブール・不正数値・欠落値では既定値を維持しつつ警告ログを出力すること
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiAllowCpuFallback"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiWidth"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiHeight"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiSettleSeconds"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiMotionSampleSeconds"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiTimeoutSeconds"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"Missing or empty value for -babinskiWidth"));
+
+            CaptureCliOptions invalidParsed = BabinskiStudioCli.ParseCommandLineArgs(new[]
+            {
+                "-babinskiAllowCpuFallback=maybe",
+                "-babinskiWidth=abc",
+                "-babinskiHeight=12.5",
+                "-babinskiSettleSeconds=NaN",
+                "-babinskiMotionSampleSeconds=Infinity",
+                "-babinskiTimeoutSeconds=bad",
+                "-babinskiWidth"
+            });
+
+            Assert.IsFalse(invalidParsed.AllowCpuFallback);
+            Assert.AreEqual(1280, invalidParsed.Width);
+            Assert.AreEqual(720, invalidParsed.Height);
+            Assert.AreEqual(1.2f, invalidParsed.SettleSeconds, 1e-4f);
+            Assert.AreEqual(0.52f, invalidParsed.MotionSampleSeconds, 1e-4f);
+            Assert.AreEqual(180.0, invalidParsed.TimeoutSeconds, 1e-4);
+        }
+
+        [Test]
         public void ValidateSceneAssetPath_AcceptsValidAssetsPathAndRejectsTraversalOrOutsideAssets()
         {
             Assert.IsTrue(
@@ -101,11 +175,46 @@ namespace Babinski.Unity.Tests
                 winErr);
             Assert.AreEqual("Assets/LocalAssets/Sub/Test.unity", normalizedWin);
 
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Logs/Outside.unity", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Assets/LocalAssets/../Escape.unity", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Assets/LocalAssets/NotAScene.prefab", out _, out _));
-            Assert.IsFalse(BabinskiStudioSceneSetup.ValidateSceneAssetPath("Assets/.unity", out _, out _));
+            string[] invalidPaths =
+            {
+                "",
+                "Logs/Outside.unity",
+                "Assets/LocalAssets/../Escape.unity",
+                "Assets/LocalAssets/NotAScene.prefab",
+                "Assets/.unity",
+                // Windows 末尾空白・末尾ドット・空セグメント
+                "Assets/LocalAssets/.. /Escape.unity",
+                "Assets/LocalAssets/. /Escape.unity",
+                "Assets/LocalAssets/Sub /Test.unity",
+                "Assets/LocalAssets/Sub./Test.unity",
+                "Assets/LocalAssets/Test .unity",
+                "Assets/LocalAssets/Test..unity",
+                "Assets/LocalAssets/Test.unity ",
+                " Assets/LocalAssets/Test.unity",
+                "Assets//LocalAssets/Test.unity",
+                // 不正文字
+                "Assets/LocalAssets/Bad:Name.unity",
+                "Assets/LocalAssets/Bad*Name.unity",
+                "Assets/LocalAssets/Bad?Name.unity",
+                "Assets/LocalAssets/Bad<Name>.unity",
+                "Assets/LocalAssets/Bad|Name.unity",
+                "Assets/LocalAssets/Bad\"Name.unity",
+                "Assets/LocalAssets/Bad\tName.unity",
+                // Windows 予約デバイス名（単一・複数ドット・フォルダ名）
+                "Assets/LocalAssets/CON.unity",
+                "Assets/LocalAssets/CON.foo.unity",
+                "Assets/LocalAssets/NUL.unity",
+                "Assets/CON/Test.unity",
+                "Assets/LocalAssets/com1.extra.unity"
+            };
+
+            for (int i = 0; i < invalidPaths.Length; i++)
+            {
+                Assert.IsFalse(
+                    BabinskiStudioSceneSetup.ValidateSceneAssetPath(invalidPaths[i], out _, out string invalidErr),
+                    $"Invalid scene path #{i} ('{invalidPaths[i]}') must be rejected.");
+                Assert.IsNotEmpty(invalidErr);
+            }
         }
 
         [Test]
@@ -158,15 +267,79 @@ namespace Babinski.Unity.Tests
                 Assert.IsTrue(result.Success, result.SummaryMessage);
                 Assert.IsNotNull(result.MainCamera);
                 Assert.AreEqual("MainCamera", result.MainCamera.tag);
+                Assert.IsTrue(result.MainCamera.allowMSAA);
+                Assert.AreEqual(38.0f, result.MainCamera.fieldOfView, 1e-4f);
+                Assert.AreEqual(0.05f, result.MainCamera.nearClipPlane, 1e-4f);
+                Assert.AreEqual(50.0f, result.MainCamera.farClipPlane, 1e-4f);
                 Assert.IsNotNull(result.Bootstrap);
                 Assert.IsTrue(result.HasComputeShader, "StrandExpand.compute must be resolved.");
                 Assert.IsTrue(result.HasHairShader, "BabinskiHair.shader must be resolved.");
+
+                GameObject keyGo = GameObject.Find("Key Directional Light");
+                GameObject rimGo = GameObject.Find("Rim Directional Light");
+                Assert.IsNotNull(keyGo, "Key Directional Light must be created.");
+                Assert.IsNotNull(rimGo, "Rim Directional Light must be created.");
+
+                Light keyLight = keyGo.GetComponent<Light>();
+                Light rimLight = rimGo.GetComponent<Light>();
+                Assert.IsNotNull(keyLight);
+                Assert.IsNotNull(rimLight);
+                Assert.AreEqual(LightType.Directional, keyLight.type);
+                Assert.AreEqual(1.35f, keyLight.intensity, 1e-4f);
+                Assert.AreEqual(LightShadows.Soft, keyLight.shadows);
+                Assert.AreEqual(LightType.Directional, rimLight.type);
+                Assert.AreEqual(0.85f, rimLight.intensity, 1e-4f);
+                Assert.AreEqual(LightShadows.None, rimLight.shadows);
 
                 SerializedObject serialized = new SerializedObject(result.Bootstrap);
                 Assert.AreEqual(result.MainCamera, serialized.FindProperty("_targetCamera").objectReferenceValue);
                 Assert.IsTrue(serialized.FindProperty("_enableGpuStrandPipeline").boolValue);
                 Assert.IsNotNull(serialized.FindProperty("_strandExpandCompute").objectReferenceValue);
                 Assert.IsNotNull(serialized.FindProperty("_hairRibbonShader").objectReferenceValue);
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [Test]
+        public void BabinskiStudioSceneSetup_RejectsMissingOrMismatchedSerializedPropertiesAndInvalidSavePaths()
+        {
+            try
+            {
+                // 1. 不正パスは即座に Success=false で拒否すること
+                BabinskiStudioSceneSetup.SceneSetupResult badPathResult =
+                    BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
+                        saveScenePath: "Assets/LocalAssets/.. /Escape.unity",
+                        enableGpuPipeline: true);
+                Assert.IsFalse(badPathResult.Success);
+                Assert.IsNotEmpty(badPathResult.SummaryMessage);
+
+                // 2. SerializedProperty 未検出・型不一致は false＋エラー文で失敗を報告すること
+                BabinskiStudioSceneSetup.SceneSetupResult valid =
+                    BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
+                        saveScenePath: null,
+                        enableGpuPipeline: true);
+                Assert.IsTrue(valid.Success, valid.SummaryMessage);
+
+                SerializedObject serialized = new SerializedObject(valid.Bootstrap);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_nonExistentObjectProp"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetObjectReference(serialized, "_nonExistentObjectProp", null, out string missingObjErr));
+                Assert.IsNotEmpty(missingObjErr);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_nonExistentBoolProp"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetBoolValue(serialized, "_nonExistentBoolProp", true, out string missingBoolErr));
+                Assert.IsNotEmpty(missingBoolErr);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_targetCamera"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetBoolValue(serialized, "_targetCamera", true, out string wrongTypeBoolErr));
+                Assert.IsNotEmpty(wrongTypeBoolErr);
+
+                LogAssert.Expect(LogType.Warning, new Regex(@"_enableGpuStrandPipeline"));
+                Assert.IsFalse(BabinskiStudioSceneSetup.TrySetObjectReference(serialized, "_enableGpuStrandPipeline", null, out string wrongTypeObjErr));
+                Assert.IsNotEmpty(wrongTypeObjErr);
             }
             finally
             {
