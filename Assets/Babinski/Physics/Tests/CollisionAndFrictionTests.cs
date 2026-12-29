@@ -313,6 +313,11 @@ namespace Babinski.Physics.Tests
             solver.StepSubsteps((int)math.round(0.6f / dt), dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
 
             // 1. 届く範囲へ滑らかに（0.4 s かけて）優しく引っ張る -> 初撃のワープ張力ショックを起こさず保持限界（1.5 N）未満で追従
+            //    契約突合（Issue #54 / Stage2Constraints.ProjectGrabPins）:
+            //    XPBD 掴みピン張力は F = |λ| / dt^2 = dist / (w * dt^2 + compliance) で評価されるため、
+            //    1 サブステップで遠方へ瞬間ワープさせると F >> MaxTensionNewtons となって即すり抜けるのが既知の安全仕様である
+            //    （実運転では Stage2RayPicker.StepGrabAnchor の速度クランプ＋InterpolateTarget 補間で連続追従させる。
+            //    瞬間ワープ時の過張力スリップ＆上限クランプ仕様自体は専用テスト Stage2GrabPin_InstantTeleportBeyondTensionThreshold_SlipsAndClampsTensionByDesign で直接検証）。
             float3 tipStart = solver.State.Positions[tipIdx];
             float3 gentleTarget = tie.Position + new float3(0.18f, -0.22f, 0.20f);
             int gentleSteps = (int)math.round(0.4f / dt);
@@ -373,6 +378,72 @@ namespace Babinski.Physics.Tests
             // 4. Active=false に戻すとすり抜けフラグがクリアされ、再掴み可能になる
             solver.StepSubsteps(1, dt, stationaryTie, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
             Assert.AreEqual(0, solver.State.GrabPinSlipped[0]);
+        }
+
+        [Test]
+        public void Stage2GrabPin_InstantTeleportBeyondTensionThreshold_SlipsAndClampsTensionByDesign()
+        {
+            // Issue #54 (PR #52 §7 Minor 2) 契約検証:
+            // 単一サブステップの XPBD 掴み張力式 F = dist / (w * dt^2 + compliance) に従い、
+            // 理論破断距離 distThreshold = MaxTensionNewtons * (w * dt^2 + compliance) 未満では保持し、
+            // 瞬間ワープ入力（dist > distThreshold）では既知仕様どおり即すり抜けかつ張力・変位を MaxTensionNewtons で安全クランプすること。
+            HairProfile profile = PhysicsKpiMeasurer.CreateSingleRepresentativeRodProfile(HairProfile.Default);
+            SolverConfig config = SolverConfig.Default;
+            float dt = config.FixedSubstepDt;
+            float dtSq = dt * dt;
+
+            using var state = new PonytailState(profile, Allocator.Temp);
+            int tipNode = profile.SegmentsPerRod;
+            int tipIdx = state.GetNodeIndex(0, tipNode);
+            float w = state.InvMasses[tipIdx];
+            Assert.Greater(w, 0.0f);
+
+            const float compliance = 5.0e-3f;
+            const float maxTension = 1.5f;
+            float distThreshold = maxTension * (w * dtSq + compliance);
+            Assert.Greater(distThreshold, 0.005f);
+
+            // 1. 理論破断距離の 0.5 倍（単一ステップで 0.75 N）-> すり抜けずに保持されること
+            float3 posBeforeHold = state.Positions[tipIdx];
+            Stage2Input belowThreshold = Stage2Input.Empty;
+            belowThreshold.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = posBeforeHold + new float3(distThreshold * 0.5f, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, belowThreshold);
+            Stage2Constraints.ProjectGrabPins(state, belowThreshold, dt);
+
+            Assert.AreEqual(0, state.GrabPinSlipped[0], "Single-step pull below distThreshold must remain held.");
+            Assert.AreEqual(maxTension * 0.5f, state.GrabPinTensionsNewtons[0], 1e-4f);
+
+            // 2. 理論破断距離の 2.0 倍の瞬間ワープ（理論張力 3.0 N > 1.5 N）-> 設計どおり即すり抜け＋張力・変位クランプ
+            float3 posBeforeTeleport = state.Positions[tipIdx];
+            Stage2Input instantTeleport = Stage2Input.Empty;
+            instantTeleport.SetGrabPin(0, new GrabPinInput
+            {
+                RodIndex = 0,
+                NodeIndex = tipNode,
+                TargetWorldPos = posBeforeTeleport + new float3(distThreshold * 2.0f, 0.0f, 0.0f),
+                Compliance = compliance,
+                MaxTensionNewtons = maxTension,
+                Active = true
+            });
+
+            Stage2Constraints.PrepareGrabPinsForSubstep(state, instantTeleport);
+            Stage2Constraints.ProjectGrabPins(state, instantTeleport, dt);
+
+            float maxClampedDisplacement = w * maxTension * dtSq;
+            float actualDisplacement = math.distance(state.Positions[tipIdx], posBeforeTeleport);
+
+            Assert.AreEqual(1, state.GrabPinSlipped[0], "Instant teleport beyond distThreshold must slip immediately by XPBD tension contract.");
+            Assert.AreEqual(maxTension, state.GrabPinTensionsNewtons[0], 1e-4f, "Instant teleport slip must clamp recorded tension to MaxTensionNewtons.");
+            Assert.AreEqual(maxClampedDisplacement, actualDisplacement, 1e-5f, "Instant teleport slip must clamp position impulse to w * MaxTensionNewtons * dt^2.");
         }
 
         [Test]

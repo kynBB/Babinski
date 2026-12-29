@@ -244,7 +244,9 @@ namespace Babinski.Physics.Character
 
         /// <summary>
         /// 実メッシュ未配置時・単体テスト用の解析的頭楕円球キャップ頭皮サンプルを生成する。
-        /// 生え際（前額）・頭頂・左右側頭部・後頭部をバランス良くカバーする。
+        /// 折り返し（math.frac）による頭頂帯の二重被覆・過密を避けるため、
+        /// 頭頂〜後頭部うなじ（-0.46 <= y <= 0.995）を厳密 1 パスの Fibonacci 格子で候補抽出した上で
+        /// 球面最遠点サンプリング（Farthest-Point Sampling）により厳密 targetSampleCount 点を非重複・均等配置する。
         /// </summary>
         public static ScalpSamplePoint[] GenerateSyntheticHeadCapSamples(
             float3 headCenterLocal,
@@ -254,38 +256,75 @@ namespace Babinski.Physics.Character
         {
             int count = math.max(8, targetSampleCount);
             float3 radii = math.max(headRadiiLocal, new float3(0.03f));
-            ScalpSamplePoint[] samples = new ScalpSamplePoint[count];
 
             const float goldenAngle = 2.39996323f;
-            int generated = 0;
-            int attempt = 0;
+            const float minY = -0.46f;
+            const float maxY = 0.995f;
 
-            while (generated < count && attempt < count * 8)
+            // 1. 折り返しゼロの単一パス Fibonacci 格子から顔面除外後の有効頭皮候補を十分量収集する
+            int gridCount = count * 4;
+            float3[] candidateDirs = new float3[gridCount];
+            int validCount = 0;
+
+            while (validCount < count && gridCount <= count * 32)
             {
-                uint h = Hash((uint)attempt ^ seedSalt);
-                // u が 1.0 を超えても frac で頭頂〜後頭部うなじ帯を巡回させ、y < -0.48 への張り付き打ち切りを防ぐ
-                float u = math.frac((attempt + 0.5f) / (count * 1.45f));
-                attempt++;
-
-                // 半球上部〜後頭部うなじ（-0.46 <= y <= 0.995）をカバーする Fibonacci 球面サンプリング
-                float y = math.clamp(1.0f - u * 1.46f, -0.46f, 0.995f);
-                float ringR = math.sqrt(math.max(0.0f, 1.0f - y * y));
-                float theta = attempt * goldenAngle + (HashToUnitFloat(h) - 0.5f) * 0.12f;
-                float x = math.sin(theta) * ringR;
-                float z = math.cos(theta) * ringR;
-
-                // 顔面（前側 +Z かつ眉ラインより下）を除外して生え際・こめかみ・後頭部の自然な輪郭を形成
-                float hairlineMinY = math.lerp(-0.48f, 0.42f, math.smoothstep(-0.20f, 0.72f, z));
-                if (y < hairlineMinY || z > 0.80f)
+                if (candidateDirs.Length < gridCount)
                 {
-                    continue;
+                    candidateDirs = new float3[gridCount];
                 }
 
-                float3 unitDir = math.normalize(new float3(x, y, z));
+                validCount = 0;
+                for (int i = 0; i < gridCount; i++)
+                {
+                    uint h = Hash((uint)i ^ seedSalt);
+                    float u = (i + 0.5f) / gridCount;
+
+                    // 半球上部〜後頭部うなじ（-0.46 <= y <= 0.995）を厳密 1 パスで単調掃引
+                    float y = math.lerp(maxY, minY, u);
+                    float ringR = math.sqrt(math.max(0.0f, 1.0f - y * y));
+                    float theta = (i + 1) * goldenAngle + (HashToUnitFloat(h) - 0.5f) * 0.12f;
+                    float x = math.sin(theta) * ringR;
+                    float z = math.cos(theta) * ringR;
+
+                    // 顔面（前側 +Z かつ眉ラインより下）を除外して生え際・こめかみ・後頭部の自然な輪郭を形成
+                    float hairlineMinY = math.lerp(-0.48f, 0.42f, math.smoothstep(-0.20f, 0.72f, z));
+                    if (y < hairlineMinY || z > 0.80f)
+                    {
+                        continue;
+                    }
+
+                    candidateDirs[validCount++] = math.normalize(new float3(x, y, z));
+                }
+
+                if (validCount < count)
+                {
+                    gridCount *= 2;
+                }
+            }
+
+            int outCount = math.min(count, validCount);
+            ScalpSamplePoint[] samples = new ScalpSamplePoint[outCount];
+            if (outCount == 0)
+            {
+                return samples;
+            }
+
+            // 2. 球面最遠点サンプリング（FPS）で厳密 outCount 点を選択し、頭頂帯過密・近接重複を構造的に防止する
+            //    初点は最頭頂候補（index 0, y ≈ 0.995）、2 点目で最遠の後頭部うなじ下端（y ≈ -0.46）が自動的に選ばれる。
+            float[] minDistSqToSelected = new float[validCount];
+            for (int i = 0; i < validCount; i++)
+            {
+                minDistSqToSelected[i] = float.PositiveInfinity;
+            }
+
+            int selectedIdx = 0;
+            for (int s = 0; s < outCount; s++)
+            {
+                float3 unitDir = candidateDirs[selectedIdx];
                 float3 localPos = headCenterLocal + unitDir * radii;
                 float3 localNormal = math.normalizesafe(unitDir / radii, unitDir);
 
-                samples[generated] = new ScalpSamplePoint
+                samples[s] = new ScalpSamplePoint
                 {
                     LocalPosition = localPos,
                     LocalNormal = localNormal,
@@ -293,12 +332,36 @@ namespace Babinski.Physics.Character
                     MaskWeight = 1.0f,
                     Region = ClassifyRegion(localPos, headCenterLocal, radii)
                 };
-                generated++;
-            }
 
-            if (generated < count)
-            {
-                Array.Resize(ref samples, generated);
+                minDistSqToSelected[selectedIdx] = -1.0f;
+
+                int nextIdx = -1;
+                float bestMinDistSq = -1.0f;
+                for (int c = 0; c < validCount; c++)
+                {
+                    float prevMin = minDistSqToSelected[c];
+                    if (prevMin < 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float dSq = math.distancesq(candidateDirs[c], unitDir);
+                    float updatedMin = math.min(prevMin, dSq);
+                    minDistSqToSelected[c] = updatedMin;
+
+                    if (updatedMin > bestMinDistSq)
+                    {
+                        bestMinDistSq = updatedMin;
+                        nextIdx = c;
+                    }
+                }
+
+                if (nextIdx < 0)
+                {
+                    break;
+                }
+
+                selectedIdx = nextIdx;
             }
 
             return samples;
