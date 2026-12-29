@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using Babinski.Physics.Character;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
@@ -243,6 +244,131 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
+        public void StudioPresetValidator_IndividualBoundaryChecks_CoverAllSiRangesAndAll22BodySdfFitFields()
+        {
+            // Minor 11: メタデータ・物理 SI レンジ・結び目・髪色質感・BodySdfFitProfile 全 22 項目を個別に下限／上限／超過検証する
+            Assert.IsTrue(StudioPresetValidator.Validate(StudioPreset.Default).IsValid);
+
+            // 1. メタデータ境界
+            StudioPreset badVer0 = StudioPreset.Default;
+            badVer0.SchemaVersion = 0;
+            AssertSingleErrorAt(StudioPresetValidator.Validate(badVer0), "schemaVersion");
+
+            StudioPreset badVer2 = StudioPreset.Default;
+            badVer2.SchemaVersion = StudioPreset.CurrentSchemaVersion + 1;
+            AssertSingleErrorAt(StudioPresetValidator.Validate(badVer2), "schemaVersion");
+
+            StudioPreset emptyName = StudioPreset.Default;
+            emptyName.PresetName = "   ";
+            AssertSingleErrorAt(StudioPresetValidator.Validate(emptyName), "presetName");
+
+            StudioPreset maxName = StudioPreset.Default;
+            maxName.PresetName = new string('A', StudioPreset.MaxPresetNameLength);
+            Assert.IsTrue(StudioPresetValidator.Validate(maxName).IsValid);
+            maxName.PresetName = new string('A', StudioPreset.MaxPresetNameLength + 1);
+            AssertSingleErrorAt(StudioPresetValidator.Validate(maxName), "presetName");
+
+            StudioPreset maxDesc = StudioPreset.Default;
+            maxDesc.Description = new string('B', StudioPreset.MaxDescriptionLength);
+            Assert.IsTrue(StudioPresetValidator.Validate(maxDesc).IsValid);
+            maxDesc.Description = new string('B', StudioPreset.MaxDescriptionLength + 1);
+            AssertSingleErrorAt(StudioPresetValidator.Validate(maxDesc), "description");
+
+            StudioPreset maxTs = StudioPreset.Default;
+            maxTs.CreatedUtcIso8601 = new string('C', StudioPreset.MaxTimestampLength);
+            Assert.IsTrue(StudioPresetValidator.Validate(maxTs).IsValid);
+            maxTs.CreatedUtcIso8601 = new string('C', StudioPreset.MaxTimestampLength + 1);
+            AssertSingleErrorAt(StudioPresetValidator.Validate(maxTs), "createdUtcIso8601");
+
+            // 2. 物理パラメータ（SI レンジ）
+            AssertFloatBoundary("physics.lengthMeters", StudioPhysicsPreset.MinLengthMeters, StudioPhysicsPreset.MaxLengthMeters, (p, v) => { p.Physics.LengthMeters = v; return p; });
+            AssertFloatBoundary("physics.totalMassKg", StudioPhysicsPreset.MinTotalMassKg, StudioPhysicsPreset.MaxTotalMassKg, (p, v) => { p.Physics.TotalMassKg = v; return p; });
+            AssertFloatBoundary("physics.stiffnessScale", StudioPhysicsPreset.MinStiffnessScale, StudioPhysicsPreset.MaxStiffnessScale, (p, v) => { p.Physics.StiffnessScale = v; return p; });
+            AssertFloatBoundary("physics.wetness", 0.0f, 1.0f, (p, v) => { p.Physics.Wetness = v; return p; });
+            AssertIntBoundary("physics.activeStrandCount", StudioPhysicsPreset.MinActiveStrandCount, StudioPhysicsPreset.MaxActiveStrandCount, (p, v) => { p.Physics.ActiveStrandCount = v; return p; });
+            AssertIntBoundary("physics.rodCount", StudioPhysicsPreset.MinRodCount, StudioPhysicsPreset.MaxRodCount, (p, v) => { p.Physics.RodCount = v; return p; });
+            AssertIntBoundary("physics.segmentsPerRod", StudioPhysicsPreset.MinSegmentsPerRod, StudioPhysicsPreset.MaxSegmentsPerRod, (p, v) => { p.Physics.SegmentsPerRod = v; return p; });
+            AssertFloatBoundary("physics.bodySurfaceClearanceMeters", StudioPhysicsPreset.MinBodyClearanceMeters, StudioPhysicsPreset.MaxBodyClearanceMeters, (p, v) => { p.Physics.BodySurfaceClearanceMeters = v; return p; });
+            AssertFloatBoundary("physics.hairFriction", StudioPhysicsPreset.MinHairFriction, StudioPhysicsPreset.MaxHairFriction, (p, v) => { p.Physics.HairFriction = v; return p; });
+
+            // 摩擦係数の上下限および Dynamic <= Static 制約
+            StudioPreset fricMin = StudioPreset.Default;
+            fricMin.Physics.BodyStaticFriction = StudioPhysicsPreset.MinBodyFriction;
+            fricMin.Physics.BodyDynamicFriction = StudioPhysicsPreset.MinBodyFriction;
+            Assert.IsTrue(StudioPresetValidator.Validate(fricMin).IsValid);
+
+            StudioPreset fricMax = StudioPreset.Default;
+            fricMax.Physics.BodyStaticFriction = StudioPhysicsPreset.MaxBodyFriction;
+            fricMax.Physics.BodyDynamicFriction = StudioPhysicsPreset.MaxBodyFriction;
+            Assert.IsTrue(StudioPresetValidator.Validate(fricMax).IsValid);
+
+            StudioPreset staticLow = fricMin;
+            staticLow.Physics.BodyStaticFriction = StudioPhysicsPreset.MinBodyFriction - 1e-3f;
+            AssertHasErrorPath(StudioPresetValidator.Validate(staticLow), "physics.bodyStaticFriction");
+
+            StudioPreset staticHigh = fricMax;
+            staticHigh.Physics.BodyStaticFriction = StudioPhysicsPreset.MaxBodyFriction + 1e-3f;
+            AssertSingleErrorAt(StudioPresetValidator.Validate(staticHigh), "physics.bodyStaticFriction");
+
+            StudioPreset dynLow = fricMin;
+            dynLow.Physics.BodyDynamicFriction = StudioPhysicsPreset.MinBodyFriction - 1e-3f;
+            AssertSingleErrorAt(StudioPresetValidator.Validate(dynLow), "physics.bodyDynamicFriction");
+
+            StudioPreset dynHigh = fricMax;
+            dynHigh.Physics.BodyDynamicFriction = StudioPhysicsPreset.MaxBodyFriction + 1e-3f;
+            AssertHasErrorPath(StudioPresetValidator.Validate(dynHigh), "physics.bodyDynamicFriction");
+
+            StudioPreset dynGtStatic = StudioPreset.Default;
+            dynGtStatic.Physics.BodyStaticFriction = 0.40f;
+            dynGtStatic.Physics.BodyDynamicFriction = 0.401f;
+            AssertSingleErrorAt(StudioPresetValidator.Validate(dynGtStatic), "physics.bodyDynamicFriction");
+
+            // 3. 結び目配置パラメータ
+            AssertFloatBoundary("tiePlacement.tieElevationDegrees", StudioTiePlacementPreset.MinTieElevationDegrees, StudioTiePlacementPreset.MaxTieElevationDegrees, (p, v) => { p.TiePlacement.TieElevationDegrees = v; return p; });
+            AssertFloatBoundary("tiePlacement.tieDiskRadiusMeters", StudioTiePlacementPreset.MinTieDiskRadiusMeters, StudioTiePlacementPreset.MaxTieDiskRadiusMeters, (p, v) => { p.TiePlacement.TieDiskRadiusMeters = v; return p; });
+
+            // 4. 髪色・質感パラメータ
+            AssertColorBoundary("hairAppearance.baseColor", (p, c) => { p.HairAppearance.BaseColor = c; return p; });
+            AssertColorBoundary("hairAppearance.tipColor", (p, c) => { p.HairAppearance.TipColor = c; return p; });
+            AssertColorBoundary("hairAppearance.primarySpecColor", (p, c) => { p.HairAppearance.PrimarySpecColor = c; return p; });
+            AssertColorBoundary("hairAppearance.secondarySpecColor", (p, c) => { p.HairAppearance.SecondarySpecColor = c; return p; });
+            AssertColorBoundary("hairAppearance.transmissionColor", (p, c) => { p.HairAppearance.TransmissionColor = c; return p; });
+            AssertColorBoundary("hairAppearance.hairTieColor", (p, c) => { p.HairAppearance.HairTieColor = c; return p; });
+            AssertFloatBoundary("hairAppearance.minPixelWidth", StudioHairAppearancePreset.MinPixelWidthLimit, StudioHairAppearancePreset.MaxPixelWidthLimit, (p, v) => { p.HairAppearance.MinPixelWidth = v; return p; });
+            AssertFloatBoundary("hairAppearance.opacity", StudioHairAppearancePreset.MinOpacityLimit, StudioHairAppearancePreset.MaxOpacityLimit, (p, v) => { p.HairAppearance.Opacity = v; return p; });
+
+            // 5. BodySdfFitProfile 全 22 項目（数値・float3 20 項目＋bool 2 項目）
+            AssertFloatBoundary("bodySdfFit.smoothMinK", 0.0f, 0.08f, (p, v) => { p.BodySdfFit.SmoothMinK = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.headLocalCenter", new float3(-0.15f, -0.05f, -0.15f), new float3(0.15f, 0.25f, 0.15f), (p, v) => { p.BodySdfFit.HeadLocalCenter = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.headRadii", new float3(0.05f), new float3(0.16f), (p, v) => { p.BodySdfFit.HeadRadii = v; return p; });
+            AssertFloatBoundary("bodySdfFit.tieSurfaceMarginMeters", 0.0f, 0.03f, (p, v) => { p.BodySdfFit.TieSurfaceMarginMeters = v; return p; });
+            AssertFloatBoundary("bodySdfFit.neckRadius", 0.025f, 0.08f, (p, v) => { p.BodySdfFit.NeckRadius = v; return p; });
+            AssertFloatBoundary("bodySdfFit.neckMinHalfLength", 0.015f, 0.10f, (p, v) => { p.BodySdfFit.NeckMinHalfLength = v; return p; });
+            AssertFloatBoundary("bodySdfFit.clavicleInnerRadius", 0.025f, 0.09f, (p, v) => { p.BodySdfFit.ClavicleInnerRadius = v; return p; });
+            AssertFloatBoundary("bodySdfFit.clavicleOuterRadius", 0.022f, 0.08f, (p, v) => { p.BodySdfFit.ClavicleOuterRadius = v; return p; });
+            AssertFloatBoundary("bodySdfFit.clavicleVerticalOffset", -0.10f, 0.12f, (p, v) => { p.BodySdfFit.ClavicleVerticalOffset = v; return p; });
+            AssertFloatBoundary("bodySdfFit.clavicleBackOffset", -0.12f, 0.10f, (p, v) => { p.BodySdfFit.ClavicleBackOffset = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.upperTorsoLocalOffset", new float3(-0.20f, -0.20f, -0.20f), new float3(0.20f, 0.25f, 0.20f), (p, v) => { p.BodySdfFit.UpperTorsoLocalOffset = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.upperTorsoRadii", new float3(0.06f), new float3(0.25f), (p, v) => { p.BodySdfFit.UpperTorsoRadii = v; return p; });
+            AssertFloatBoundary("bodySdfFit.lowerTorsoRadius", 0.06f, 0.22f, (p, v) => { p.BodySdfFit.LowerTorsoRadius = v; return p; });
+            AssertFloatBoundary("bodySdfFit.lowerTorsoHalfLength", 0.04f, 0.22f, (p, v) => { p.BodySdfFit.LowerTorsoHalfLength = v; return p; });
+            AssertFloatBoundary("bodySdfFit.upperArmRadius", 0.02f, 0.08f, (p, v) => { p.BodySdfFit.UpperArmRadius = v; return p; });
+            AssertFloatBoundary("bodySdfFit.defaultUpperArmLength", BodySdfFitProfile.MinDefaultUpperArmLengthMeters, BodySdfFitProfile.MaxDefaultUpperArmLengthMeters, (p, v) => { p.BodySdfFit.DefaultUpperArmLength = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.upperBackLocalOffset", new float3(-0.20f, -0.20f, -0.25f), new float3(0.20f, 0.25f, 0.15f), (p, v) => { p.BodySdfFit.UpperBackLocalOffset = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.upperBackRadii", new float3(0.05f), new float3(0.22f), (p, v) => { p.BodySdfFit.UpperBackRadii = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.pelvisLocalOffset", new float3(-0.20f, -0.25f, -0.20f), new float3(0.20f, 0.20f, 0.20f), (p, v) => { p.BodySdfFit.PelvisLocalOffset = v; return p; });
+            AssertFloat3Boundary("bodySdfFit.pelvisRadii", new float3(0.07f), new float3(0.26f), (p, v) => { p.BodySdfFit.PelvisRadii = v; return p; });
+
+            StudioPreset boolToggle = StudioPreset.Default;
+            boolToggle.BodySdfFit.IncludeUpperBackScapula = false;
+            boolToggle.BodySdfFit.IncludePelvisHip = false;
+            Assert.IsTrue(StudioPresetValidator.Validate(boolToggle).IsValid);
+            boolToggle.BodySdfFit.IncludeUpperBackScapula = true;
+            boolToggle.BodySdfFit.IncludePelvisHip = true;
+            Assert.IsTrue(StudioPresetValidator.Validate(boolToggle).IsValid);
+        }
+
+        [Test]
         public void StudioPresetJsonSerializer_StrictRejectsMissingAndOutOfRangeWhileLenientSanitizesWithWarnings()
         {
             // 必須セクション欠落＋範囲外値（tieElevationDegrees=80, lengthMeters=0.90）＋Hex色指定を含む JSON
@@ -315,12 +441,167 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
+        public void StudioPresetJsonSerializer_RejectsValidDeepNestedJsonExceedingMaxDepth()
+        {
+            // Minor 10: 構文上正当なキー付き JSON でネスト深度上限（MaxNestingDepth = 32）境界そのものを厳密検証
+            string validDepth32Obj = BuildNestedObjectJson(StudioPresetJsonSerializer.MaxNestingDepth, leafJson: "1");
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize(validDepth32Obj, out _, out StudioPresetValidationResult depth32Val, strictValidation: false));
+            Assert.IsFalse(depth32Val.ParseFailed, $"Syntactically valid depth-{StudioPresetJsonSerializer.MaxNestingDepth} JSON must pass parser (fail only on missing schemaVersion).");
+
+            string overDepth33Obj = BuildNestedObjectJson(StudioPresetJsonSerializer.MaxNestingDepth + 1, leafJson: "1");
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize(overDepth33Obj, out _, out StudioPresetValidationResult depth33ObjVal, strictValidation: false));
+            Assert.IsTrue(depth33ObjVal.ParseFailed);
+            StringAssert.Contains("nesting depth", depth33ObjVal.SummaryMessage);
+
+            // 空オブジェクト終端の深度 33 も上限超過で拒否されること
+            string overDepth33EmptyObj = BuildNestedObjectJson(StudioPresetJsonSerializer.MaxNestingDepth, leafJson: "{}");
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize(overDepth33EmptyObj, out _, out StudioPresetValidationResult depth33EmptyVal, strictValidation: false));
+            Assert.IsTrue(depth33EmptyVal.ParseFailed);
+            StringAssert.Contains("nesting depth", depth33EmptyVal.SummaryMessage);
+
+            // 正当なネスト配列の深度 33 も上限超過で拒否されること
+            string overDepth33Arr = new string('[', StudioPresetJsonSerializer.MaxNestingDepth + 1) + "1" + new string(']', StudioPresetJsonSerializer.MaxNestingDepth + 1);
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize(overDepth33Arr, out _, out StudioPresetValidationResult depth33ArrVal, strictValidation: false));
+            Assert.IsTrue(depth33ArrVal.ParseFailed);
+            StringAssert.Contains("nesting depth", depth33ArrVal.SummaryMessage);
+        }
+
+        [Test]
+        public void StudioPresetJsonSerializer_OptOutSchemaCheckUnknownKeysBomAndSurrogates_MatchContracts()
+        {
+            // 1. Minor 1: validateBeforeSerialize: false でも SchemaVersion 不一致を拒否（「書けるが読めない」JSON を防止）
+            StudioPreset wrongSchema = StudioPreset.Default;
+            wrongSchema.SchemaVersion = StudioPreset.CurrentSchemaVersion + 1;
+            Assert.IsFalse(StudioPresetJsonSerializer.TrySerialize(wrongSchema, out _, out StudioPresetValidationResult badSchemaRes, validateBeforeSerialize: false));
+            AssertSingleErrorAt(badSchemaRes, "schemaVersion");
+
+            StudioPreset zeroSchema = StudioPreset.Default;
+            zeroSchema.SchemaVersion = 0;
+            Assert.IsFalse(StudioPresetJsonSerializer.TrySerialize(zeroSchema, out _, out StudioPresetValidationResult zeroSchemaRes, validateBeforeSerialize: false));
+            AssertSingleErrorAt(zeroSchemaRes, "schemaVersion");
+
+            // SchemaVersion が一致し全値が有限なら、範囲外値でも opt-out シリアライズは成功する
+            StudioPreset outOfRangeFinite = StudioPreset.Default;
+            outOfRangeFinite.Physics.LengthMeters = 5.0f;
+            Assert.IsTrue(StudioPresetJsonSerializer.TrySerialize(outOfRangeFinite, out string optOutJson, out StudioPresetValidationResult optOutRes, validateBeforeSerialize: false));
+            Assert.IsTrue(optOutRes.IsValid);
+            Assert.IsNotEmpty(optOutJson);
+
+            // 2. Minor 2: strict モードはルート・各セクション・float3・color の未知プロパティを拒否し、lenient は警告無視
+            string validCompact = StudioPresetJsonSerializer.Serialize(StudioPreset.Default, validateBeforeSerialize: true, prettyPrint: false);
+            (string injectedJson, string expectedUnknownPath)[] unknownKeyCases =
+            {
+                (InjectKeyAfter(validCompact, "\"schemaVersion\":1,", "\"unknownRoot\":123,"), "unknownRoot"),
+                (InjectKeyAfter(validCompact, "\"physics\":{", "\"unknownPhysics\":1.0,"), "physics.unknownPhysics"),
+                (InjectKeyAfter(validCompact, "\"tiePlacement\":{", "\"unknownTie\":true,"), "tiePlacement.unknownTie"),
+                (InjectKeyAfter(validCompact, "\"hairAppearance\":{", "\"unknownApp\":\"x\","), "hairAppearance.unknownApp"),
+                (InjectKeyAfter(validCompact, "\"bodySdfFit\":{", "\"unknownSdf\":0.5,"), "bodySdfFit.unknownSdf"),
+                (InjectKeyAfter(validCompact, "\"headRadii\":{", "\"w\":1.0,"), "bodySdfFit.headRadii.w"),
+                (InjectKeyAfter(validCompact, "\"baseColor\":{", "\"extra\":1.0,"), "hairAppearance.baseColor.extra")
+            };
+
+            for (int i = 0; i < unknownKeyCases.Length; i++)
+            {
+                string caseJson = unknownKeyCases[i].injectedJson;
+                string expectedPath = unknownKeyCases[i].expectedUnknownPath;
+
+                Assert.IsFalse(
+                    StudioPresetJsonSerializer.TryDeserialize(caseJson, out _, out StudioPresetValidationResult strictUnknownVal, strictValidation: true),
+                    $"Strict mode must reject unknown property '{expectedPath}'.");
+                AssertSingleErrorAt(strictUnknownVal, expectedPath);
+
+                Assert.IsTrue(
+                    StudioPresetJsonSerializer.TryDeserialize(caseJson, out _, out StudioPresetValidationResult lenientUnknownVal, strictValidation: false),
+                    $"Lenient mode must accept JSON with unknown property '{expectedPath}' as warning.");
+                Assert.IsTrue(lenientUnknownVal.IsValid);
+                Assert.IsTrue(lenientUnknownVal.HasWarnings);
+            }
+
+            // 3. Minor 3: 文字列先頭の UTF-8 BOM (U+FEFF) は受理し、BOM 単独や文書途中の BOM は拒否
+            Assert.IsTrue(
+                StudioPresetJsonSerializer.TryDeserialize("\uFEFF" + validCompact, out StudioPreset bomLoaded, out StudioPresetValidationResult bomVal, strictValidation: true),
+                bomVal.SummaryMessage);
+            Assert.IsTrue(bomVal.IsValid);
+            Assert.AreEqual(StudioPreset.Default.PresetName, bomLoaded.PresetName);
+
+            Assert.IsTrue(
+                StudioPresetJsonSerializer.TryDeserialize("\uFEFF  \n" + validCompact, out _, out StudioPresetValidationResult bomWsVal, strictValidation: true),
+                bomWsVal.SummaryMessage);
+
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize("\uFEFF", out _, out StudioPresetValidationResult bomOnlyVal, strictValidation: false));
+            Assert.IsTrue(bomOnlyVal.ParseFailed);
+
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize("{ \uFEFF \"schemaVersion\": 1 }", out _, out StudioPresetValidationResult midBomVal, strictValidation: false));
+            Assert.IsTrue(midBomVal.ParseFailed);
+
+            // 4. Minor 4: 単独サロゲート拒否・正当サロゲートペア受理・U+2028/U+2029 および単独サロゲートのエスケープ
+            string[] badSurrogateAndHexInputs =
+            {
+                "{ \"schemaVersion\": 1, \"presetName\": \"\\uD800\" }",
+                "{ \"schemaVersion\": 1, \"presetName\": \"\\uDC00\" }",
+                "{ \"schemaVersion\": 1, \"presetName\": \"\\uDC00\\uD800\" }",
+                "{ \"schemaVersion\": 1, \"presetName\": \"\\uD83D\\u0041\" }",
+                "{ \"schemaVersion\": 1, \"presetName\": \"\\u 041\" }",
+                "{ \"schemaVersion\": 1, \"presetName\": \"bad" + '\uD800' + "\" }",
+                "{ \"schemaVersion\": 1, \"presetName\": \"bad" + '\uDC00' + "\" }"
+            };
+
+            for (int i = 0; i < badSurrogateAndHexInputs.Length; i++)
+            {
+                Assert.IsFalse(
+                    StudioPresetJsonSerializer.TryDeserialize(badSurrogateAndHexInputs[i], out _, out StudioPresetValidationResult badSurVal, strictValidation: false),
+                    $"Invalid surrogate/hex case #{i} must be rejected.");
+                Assert.IsTrue(badSurVal.ParseFailed);
+            }
+
+            // 正当なサロゲートペアエスケープ \uD83D\uDE00 は正しくデコードされること
+            const string validEscapedPairJson = "{ \"schemaVersion\": 1, \"presetName\": \"Smile \\uD83D\\uDE00\" }";
+            Assert.IsTrue(
+                StudioPresetJsonSerializer.TryDeserialize(validEscapedPairJson, out StudioPreset pairPreset, out StudioPresetValidationResult pairVal, strictValidation: false),
+                pairVal.SummaryMessage);
+            Assert.AreEqual("Smile \uD83D\uDE00", pairPreset.PresetName);
+
+            // U+2028 / U+2029 のエスケープ出力と往復復元、および正当サロゲートペアの往復保持
+            StudioPreset unicodePreset = StudioPreset.Default;
+            unicodePreset.PresetName = "Ribbon \uD83C\uDF80";
+            unicodePreset.Description = "LineSep\u2028ParaSep\u2029End";
+            string unicodeJson = StudioPresetJsonSerializer.Serialize(unicodePreset, validateBeforeSerialize: true, prettyPrint: false);
+            StringAssert.Contains("\\u2028", unicodeJson);
+            StringAssert.Contains("\\u2029", unicodeJson);
+            Assert.IsFalse(unicodeJson.Contains("\u2028"), "Raw U+2028 must be escaped in serialized JSON.");
+            Assert.IsFalse(unicodeJson.Contains("\u2029"), "Raw U+2029 must be escaped in serialized JSON.");
+
+            Assert.IsTrue(
+                StudioPresetJsonSerializer.TryDeserialize(unicodeJson, out StudioPreset unicodeRestored, out StudioPresetValidationResult unicodeVal, strictValidation: true),
+                unicodeVal.SummaryMessage);
+            Assert.AreEqual(unicodePreset.PresetName, unicodeRestored.PresetName);
+            Assert.AreEqual(unicodePreset.Description, unicodeRestored.Description);
+
+            // 単独サロゲートを WriteEscapedString が \uXXXX へエスケープすること（生の不正 UTF-16 を出力しない）
+            StudioPreset loneSurrogatePreset = StudioPreset.Default;
+            loneSurrogatePreset.Description = "Hi" + '\uD800' + "Lo" + '\uDC00';
+            Assert.IsTrue(StudioPresetJsonSerializer.TrySerialize(loneSurrogatePreset, out string loneJson, out _, validateBeforeSerialize: true, prettyPrint: false));
+            StringAssert.Contains("\\uD800", loneJson);
+            StringAssert.Contains("\\uDC00", loneJson);
+            Assert.IsFalse(StudioPresetJsonSerializer.TryDeserialize(loneJson, out _, out StudioPresetValidationResult loneDeserVal, strictValidation: false));
+            Assert.IsTrue(loneDeserVal.ParseFailed);
+        }
+
+        [Test]
         public void PresetColorRgba_HexRoundTripAndInvalidInputs()
         {
             PresetColorRgba original = new PresetColorRgba(0.2f, 0.4f, 0.8f, 0.6f);
             string hex = original.ToHexRgba();
             Assert.IsTrue(PresetColorRgba.TryParseHex(hex, out PresetColorRgba parsed));
             AssertColorClose(original, parsed, 1.0f / 255.0f + 1e-5f);
+
+            string hexRgb = original.ToHexRgb();
+            Assert.AreEqual(7, hexRgb.Length);
+            Assert.IsTrue(PresetColorRgba.TryParseHex(hexRgb, out PresetColorRgba parsedRgb));
+            Assert.AreEqual(original.R, parsedRgb.R, 1.0f / 255.0f + 1e-5f);
+            Assert.AreEqual(original.G, parsedRgb.G, 1.0f / 255.0f + 1e-5f);
+            Assert.AreEqual(original.B, parsedRgb.B, 1.0f / 255.0f + 1e-5f);
+            Assert.AreEqual(1.0f, parsedRgb.A, 1e-5f);
 
             Assert.IsTrue(PresetColorRgba.TryParseHex("FF8000", out PresetColorRgba rgbOnly));
             Assert.AreEqual(1.0f, rgbOnly.R, 1e-5f);
@@ -330,6 +611,7 @@ namespace Babinski.Physics.Tests
 
             Assert.IsFalse(PresetColorRgba.TryParseHex("#12345", out _));
             Assert.IsFalse(PresetColorRgba.TryParseHex("#GGGGGG", out _));
+            Assert.IsFalse(PresetColorRgba.TryParseHex("#12 3456", out _));
             Assert.IsFalse(PresetColorRgba.TryParseHex("", out _));
         }
 
@@ -407,7 +689,11 @@ namespace Babinski.Physics.Tests
                     Path.Combine(tempDir, "abs.json"),
                     "CON",
                     "CON.json",
+                    "CON.foo.json",
                     "nul.json",
+                    "NUL.bar.baz.json",
+                    "com1.extra.json",
+                    "LPT9.test.json",
                     "bad.txt",
                     "trailing.",
                     "bad:name.json",
@@ -439,6 +725,129 @@ namespace Babinski.Physics.Tests
                     Directory.Delete(tempDir, recursive: true);
                 }
             }
+        }
+
+        private static string BuildNestedObjectJson(int depth, string leafJson)
+        {
+            StringBuilder sb = new StringBuilder(depth * 6 + leafJson.Length);
+            for (int i = 0; i < depth; i++)
+            {
+                sb.Append("{\"a\":");
+            }
+
+            sb.Append(leafJson);
+            for (int i = 0; i < depth; i++)
+            {
+                sb.Append('}');
+            }
+
+            return sb.ToString();
+        }
+
+        private static string InjectKeyAfter(string json, string anchor, string keyValueWithComma)
+        {
+            int idx = json.IndexOf(anchor, StringComparison.Ordinal);
+            Assert.GreaterOrEqual(idx, 0, $"Anchor '{anchor}' not found in serialized preset JSON.");
+            return json.Insert(idx + anchor.Length, keyValueWithComma);
+        }
+
+        private static void AssertSingleErrorAt(StudioPresetValidationResult result, string expectedPath)
+        {
+            Assert.IsFalse(result.IsValid, $"Expected validation error at '{expectedPath}', but passed.");
+            Assert.AreEqual(1, result.ErrorCount, $"Expected exactly 1 error at '{expectedPath}', got {result.SummaryMessage}");
+            Assert.AreEqual(expectedPath, result.Issues[0].Path);
+        }
+
+        private static void AssertHasErrorPath(StudioPresetValidationResult result, string expectedPath)
+        {
+            Assert.IsFalse(result.IsValid, $"Expected validation error at '{expectedPath}', but passed.");
+            for (int i = 0; i < result.Issues.Count; i++)
+            {
+                if (result.Issues[i].Severity == StudioPresetValidationSeverity.Error &&
+                    result.Issues[i].Path == expectedPath)
+                {
+                    return;
+                }
+            }
+
+            Assert.Fail($"Expected error at path '{expectedPath}', got {result.SummaryMessage}");
+        }
+
+        private static void AssertFloatBoundary(
+            string path,
+            float min,
+            float max,
+            Func<StudioPreset, float, StudioPreset> mutator)
+        {
+            float delta = math.max(1e-4f, (max - min) * 1e-3f);
+            StudioPreset basePreset = StudioPreset.Default;
+
+            StudioPresetValidationResult minRes = StudioPresetValidator.Validate(mutator(basePreset, min));
+            Assert.IsTrue(minRes.IsValid, $"Min boundary failed for {path} ({min}): {minRes.SummaryMessage}");
+
+            StudioPresetValidationResult maxRes = StudioPresetValidator.Validate(mutator(basePreset, max));
+            Assert.IsTrue(maxRes.IsValid, $"Max boundary failed for {path} ({max}): {maxRes.SummaryMessage}");
+
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, min - delta)), path);
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, max + delta)), path);
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, float.NaN)), path);
+        }
+
+        private static void AssertIntBoundary(
+            string path,
+            int min,
+            int max,
+            Func<StudioPreset, int, StudioPreset> mutator)
+        {
+            StudioPreset basePreset = StudioPreset.Default;
+
+            StudioPresetValidationResult minRes = StudioPresetValidator.Validate(mutator(basePreset, min));
+            Assert.IsTrue(minRes.IsValid, $"Min boundary failed for {path} ({min}): {minRes.SummaryMessage}");
+
+            StudioPresetValidationResult maxRes = StudioPresetValidator.Validate(mutator(basePreset, max));
+            Assert.IsTrue(maxRes.IsValid, $"Max boundary failed for {path} ({max}): {maxRes.SummaryMessage}");
+
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, min - 1)), path);
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, max + 1)), path);
+        }
+
+        private static void AssertFloat3Boundary(
+            string basePath,
+            float3 min,
+            float3 max,
+            Func<StudioPreset, float3, StudioPreset> mutator)
+        {
+            StudioPreset basePreset = StudioPreset.Default;
+            float3 mid = (min + max) * 0.5f;
+            float3 delta = math.max(new float3(1e-4f), (max - min) * 1e-3f);
+
+            Assert.IsTrue(StudioPresetValidator.Validate(mutator(basePreset, min)).IsValid, $"Min float3 failed for {basePath}");
+            Assert.IsTrue(StudioPresetValidator.Validate(mutator(basePreset, max)).IsValid, $"Max float3 failed for {basePath}");
+
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new float3(min.x - delta.x, mid.y, mid.z))), basePath + ".x");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new float3(max.x + delta.x, mid.y, mid.z))), basePath + ".x");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new float3(mid.x, min.y - delta.y, mid.z))), basePath + ".y");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new float3(mid.x, max.y + delta.y, mid.z))), basePath + ".y");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new float3(mid.x, mid.y, min.z - delta.z))), basePath + ".z");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new float3(mid.x, mid.y, max.z + delta.z))), basePath + ".z");
+        }
+
+        private static void AssertColorBoundary(
+            string basePath,
+            Func<StudioPreset, PresetColorRgba, StudioPreset> mutator)
+        {
+            StudioPreset basePreset = StudioPreset.Default;
+            Assert.IsTrue(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.0f, 0.0f, 0.0f, 0.0f))).IsValid, $"Min color failed for {basePath}");
+            Assert.IsTrue(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(1.0f, 1.0f, 1.0f, 1.0f))).IsValid, $"Max color failed for {basePath}");
+
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(-1e-3f, 0.5f, 0.5f, 0.5f))), basePath + ".r");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(1.001f, 0.5f, 0.5f, 0.5f))), basePath + ".r");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.5f, -1e-3f, 0.5f, 0.5f))), basePath + ".g");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.5f, 1.001f, 0.5f, 0.5f))), basePath + ".g");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.5f, 0.5f, -1e-3f, 0.5f))), basePath + ".b");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.5f, 0.5f, 1.001f, 0.5f))), basePath + ".b");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.5f, 0.5f, 0.5f, -1e-3f))), basePath + ".a");
+            AssertSingleErrorAt(StudioPresetValidator.Validate(mutator(basePreset, new PresetColorRgba(0.5f, 0.5f, 0.5f, 1.001f))), basePath + ".a");
         }
 
         private static void AssertFloat3Close(float3 expected, float3 actual, float tol)

@@ -14,7 +14,7 @@ namespace Babinski.Unity.Interaction
     /// </summary>
     public enum HeadDragControlMode
     {
-        /// <summary>首・頭の回旋（Yaw / Pitch、Shift 併用で Bob & Tilt）。</summary>
+        /// <summary>首・頭の回旋（Yaw / Pitch、Shift 併用で Bob &amp; Tilt）。</summary>
         RotateYawPitch = 0,
 
         /// <summary>上下左右のスウェイ振り＋ロール傾き（手動 8 の字共振誘発など）。</summary>
@@ -53,13 +53,20 @@ namespace Babinski.Unity.Interaction
     /// Stage 2「直接触って遊べる」3大インタラクション（掴み＆すり抜け・撫で／かき分け・頭ドラッグ振り）を
     /// 統合制御する Unity コントローラ（IMGUI Event ベース / New Input System 安全 / Zero-GC）。
     ///
-    /// - モード切替（Observe / Grab / Stroke / HeadDrag）に応じて DebugOrbitCamera の左ドラッグ、
+    /// - モード切替（Observe / Grab / Stroke / HeadDrag）に応じて DebugOrbitCamera の左ドラッグ＋Shift+ホイール、
     ///   HumanoidLookAtIkController、HumanoidStandardMotionDriver と自動的に排他協調する。
     /// - PonytailSimulationRunner.LateUpdate から物理サブステップ直前に明示評価されるため 1 フレーム遅延ゼロ。
     /// </summary>
     [DefaultExecutionOrder(165)]
     public sealed class Stage2InteractionController : MonoBehaviour
     {
+        private const float MinStrokeRadiusMeters = 0.015f;
+        private const float MaxStrokeRadiusMeters = 0.090f;
+        private const float MaxStrokeFriction = 0.85f;
+        private const float MinDragPlaneRayDistanceMeters = 0.05f;
+        private const float MaxDragPlaneRayDistanceMeters = 20.0f;
+        private const string UnknownModeDisplayName = "不明";
+
         [Header("References")]
         [SerializeField] private PonytailSimulationRunner _runner;
         [SerializeField] private Hs2CharacterRigBinding _rigBinding;
@@ -88,9 +95,9 @@ namespace Babinski.Unity.Interaction
 
         [Header("2. Stroke & Part (Invisible Dynamic Sphere)")]
         [SerializeField] private StrokeSphereSizePreset _strokeSizePreset = StrokeSphereSizePreset.Palm;
-        [Range(0.015f, 0.090f)]
+        [Range(MinStrokeRadiusMeters, MaxStrokeRadiusMeters)]
         [SerializeField] private float _strokeRadiusMeters = 0.055f;
-        [Range(0.0f, 0.85f)]
+        [Range(0.0f, MaxStrokeFriction)]
         [SerializeField] private float _strokeFriction = 0.42f;
         [Range(0.5f, 5.5f)]
         [SerializeField] private float _strokeMaxSpeedMetersPerSec = 3.2f;
@@ -110,6 +117,8 @@ namespace Babinski.Unity.Interaction
         [SerializeField] private float _headDragLinearSensitivity = 0.00045f;
 
         // 入力状態（IMGUI OnGUI -> LateUpdate 橋渡し）
+        // 物理ドラッグ（Grab/Stroke）と頭ドラッグ（HeadDrag）のワンショット解放フラグを分離し、
+        // EvaluateAndApplyHeadDragBeforePhysics と BuildStage2InputForStep の呼び出し順依存・二重消費を排除する。
         private bool _isLeftDragging;
         private Vector2 _currentGuiMousePos;
         private bool _hasGuiMousePos;
@@ -117,7 +126,8 @@ namespace Babinski.Unity.Interaction
         private Vector2 _pendingGrabPickPos;
         private bool _pendingStrokeBegin;
         private Vector2 _pendingStrokeBeginPos;
-        private bool _pendingLeftRelease;
+        private bool _pendingPhysicsDragRelease;
+        private bool _pendingHeadDragRelease;
 
         // 1. 掴み状態
         private GrabPinCluster _grabCluster = GrabPinCluster.Empty;
@@ -186,7 +196,7 @@ namespace Babinski.Unity.Interaction
             get => _strokeRadiusMeters;
             set
             {
-                float clamped = math.clamp(value, 0.015f, 0.090f);
+                float clamped = math.clamp(value, MinStrokeRadiusMeters, MaxStrokeRadiusMeters);
                 if (math.abs(clamped - _strokeRadiusMeters) > 1e-4f)
                 {
                     _strokeRadiusMeters = clamped;
@@ -198,7 +208,7 @@ namespace Babinski.Unity.Interaction
         public float StrokeFriction
         {
             get => _strokeFriction;
-            set => _strokeFriction = math.clamp(value, 0.0f, 0.85f);
+            set => _strokeFriction = math.clamp(value, 0.0f, MaxStrokeFriction);
         }
 
         public float StrokeDepthOffsetMeters
@@ -327,10 +337,11 @@ namespace Babinski.Unity.Interaction
         }
 
         /// <summary>
-        /// シミュレーションリセット時にすべての掴み・撫で・頭ドラッグ状態を初期化する。
+        /// シミュレーションリセット時にすべての掴み・撫で・頭ドラッグ状態および保留中入力フラグ群を明示的に初期化する。
         /// </summary>
         public void ResetInteractionState()
         {
+            ClearPendingInputFlags();
             CancelActiveDragInteractions();
             ResetHeadDragPose(restoreHumanoidRestPose: false);
             _lastStage2Input = Stage2Input.Empty;
@@ -351,10 +362,10 @@ namespace Babinski.Unity.Interaction
                 return;
             }
 
-            if (_pendingLeftRelease)
+            if (_pendingHeadDragRelease)
             {
                 _isLeftDragging = false;
-                _pendingLeftRelease = false;
+                _pendingHeadDragRelease = false;
             }
 
             HeadDragConfig cfg = BuildHeadDragConfig();
@@ -389,10 +400,11 @@ namespace Babinski.Unity.Interaction
         {
             SyncExclusivityFlags();
 
-            if (_pendingLeftRelease)
+            // 物理ドラッグ（Grab/Stroke）専用の解放フラグのみを消費し、HeadDrag 側の入力・解放状態へは一切干渉しない
+            if (_pendingPhysicsDragRelease)
             {
-                CancelActiveDragInteractions();
-                _pendingLeftRelease = false;
+                CancelPhysicsDragInteractionsOnly();
+                _pendingPhysicsDragRelease = false;
             }
 
             Stage2Input input = Stage2Input.Empty;
@@ -482,6 +494,9 @@ namespace Babinski.Unity.Interaction
             }
         }
 
+        /// <summary>
+        /// モード表示名を定数文字列で返す（未定義 enum 値を含め完全 Zero-GC）。
+        /// </summary>
         public static string GetModeDisplayName(Stage2InteractionMode mode)
         {
             switch (mode)
@@ -490,7 +505,7 @@ namespace Babinski.Unity.Interaction
                 case Stage2InteractionMode.Grab: return "掴む";
                 case Stage2InteractionMode.Stroke: return "撫でる";
                 case Stage2InteractionMode.HeadDrag: return "頭を振る";
-                default: return mode.ToString();
+                default: return UnknownModeDisplayName;
             }
         }
 
@@ -550,7 +565,8 @@ namespace Babinski.Unity.Interaction
                 _isLeftDragging = true;
                 _currentGuiMousePos = e.mousePosition;
                 _hasGuiMousePos = true;
-                _pendingLeftRelease = false;
+                _pendingPhysicsDragRelease = false;
+                _pendingHeadDragRelease = false;
 
                 if (_mode == Stage2InteractionMode.Grab)
                 {
@@ -588,7 +604,15 @@ namespace Babinski.Unity.Interaction
                 if (_isLeftDragging)
                 {
                     _isLeftDragging = false;
-                    _pendingLeftRelease = true;
+                    if (_mode == Stage2InteractionMode.HeadDrag)
+                    {
+                        _pendingHeadDragRelease = true;
+                    }
+                    else
+                    {
+                        _pendingPhysicsDragRelease = true;
+                    }
+
                     if (e.type == EventType.MouseUp)
                     {
                         e.Use();
@@ -881,11 +905,33 @@ namespace Babinski.Unity.Interaction
             UpdateHeadTelemetry(_lastHeadDragOutput);
         }
 
-        private void CancelActiveDragInteractions()
+        private void ClearPendingInputFlags()
         {
             _isLeftDragging = false;
             _pendingGrabPick = false;
             _pendingStrokeBegin = false;
+            _pendingPhysicsDragRelease = false;
+            _pendingHeadDragRelease = false;
+        }
+
+        private void CancelPhysicsDragInteractionsOnly()
+        {
+            if (_mode != Stage2InteractionMode.HeadDrag)
+            {
+                _isLeftDragging = false;
+            }
+
+            _pendingGrabPick = false;
+            _pendingStrokeBegin = false;
+            _isGrabActive = false;
+            _grabReleasedBySlip = false;
+            _grabCluster = GrabPinCluster.Empty;
+            DynamicSphereDriver.End(ref _sphereMotionState);
+        }
+
+        private void CancelActiveDragInteractions()
+        {
+            ClearPendingInputFlags();
             _isGrabActive = false;
             _grabReleasedBySlip = false;
             _grabCluster = GrabPinCluster.Empty;
@@ -901,8 +947,8 @@ namespace Babinski.Unity.Interaction
             }
             else
             {
-                _strokeRadiusMeters = math.clamp(_strokeRadiusMeters, 0.015f, 0.090f);
-                _strokeFriction = math.clamp(_strokeFriction, 0.0f, 0.85f);
+                _strokeRadiusMeters = math.clamp(_strokeRadiusMeters, MinStrokeRadiusMeters, MaxStrokeRadiusMeters);
+                _strokeFriction = math.clamp(_strokeFriction, 0.0f, MaxStrokeFriction);
             }
         }
 
@@ -913,6 +959,7 @@ namespace Babinski.Unity.Interaction
 
             if (_orbitCamera != null)
             {
+                // Observe 以外のモード中は左ドラッグオービットおよび Shift+ホイール（Stroke 奥行き調整用）を譲歩させる
                 _orbitCamera.ExternalSuppressLeftDragOrbit = nonObserve;
             }
 
@@ -995,7 +1042,9 @@ namespace Babinski.Unity.Interaction
         {
             Ray ray = ScreenRayFromGuiPos(cam, guiMousePos);
             Plane plane = new Plane(planeNormal, planePoint);
-            if (plane.Raycast(ray, out float enter) && enter > 0.05f && enter < 20.0f)
+            if (plane.Raycast(ray, out float enter) &&
+                enter > MinDragPlaneRayDistanceMeters &&
+                enter < MaxDragPlaneRayDistanceMeters)
             {
                 worldPoint = ray.GetPoint(enter);
                 return true;

@@ -58,12 +58,26 @@ namespace Babinski.Unity.Character
         private Quaternion _lastAdditiveDeltaNeck = Quaternion.identity;
         private Quaternion _lastAdditiveDeltaHead = Quaternion.identity;
 
+        // 絶対適用フォールバック -> additive 切替直後に Animator 未評価だった場合、
+        // 直前の絶対適用姿勢を frameBase として単発取り込みしないための追跡キャッシュ（Zero-GC 値型）
+        private bool _hasAppliedAbsoluteFallback;
+        private Quaternion _lastAbsoluteWrittenSpine = Quaternion.identity;
+        private Quaternion _lastAbsoluteWrittenChest = Quaternion.identity;
+        private Quaternion _lastAbsoluteWrittenNeck = Quaternion.identity;
+        private Quaternion _lastAbsoluteWrittenHead = Quaternion.identity;
+
         private int _lastAppliedFrame = -1;
         private HumanoidMotionPoseDelta _lastDelta = HumanoidMotionPoseDelta.Identity;
         private bool _externalSuppression;
 
         public Hs2CharacterRigBinding RigBinding => _rigBinding;
         public bool HasBoundRig => _rigBinding != null && _rigBinding.IsBound;
+
+        public bool AdditiveOverAnimator
+        {
+            get => _additiveOverAnimator;
+            set => _additiveOverAnimator = value;
+        }
 
         /// <summary>
         /// 現在の標準テスト動作プリセット。変更時は直前プリセットの残留姿勢を防ぐため自動で ResetToRestPose() を実行する。
@@ -136,7 +150,7 @@ namespace Babinski.Unity.Character
         /// 素体姿勢をリセットする（プリセット切替・リセット時）。
         /// - ルート（または _rootOffsetTransform）は additive の有無にかかわらず常に基準位置・基準回転へ戻す。
         /// - 上半身ボーン（Spine/Chest/Neck/Head）は非 additive または Animator 非稼働時は静止基準姿勢へ戻し、
-        ///   additive 稼働中は直前適用デルタの逆回転で元の基準姿勢へ戻す。
+        ///   additive 稼働中は直前適用デルタの逆回転（または絶対適用フォールバック直後なら未上書きボーンの静止姿勢復元）で戻す。
         /// </summary>
         public void ResetToRestPose()
         {
@@ -170,6 +184,13 @@ namespace Babinski.Unity.Character
                 RestoreAdditiveBoneIfUnchanged(_rigBinding.ChestBone, _lastAdditiveWrittenChest, _lastAdditiveDeltaChest);
                 RestoreAdditiveBoneIfUnchanged(_rigBinding.NeckBone, _lastAdditiveWrittenNeck, _lastAdditiveDeltaNeck);
                 RestoreAdditiveBoneIfUnchanged(_rigBinding.HeadBone, _lastAdditiveWrittenHead, _lastAdditiveDeltaHead);
+            }
+            else if (_hasAppliedAbsoluteFallback)
+            {
+                RestoreAbsoluteBoneIfUnchanged(_rigBinding.SpineBone, _lastAbsoluteWrittenSpine, _restSpineLocalRot);
+                RestoreAbsoluteBoneIfUnchanged(_rigBinding.ChestBone, _lastAbsoluteWrittenChest, _restChestLocalRot);
+                RestoreAbsoluteBoneIfUnchanged(_rigBinding.NeckBone, _lastAbsoluteWrittenNeck, _restNeckLocalRot);
+                RestoreAbsoluteBoneIfUnchanged(_rigBinding.HeadBone, _lastAbsoluteWrittenHead, _restHeadLocalRot);
             }
 
             ClearAdditiveTracking();
@@ -207,6 +228,35 @@ namespace Babinski.Unity.Character
             ApplyDeltaToBones(delta, frame);
             _lastDelta = delta;
             _lastAppliedFrame = frame;
+        }
+
+        /// <summary>
+        /// additive モード時のフレーム基準姿勢を算出する純粋ヘルパ（Zero-GC）。
+        /// 1. 前フレームに additive 適用した姿勢が Animator に上書きされず残っている場合は直前デルタの逆回転で元基準を復元する。
+        /// 2. 絶対適用フォールバックから additive へ切り替わった直後に Animator 未評価のまま絶対適用姿勢が残っている場合は、
+        ///    直前の絶対適用姿勢を frameBase として取り込まず静止基準姿勢 <paramref name="restLocalRot"/> を採用する。
+        /// 3. それ以外（Animator が当フレームの新規姿勢を出力済み）は <paramref name="current"/> をそのまま採用する。
+        /// </summary>
+        public static Quaternion ResolveAdditiveFrameBase(
+            Quaternion current,
+            Quaternion restLocalRot,
+            bool hasPrevAdditive,
+            Quaternion lastAdditiveWritten,
+            Quaternion lastAdditiveDelta,
+            bool hasPrevAbsoluteFallback,
+            Quaternion lastAbsoluteWritten)
+        {
+            if (hasPrevAdditive && Quaternion.Angle(current, lastAdditiveWritten) < 1e-3f)
+            {
+                return NormalizeUnityQuat(current * Quaternion.Inverse(lastAdditiveDelta));
+            }
+
+            if (hasPrevAbsoluteFallback && Quaternion.Angle(current, lastAbsoluteWritten) < 1e-3f)
+            {
+                return NormalizeUnityQuat(restLocalRot);
+            }
+
+            return NormalizeUnityQuat(current);
         }
 
         private void Awake()
@@ -249,6 +299,12 @@ namespace Babinski.Unity.Character
             _lastAdditiveDeltaChest = Quaternion.identity;
             _lastAdditiveDeltaNeck = Quaternion.identity;
             _lastAdditiveDeltaHead = Quaternion.identity;
+
+            _hasAppliedAbsoluteFallback = false;
+            _lastAbsoluteWrittenSpine = Quaternion.identity;
+            _lastAbsoluteWrittenChest = Quaternion.identity;
+            _lastAbsoluteWrittenNeck = Quaternion.identity;
+            _lastAbsoluteWrittenHead = Quaternion.identity;
         }
 
         private void ApplyDeltaToBones(in HumanoidMotionPoseDelta delta, int frame)
@@ -277,13 +333,17 @@ namespace Babinski.Unity.Character
             if (useAdditive)
             {
                 bool sameFrame = _frameBaseCapturedFrame == frame;
-                bool hasPrev = _hasAppliedAdditiveDelta;
+                bool hasPrevAdditive = _hasAppliedAdditiveDelta;
+                bool hasPrevAbsolute = _hasAppliedAbsoluteFallback;
 
                 ApplyAdditiveToBone(
                     _rigBinding.SpineBone,
                     spineDelta,
+                    _restSpineLocalRot,
                     sameFrame,
-                    hasPrev,
+                    hasPrevAdditive,
+                    hasPrevAbsolute,
+                    _lastAbsoluteWrittenSpine,
                     ref _frameBaseSpineLocalRot,
                     ref _lastAdditiveWrittenSpine,
                     ref _lastAdditiveDeltaSpine);
@@ -291,8 +351,11 @@ namespace Babinski.Unity.Character
                 ApplyAdditiveToBone(
                     _rigBinding.ChestBone,
                     chestDelta,
+                    _restChestLocalRot,
                     sameFrame,
-                    hasPrev,
+                    hasPrevAdditive,
+                    hasPrevAbsolute,
+                    _lastAbsoluteWrittenChest,
                     ref _frameBaseChestLocalRot,
                     ref _lastAdditiveWrittenChest,
                     ref _lastAdditiveDeltaChest);
@@ -300,8 +363,11 @@ namespace Babinski.Unity.Character
                 ApplyAdditiveToBone(
                     _rigBinding.NeckBone,
                     neckDelta,
+                    _restNeckLocalRot,
                     sameFrame,
-                    hasPrev,
+                    hasPrevAdditive,
+                    hasPrevAbsolute,
+                    _lastAbsoluteWrittenNeck,
                     ref _frameBaseNeckLocalRot,
                     ref _lastAdditiveWrittenNeck,
                     ref _lastAdditiveDeltaNeck);
@@ -309,30 +375,54 @@ namespace Babinski.Unity.Character
                 ApplyAdditiveToBone(
                     _rigBinding.HeadBone,
                     headDelta,
+                    _restHeadLocalRot,
                     sameFrame,
-                    hasPrev,
+                    hasPrevAdditive,
+                    hasPrevAbsolute,
+                    _lastAbsoluteWrittenHead,
                     ref _frameBaseHeadLocalRot,
                     ref _lastAdditiveWrittenHead,
                     ref _lastAdditiveDeltaHead);
 
                 _frameBaseCapturedFrame = frame;
                 _hasAppliedAdditiveDelta = true;
+                _hasAppliedAbsoluteFallback = false;
             }
             else
             {
                 ClearAdditiveTracking();
-                if (_rigBinding.SpineBone != null) _rigBinding.SpineBone.localRotation = _restSpineLocalRot * spineDelta;
-                if (_rigBinding.ChestBone != null) _rigBinding.ChestBone.localRotation = _restChestLocalRot * chestDelta;
-                if (_rigBinding.NeckBone != null) _rigBinding.NeckBone.localRotation = _restNeckLocalRot * neckDelta;
-                if (_rigBinding.HeadBone != null) _rigBinding.HeadBone.localRotation = _restHeadLocalRot * headDelta;
+                ApplyAbsoluteToBone(_rigBinding.SpineBone, _restSpineLocalRot, spineDelta, out _lastAbsoluteWrittenSpine);
+                ApplyAbsoluteToBone(_rigBinding.ChestBone, _restChestLocalRot, chestDelta, out _lastAbsoluteWrittenChest);
+                ApplyAbsoluteToBone(_rigBinding.NeckBone, _restNeckLocalRot, neckDelta, out _lastAbsoluteWrittenNeck);
+                ApplyAbsoluteToBone(_rigBinding.HeadBone, _restHeadLocalRot, headDelta, out _lastAbsoluteWrittenHead);
+                _hasAppliedAbsoluteFallback = true;
             }
+        }
+
+        private static void ApplyAbsoluteToBone(
+            Transform bone,
+            Quaternion restLocalRot,
+            Quaternion delta,
+            out Quaternion writtenRotation)
+        {
+            if (bone == null)
+            {
+                writtenRotation = Quaternion.identity;
+                return;
+            }
+
+            writtenRotation = NormalizeUnityQuat(restLocalRot * delta);
+            bone.localRotation = writtenRotation;
         }
 
         private static void ApplyAdditiveToBone(
             Transform bone,
             Quaternion newDelta,
+            Quaternion restLocalRot,
             bool sameFrame,
             bool hasPrevAdditive,
+            bool hasPrevAbsoluteFallback,
+            Quaternion lastAbsoluteWritten,
             ref Quaternion frameBase,
             ref Quaternion lastWritten,
             ref Quaternion lastAppliedDelta)
@@ -344,17 +434,14 @@ namespace Babinski.Unity.Character
 
             if (!sameFrame)
             {
-                Quaternion current = bone.localRotation;
-                // 前フレームに自分が書き込んだ姿勢のまま Animator が更新しなかった場合（カリング中・カーブ未駆動ボーン）は
-                // 前フレーム分のデルタを逆回転で除去してから再合成し、フレーム間の累積ドリフトを防ぐ。
-                if (hasPrevAdditive && Quaternion.Angle(current, lastWritten) < 1e-3f)
-                {
-                    frameBase = NormalizeUnityQuat(current * Quaternion.Inverse(lastAppliedDelta));
-                }
-                else
-                {
-                    frameBase = current;
-                }
+                frameBase = ResolveAdditiveFrameBase(
+                    bone.localRotation,
+                    restLocalRot,
+                    hasPrevAdditive,
+                    lastWritten,
+                    lastAppliedDelta,
+                    hasPrevAbsoluteFallback,
+                    lastAbsoluteWritten);
             }
 
             Quaternion written = NormalizeUnityQuat(frameBase * newDelta);
@@ -377,6 +464,22 @@ namespace Babinski.Unity.Character
             if (Quaternion.Angle(current, lastWritten) < 1e-3f)
             {
                 bone.localRotation = NormalizeUnityQuat(current * Quaternion.Inverse(lastAppliedDelta));
+            }
+        }
+
+        private static void RestoreAbsoluteBoneIfUnchanged(
+            Transform bone,
+            Quaternion lastWritten,
+            Quaternion restLocalRot)
+        {
+            if (bone == null)
+            {
+                return;
+            }
+
+            if (Quaternion.Angle(bone.localRotation, lastWritten) < 1e-3f)
+            {
+                bone.localRotation = NormalizeUnityQuat(restLocalRot);
             }
         }
 

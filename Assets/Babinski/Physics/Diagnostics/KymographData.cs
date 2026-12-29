@@ -79,6 +79,13 @@ namespace Babinski.Physics.Diagnostics
                 c.RodIndex = -1;
             }
 
+            if (c.AxisMode != KymographAxisMode.TieLocalX &&
+                c.AxisMode != KymographAxisMode.TieLocalY &&
+                c.AxisMode != KymographAxisMode.WorldAxisRelativeToOrigin)
+            {
+                c.AxisMode = KymographAxisMode.TieLocalX;
+            }
+
             if (!math.all(math.isfinite(c.ReferenceOrigin)))
             {
                 c.ReferenceOrigin = float3.zero;
@@ -100,26 +107,36 @@ namespace Babinski.Physics.Diagnostics
     /// <summary>
     /// 時系列順に整列された不変キモグラフ・スナップショット（時間 × 弧長 × 横変位 [m]）。
     /// 配列レイアウトは row-major: <c>Displacements[timeIndex * ArcSampleCount + arcIndex]</c>。
+    /// 内部配列はコンストラクタで防御コピーされ、公開プロパティは読み取り専用ビュー（<see cref="ReadOnlySpan{T}"/>）のみを返す。
     /// </summary>
     public sealed class KymographSnapshot
     {
+        private readonly float[] _timestamps;
+        private readonly float[] _normalizedArcCoords;
+        private readonly float[] _displacements;
+        private readonly float[] _frameTotalLengths;
+
         public int TimeCount { get; }
         public int ArcSampleCount { get; }
         public float TotalLengthMeters { get; }
+        public float MeanTotalLengthMeters { get; }
         public float SampleDtSeconds { get; }
         public KymographAxisMode AxisMode { get; }
-        public float[] Timestamps { get; }
-        public float[] NormalizedArcCoords { get; }
-        public float[] Displacements { get; }
+
+        public ReadOnlySpan<float> Timestamps => _timestamps;
+        public ReadOnlySpan<float> NormalizedArcCoords => _normalizedArcCoords;
+        public ReadOnlySpan<float> Displacements => _displacements;
+        public ReadOnlySpan<float> FrameTotalLengths => _frameTotalLengths;
 
         public bool IsValid =>
             TimeCount >= 2 &&
             ArcSampleCount >= 2 &&
             math.isfinite(TotalLengthMeters) && TotalLengthMeters > 0.0f &&
             math.isfinite(SampleDtSeconds) && SampleDtSeconds > 0.0f &&
-            Timestamps != null && Timestamps.Length == TimeCount &&
-            NormalizedArcCoords != null && NormalizedArcCoords.Length == ArcSampleCount &&
-            Displacements != null && Displacements.Length == TimeCount * ArcSampleCount;
+            _timestamps.Length == TimeCount &&
+            _normalizedArcCoords.Length == ArcSampleCount &&
+            _frameTotalLengths.Length == TimeCount &&
+            (long)TimeCount * ArcSampleCount == _displacements.Length;
 
         public KymographSnapshot(
             int timeCount,
@@ -130,15 +147,80 @@ namespace Babinski.Physics.Diagnostics
             float[] timestamps,
             float[] normalizedArcCoords,
             float[] displacements)
+            : this(
+                timeCount,
+                arcSampleCount,
+                totalLengthMeters,
+                sampleDtSeconds,
+                axisMode,
+                timestamps,
+                normalizedArcCoords,
+                displacements,
+                null,
+                takeOwnership: false)
+        {
+        }
+
+        public KymographSnapshot(
+            int timeCount,
+            int arcSampleCount,
+            float totalLengthMeters,
+            float sampleDtSeconds,
+            KymographAxisMode axisMode,
+            float[] timestamps,
+            float[] normalizedArcCoords,
+            float[] displacements,
+            float[] frameTotalLengths)
+            : this(
+                timeCount,
+                arcSampleCount,
+                totalLengthMeters,
+                sampleDtSeconds,
+                axisMode,
+                timestamps,
+                normalizedArcCoords,
+                displacements,
+                frameTotalLengths,
+                takeOwnership: false)
+        {
+        }
+
+        internal KymographSnapshot(
+            int timeCount,
+            int arcSampleCount,
+            float totalLengthMeters,
+            float sampleDtSeconds,
+            KymographAxisMode axisMode,
+            float[] timestamps,
+            float[] normalizedArcCoords,
+            float[] displacements,
+            float[] frameTotalLengths,
+            bool takeOwnership)
         {
             TimeCount = math.max(0, timeCount);
             ArcSampleCount = math.max(0, arcSampleCount);
             TotalLengthMeters = totalLengthMeters;
             SampleDtSeconds = sampleDtSeconds;
             AxisMode = axisMode;
-            Timestamps = timestamps ?? Array.Empty<float>();
-            NormalizedArcCoords = normalizedArcCoords ?? Array.Empty<float>();
-            Displacements = displacements ?? Array.Empty<float>();
+
+            if (takeOwnership)
+            {
+                _timestamps = timestamps ?? Array.Empty<float>();
+                _normalizedArcCoords = normalizedArcCoords ?? Array.Empty<float>();
+                _displacements = displacements ?? Array.Empty<float>();
+                _frameTotalLengths = frameTotalLengths ?? CreateConstantFrameLengths(TimeCount, totalLengthMeters);
+            }
+            else
+            {
+                _timestamps = CloneOrEmpty(timestamps);
+                _normalizedArcCoords = CloneOrEmpty(normalizedArcCoords);
+                _displacements = CloneOrEmpty(displacements);
+                _frameTotalLengths = frameTotalLengths != null
+                    ? CloneOrEmpty(frameTotalLengths)
+                    : CreateConstantFrameLengths(TimeCount, totalLengthMeters);
+            }
+
+            MeanTotalLengthMeters = ComputeMeanLength(_frameTotalLengths, TimeCount, totalLengthMeters);
         }
 
         public float GetDisplacement(int timeIndex, int arcIndex)
@@ -153,7 +235,50 @@ namespace Babinski.Physics.Diagnostics
                 throw new ArgumentOutOfRangeException(nameof(arcIndex));
             }
 
-            return Displacements[timeIndex * ArcSampleCount + arcIndex];
+            long idx = (long)timeIndex * ArcSampleCount + arcIndex;
+            if (idx < 0 || idx >= _displacements.Length)
+            {
+                return 0.0f;
+            }
+
+            return _displacements[idx];
+        }
+
+        /// <summary>指定時間フレームの全長 [m] を返す（Zero-GC）。</summary>
+        public float GetFrameTotalLengthMeters(int timeIndex)
+        {
+            if (timeIndex < 0 || timeIndex >= TimeCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(timeIndex));
+            }
+
+            return timeIndex < _frameTotalLengths.Length
+                ? _frameTotalLengths[timeIndex]
+                : TotalLengthMeters;
+        }
+
+        /// <summary>指定時間フレーム・弧長インデックスにおける物理弧長座標 [m] を返す（Zero-GC）。</summary>
+        public float GetPhysicalArcMeters(int timeIndex, int arcIndex)
+        {
+            if (timeIndex < 0 || timeIndex >= TimeCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(timeIndex));
+            }
+
+            if (arcIndex < 0 || arcIndex >= ArcSampleCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(arcIndex));
+            }
+
+            if (arcIndex >= _normalizedArcCoords.Length)
+            {
+                return 0.0f;
+            }
+
+            float frameLength = timeIndex < _frameTotalLengths.Length
+                ? _frameTotalLengths[timeIndex]
+                : TotalLengthMeters;
+            return _normalizedArcCoords[arcIndex] * frameLength;
         }
 
         /// <summary>
@@ -162,7 +287,7 @@ namespace Babinski.Physics.Diagnostics
         /// </summary>
         public float SampleBilinear(float uTime, float uArc)
         {
-            if (TimeCount <= 0 || ArcSampleCount <= 0 || Displacements.Length < TimeCount * ArcSampleCount)
+            if (TimeCount <= 0 || ArcSampleCount <= 0 || (long)TimeCount * ArcSampleCount > _displacements.Length)
             {
                 return 0.0f;
             }
@@ -181,10 +306,10 @@ namespace Babinski.Physics.Diagnostics
             int row0 = t0 * ArcSampleCount;
             int row1 = t1 * ArcSampleCount;
 
-            float v00 = Displacements[row0 + a0];
-            float v01 = Displacements[row0 + a1];
-            float v10 = Displacements[row1 + a0];
-            float v11 = Displacements[row1 + a1];
+            float v00 = _displacements[row0 + a0];
+            float v01 = _displacements[row0 + a1];
+            float v10 = _displacements[row1 + a0];
+            float v11 = _displacements[row1 + a1];
 
             float v0 = math.lerp(v00, v01, wa);
             float v1 = math.lerp(v10, v11, wa);
@@ -196,17 +321,21 @@ namespace Babinski.Physics.Diagnostics
         /// </summary>
         public float SampleAtTimeAndArc(float timeSeconds, float uArc)
         {
-            if (TimeCount <= 0 || ArcSampleCount <= 0 || Timestamps.Length < TimeCount)
+            if (TimeCount <= 0 ||
+                ArcSampleCount <= 0 ||
+                !math.isfinite(timeSeconds) ||
+                _timestamps.Length < TimeCount ||
+                (long)TimeCount * ArcSampleCount > _displacements.Length)
             {
                 return 0.0f;
             }
 
-            if (TimeCount == 1 || timeSeconds <= Timestamps[0])
+            if (TimeCount == 1 || timeSeconds <= _timestamps[0])
             {
                 return SampleBilinear(0.0f, uArc);
             }
 
-            if (timeSeconds >= Timestamps[TimeCount - 1])
+            if (timeSeconds >= _timestamps[TimeCount - 1])
             {
                 return SampleBilinear(1.0f, uArc);
             }
@@ -217,7 +346,7 @@ namespace Babinski.Physics.Diagnostics
             while (hi - lo > 1)
             {
                 int mid = (lo + hi) >> 1;
-                if (Timestamps[mid] <= timeSeconds)
+                if (_timestamps[mid] <= timeSeconds)
                 {
                     lo = mid;
                 }
@@ -227,8 +356,8 @@ namespace Babinski.Physics.Diagnostics
                 }
             }
 
-            float dt = Timestamps[hi] - Timestamps[lo];
-            float wt = dt > 1.0e-9f ? math.saturate((timeSeconds - Timestamps[lo]) / dt) : 0.0f;
+            float dt = _timestamps[hi] - _timestamps[lo];
+            float wt = dt > 1.0e-9f ? math.saturate((timeSeconds - _timestamps[lo]) / dt) : 0.0f;
 
             float fa = math.saturate(uArc) * (ArcSampleCount - 1);
             int a0 = math.clamp((int)math.floor(fa), 0, ArcSampleCount - 1);
@@ -238,8 +367,8 @@ namespace Babinski.Physics.Diagnostics
             int row0 = lo * ArcSampleCount;
             int row1 = hi * ArcSampleCount;
 
-            float v0 = math.lerp(Displacements[row0 + a0], Displacements[row0 + a1], wa);
-            float v1 = math.lerp(Displacements[row1 + a0], Displacements[row1 + a1], wa);
+            float v0 = math.lerp(_displacements[row0 + a0], _displacements[row0 + a1], wa);
+            float v1 = math.lerp(_displacements[row1 + a0], _displacements[row1 + a1], wa);
             return math.lerp(v0, v1, wt);
         }
 
@@ -247,10 +376,11 @@ namespace Babinski.Physics.Diagnostics
         public float ComputeMaxAbsDisplacement()
         {
             float maxAbs = 0.0f;
-            int len = math.min(Displacements.Length, TimeCount * ArcSampleCount);
+            long expected = (long)TimeCount * ArcSampleCount;
+            int len = expected < _displacements.Length ? (int)expected : _displacements.Length;
             for (int i = 0; i < len; i++)
             {
-                float v = Displacements[i];
+                float v = _displacements[i];
                 if (math.isfinite(v))
                 {
                     maxAbs = math.max(maxAbs, math.abs(v));
@@ -260,17 +390,21 @@ namespace Babinski.Physics.Diagnostics
             return maxAbs;
         }
 
-        /// <summary>全値が有限（NaN / Inf なし）かを検査する（Zero-GC）。</summary>
+        /// <summary>全値が有限（NaN / Inf なし）かを検査する（Zero-GC）。配列長不足時は例外を投げず false を返す。</summary>
         public bool AreAllValuesFinite()
         {
-            if (Timestamps == null || NormalizedArcCoords == null || Displacements == null)
+            long expectedDisp = (long)TimeCount * ArcSampleCount;
+            if (_timestamps.Length < TimeCount ||
+                _normalizedArcCoords.Length < ArcSampleCount ||
+                _frameTotalLengths.Length < TimeCount ||
+                expectedDisp > _displacements.Length)
             {
                 return false;
             }
 
             for (int t = 0; t < TimeCount; t++)
             {
-                if (!math.isfinite(Timestamps[t]))
+                if (!math.isfinite(_timestamps[t]) || !math.isfinite(_frameTotalLengths[t]))
                 {
                     return false;
                 }
@@ -278,16 +412,16 @@ namespace Babinski.Physics.Diagnostics
 
             for (int a = 0; a < ArcSampleCount; a++)
             {
-                if (!math.isfinite(NormalizedArcCoords[a]))
+                if (!math.isfinite(_normalizedArcCoords[a]))
                 {
                     return false;
                 }
             }
 
-            int total = TimeCount * ArcSampleCount;
+            int total = (int)expectedDisp;
             for (int i = 0; i < total; i++)
             {
-                if (!math.isfinite(Displacements[i]))
+                if (!math.isfinite(_displacements[i]))
                 {
                     return false;
                 }
@@ -307,10 +441,61 @@ namespace Babinski.Physics.Diagnostics
             float[] series = new float[TimeCount];
             for (int t = 0; t < TimeCount; t++)
             {
-                series[t] = Displacements[t * ArcSampleCount + arcIndex];
+                long idx = (long)t * ArcSampleCount + arcIndex;
+                series[t] = (idx >= 0 && idx < _displacements.Length) ? _displacements[idx] : 0.0f;
             }
 
             return series;
+        }
+
+        private static float[] CloneOrEmpty(float[] source)
+        {
+            if (source == null || source.Length == 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            float[] copy = new float[source.Length];
+            Array.Copy(source, copy, source.Length);
+            return copy;
+        }
+
+        private static float[] CreateConstantFrameLengths(int timeCount, float totalLengthMeters)
+        {
+            if (timeCount <= 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            float[] lengths = new float[timeCount];
+            for (int t = 0; t < timeCount; t++)
+            {
+                lengths[t] = totalLengthMeters;
+            }
+
+            return lengths;
+        }
+
+        private static float ComputeMeanLength(float[] frameTotalLengths, int timeCount, float fallbackTotalLength)
+        {
+            if (timeCount <= 0 || frameTotalLengths.Length < timeCount)
+            {
+                return fallbackTotalLength;
+            }
+
+            double sum = 0.0;
+            for (int t = 0; t < timeCount; t++)
+            {
+                float len = frameTotalLengths[t];
+                if (!math.isfinite(len) || len <= 0.0f)
+                {
+                    return fallbackTotalLength;
+                }
+
+                sum += len;
+            }
+
+            return (float)(sum / timeCount);
         }
     }
 
@@ -318,6 +503,8 @@ namespace Babinski.Physics.Diagnostics
     /// 設計書 §4.2「キモグラフ（時間×弧長×横変位）」を Zero-GC で記録するリングバッファ／固定長レコーダ。
     /// Pure C#（UnityEngine 非依存）。
     /// - 毎フレームの <see cref="RecordSample"/> / <see cref="TryRecordSampleAtInterval"/> は事前確保バッファのみを使用し GC Alloc ゼロ。
+    ///   <c>NodesPerRod &gt; 64</c> のロッドを Zero-GC で記録する場合は、コンストラクタの <c>initialNodeCapacity</c> または
+    ///   <see cref="EnsureNodeScratchCapacity"/> で事前に容量を確保すること。
     /// - 実写スロー動画抽出波形や合成波を直接投入する <see cref="RecordRawProfile"/> も提供する。
     /// </summary>
     public sealed class KymographRecorder
@@ -327,9 +514,10 @@ namespace Babinski.Physics.Diagnostics
         private readonly KymographConfig _config;
         private readonly float[] _displacements;
         private readonly float[] _timestamps;
+        private readonly float[] _frameTotalLengths;
         private readonly float[] _normalizedArcCoords;
 
-        // 毎フレームの弧長リサンプリング用スクラッチ（Zero-GC）
+        // 毎フレームの弧長リサンプリング用スクラッチ（事前確保済みなら Zero-GC）
         private float[] _scratchArcLengths;
         private float[] _scratchLateralValues;
 
@@ -342,15 +530,22 @@ namespace Babinski.Physics.Diagnostics
         public int SampleCount => _count;
         public int Capacity => _config.MaxTimeSamples;
         public int ArcSampleCount => _config.ArcLengthSamples;
+        public int NodeScratchCapacity => _scratchArcLengths.Length;
         public float LastTotalLengthMeters => _lastTotalLengthMeters;
         public bool IsFull => _count >= _config.MaxTimeSamples;
 
         public KymographRecorder(in KymographConfig rawConfig)
+            : this(rawConfig, InitialNodeScratchCapacity)
+        {
+        }
+
+        public KymographRecorder(in KymographConfig rawConfig, int initialNodeCapacity)
         {
             _config = rawConfig.Sanitized();
 
             _displacements = new float[_config.MaxTimeSamples * _config.ArcLengthSamples];
             _timestamps = new float[_config.MaxTimeSamples];
+            _frameTotalLengths = new float[_config.MaxTimeSamples];
             _normalizedArcCoords = new float[_config.ArcLengthSamples];
 
             float invDenom = 1.0f / (_config.ArcLengthSamples - 1);
@@ -359,10 +554,26 @@ namespace Babinski.Physics.Diagnostics
                 _normalizedArcCoords[a] = a * invDenom;
             }
 
-            int scratchCap = math.max(InitialNodeScratchCapacity, _config.ArcLengthSamples);
+            int safeNodeCap = initialNodeCapacity > 0 ? initialNodeCapacity : InitialNodeScratchCapacity;
+            int scratchCap = math.max(math.max(InitialNodeScratchCapacity, safeNodeCap), _config.ArcLengthSamples);
             _scratchArcLengths = new float[scratchCap];
             _scratchLateralValues = new float[scratchCap];
             Reset();
+        }
+
+        /// <summary>
+        /// <c>NodesPerRod &gt; 64</c> のロッドを <see cref="RecordSample"/> のホットパスで Zero-GC 記録できるよう、
+        /// 内部スクラッチバッファを事前確保する。既に十分な容量がある場合は無確保で返る。
+        /// </summary>
+        public void EnsureNodeScratchCapacity(int minNodeCapacity)
+        {
+            if (minNodeCapacity <= _scratchArcLengths.Length)
+            {
+                return;
+            }
+
+            _scratchArcLengths = new float[minNodeCapacity];
+            _scratchLateralValues = new float[minNodeCapacity];
         }
 
         public void Reset()
@@ -424,7 +635,7 @@ namespace Babinski.Physics.Diagnostics
             }
 
             int nodesPerRod = state.NodesPerRod;
-            EnsureScratchCapacity(nodesPerRod);
+            EnsureNodeScratchCapacity(nodesPerRod);
 
             bool singleRod = _config.RodIndex >= 0;
             int startRod = singleRod ? _config.RodIndex : 0;
@@ -568,10 +779,13 @@ namespace Babinski.Physics.Diagnostics
                     _config.AxisMode,
                     Array.Empty<float>(),
                     (float[])_normalizedArcCoords.Clone(),
-                    Array.Empty<float>());
+                    Array.Empty<float>(),
+                    Array.Empty<float>(),
+                    takeOwnership: true);
             }
 
             float[] orderedTimestamps = new float[count];
+            float[] orderedFrameLengths = new float[count];
             float[] orderedDisplacements = new float[count * arcCount];
             float[] arcCoordsCopy = new float[arcCount];
             Array.Copy(_normalizedArcCoords, arcCoordsCopy, arcCount);
@@ -581,6 +795,7 @@ namespace Babinski.Physics.Diagnostics
             {
                 int srcSlot = (oldest + k) % _config.MaxTimeSamples;
                 orderedTimestamps[k] = _timestamps[srcSlot];
+                orderedFrameLengths[k] = _frameTotalLengths[srcSlot];
                 Array.Copy(
                     _displacements,
                     srcSlot * arcCount,
@@ -607,7 +822,9 @@ namespace Babinski.Physics.Diagnostics
                 _config.AxisMode,
                 orderedTimestamps,
                 arcCoordsCopy,
-                orderedDisplacements);
+                orderedDisplacements,
+                orderedFrameLengths,
+                takeOwnership: true);
         }
 
         private float ProjectLateralDisplacement(float3 worldPos, float3 tiePos, quaternion invTieRot)
@@ -639,6 +856,7 @@ namespace Babinski.Physics.Diagnostics
         private void CommitWrittenRow(float simTimeSeconds, float totalLengthMeters)
         {
             _timestamps[_writeHead] = simTimeSeconds;
+            _frameTotalLengths[_writeHead] = totalLengthMeters;
             _lastTimestamp = simTimeSeconds;
             _lastTotalLengthMeters = totalLengthMeters;
 
@@ -646,15 +864,6 @@ namespace Babinski.Physics.Diagnostics
             if (_count < _config.MaxTimeSamples)
             {
                 _count++;
-            }
-        }
-
-        private void EnsureScratchCapacity(int requiredNodes)
-        {
-            if (_scratchArcLengths.Length < requiredNodes)
-            {
-                _scratchArcLengths = new float[requiredNodes];
-                _scratchLateralValues = new float[requiredNodes];
             }
         }
 
