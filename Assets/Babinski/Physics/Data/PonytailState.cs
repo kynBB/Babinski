@@ -129,6 +129,21 @@ namespace Babinski.Physics.Data
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
 
+        /// <summary>
+        /// 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック対称 SPD Thomas 法）用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）。
+        /// 単一スレッドのロッド逐次ループ共有バッファのため、将来ロッド並列 Job 化する際はロッド別／Job ローカルへ分離すること。
+        /// </summary>
+        public NativeArray<float3> StretchScratchDirs;
+        public NativeArray<double> StretchScratchDiag;
+        public NativeArray<double> StretchScratchUpper;
+        public NativeArray<double> StretchScratchRhs;
+        public NativeArray<double3x3> BendScratchLower;
+        public NativeArray<double3x3> BendScratchDiag;
+        public NativeArray<double3x3> BendScratchUpper;
+        public NativeArray<double3> BendScratchRhs;
+        public NativeArray<quaternion> BendScratchRefRotations;
+        public NativeArray<float3> BendScratchDeltaThetas;
+
         // 結び目ローカルの既定根元オフセット配列（長さ: RodCount）
         public NativeArray<float3> DefaultRodRootOffsets;
 
@@ -181,6 +196,22 @@ namespace Babinski.Physics.Data
             SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
             SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+            StretchScratchDirs = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            StretchScratchDiag = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            StretchScratchUpper = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            StretchScratchRhs = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            BendScratchLower = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            BendScratchDiag = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            BendScratchUpper = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            BendScratchRhs = new NativeArray<double3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            BendScratchRefRotations = new NativeArray<quaternion>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+            BendScratchDeltaThetas = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+
+            for (int j = 0; j < SegmentsPerRod; j++)
+            {
+                BendScratchRefRotations[j] = quaternion.identity;
+            }
 
             DefaultRodRootOffsets = new NativeArray<float3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
 
@@ -491,6 +522,17 @@ namespace Babinski.Physics.Data
             if (SpatialHashNext.IsCreated) SpatialHashNext.Dispose();
             if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
             if (SpatialHashContactCounts.IsCreated) SpatialHashContactCounts.Dispose();
+
+            if (StretchScratchDirs.IsCreated) StretchScratchDirs.Dispose();
+            if (StretchScratchDiag.IsCreated) StretchScratchDiag.Dispose();
+            if (StretchScratchUpper.IsCreated) StretchScratchUpper.Dispose();
+            if (StretchScratchRhs.IsCreated) StretchScratchRhs.Dispose();
+            if (BendScratchLower.IsCreated) BendScratchLower.Dispose();
+            if (BendScratchDiag.IsCreated) BendScratchDiag.Dispose();
+            if (BendScratchUpper.IsCreated) BendScratchUpper.Dispose();
+            if (BendScratchRhs.IsCreated) BendScratchRhs.Dispose();
+            if (BendScratchRefRotations.IsCreated) BendScratchRefRotations.Dispose();
+            if (BendScratchDeltaThetas.IsCreated) BendScratchDeltaThetas.Dispose();
 
             if (DefaultRodRootOffsets.IsCreated) DefaultRodRootOffsets.Dispose();
 

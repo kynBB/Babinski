@@ -897,7 +897,7 @@ namespace Babinski.Physics.Tests
 
                 Assert.IsTrue(result.LengthSatisfied, $"Near-taut K=3 subchain must converge (maxSegRelErr={result.MaxSegmentRelError:F6}).");
                 Assert.Less(result.MaxSegmentRelError, 1.0e-4f);
-                Assert.AreEqual(0.0f, math.distance(pinnedPos, state.Positions[n3]), 1.0e-7f, "Fixed nodeB must not move in any axis.");
+                Assert.AreEqual(0.0f, math.distance(pinnedPos, state.Positions[n3]), 1e-7f, "Fixed nodeB must not move in any axis.");
                 for (int j = 0; j < state.SegmentsPerRod; j++)
                 {
                     float dist = math.distance(state.Positions[j], state.Positions[j + 1]);
@@ -928,7 +928,7 @@ namespace Babinski.Physics.Tests
                     out StrictDistanceProjectionResult result2);
 
                 Assert.IsTrue(result2.LengthSatisfied, "Collinear K=2 subchain must solve exactly via circle intersection.");
-                Assert.AreEqual(0.0f, math.distance(pinnedPos2, state2.Positions[n2]), 1.0e-7f);
+                Assert.AreEqual(0.0f, math.distance(pinnedPos2, state2.Positions[n2]), 1e-7f);
                 Assert.AreEqual(0.02f, math.distance(state2.Positions[0], state2.Positions[1]), 1.0e-4f);
                 Assert.AreEqual(0.02f, math.distance(state2.Positions[1], state2.Positions[2]), 1.0e-4f);
             }
@@ -1191,16 +1191,56 @@ namespace Babinski.Physics.Tests
                 float maxSingleSubstepTipVelJump2 = 0.0f;
                 int strictPolishFireSubsteps = 0;
 
+                // O(N) 三重対角直接法は自由落下のみでは伸びを残さないため、初回サブステップ（k == 0）のみ根元隣接節点（node 1）へ
+                // 横方向（+X）の微小 SDF 外乱を与え、seg 0 を Step 4.5 発火閾値（StrictPolishSegmentTriggerRelError = 5.0%）超の
+                // +7.1% 伸長させて厳格距離射影を確実に発火させる（k >= 1 は BodySdfRigPair.Empty で純粋自由落下を計測）。
+                const float triggerEllipsoidRadiusMeters = 0.020f;
+                const float strictSegmentTriggerRelThreshold = 0.050f;
+                const float triggerStretchMarginRatio = 0.021f; // 目標 seg 0 伸長比 = 5.0% + 2.1% = 7.1%
+                float segLen2 = longChain.LengthMeters / longChain.SegmentsPerRod;
+                float targetStretchFactor = 1.0f + strictSegmentTriggerRelThreshold + triggerStretchMarginRatio;
+                float requiredLateralPushMeters = segLen2 * math.sqrt(targetStretchFactor * targetStretchFactor - 1.0f);
+                int node1Idx = solver2.State.GetNodeIndex(0, 1);
+                float node1ContactMargin = solver2.State.CollisionRadii[node1Idx] + singleIterConfig.BodySurfaceClearanceMeters;
+                float triggerOffsetX = -(triggerEllipsoidRadiusMeters + node1ContactMargin - requiredLateralPushMeters);
+
+                BodySdfRigPair triggerRig = BodySdfRigPair.Empty;
+                triggerRig.SmoothMinK = 0.0f;
+                SdfPrimitivePose triggerPose = new SdfPrimitivePose(
+                    tie.Position + new float3(triggerOffsetX, 0.0f, segLen2),
+                    quaternion.identity,
+                    new float3(triggerEllipsoidRadiusMeters, triggerEllipsoidRadiusMeters, triggerEllipsoidRadiusMeters));
+                triggerRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = triggerPose, Curr = triggerPose });
+
+                // トリガー球は根元隣接 node 1 専用であり、毛先（tipIdx2）とは十分離隔していて直接衝突しないことを事前確認
+                float tipToTriggerDist = math.distance(solver2.State.Positions[tipIdx2], triggerPose.Position);
+                Assert.Greater(
+                    tipToTriggerDist,
+                    triggerEllipsoidRadiusMeters + solver2.State.CollisionRadii[tipIdx2] + 0.10f,
+                    "Trigger SDF must remain isolated at root-adjacent node 1 without touching tip node.");
+
                 for (int k = 0; k < 1440; k++)
                 {
-                    solver2.StepSubsteps(1, singleIterConfig.FixedSubstepDt, stationary, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                    BodySdfRigPair substepRig = k == 0 ? triggerRig : BodySdfRigPair.Empty;
+                    solver2.StepSubsteps(1, singleIterConfig.FixedSubstepDt, stationary, substepRig, WindField.Calm, Stage2Input.Empty);
                     Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver2.State));
                     maxTipY2 = math.max(maxTipY2, solver2.State.Positions[tipIdx2].y);
 
                     float3 currTipVel2 = solver2.State.Velocities[tipIdx2];
-                    maxSingleSubstepUpwardVelJump2 = math.max(maxSingleSubstepUpwardVelJump2, currTipVel2.y - prevTipVel2.y);
-                    maxSingleSubstepTipVelJump2 = math.max(maxSingleSubstepTipVelJump2, math.length(currTipVel2 - prevTipVel2));
-                    prevTipVel2 = currTipVel2;
+                    if (k == 0)
+                    {
+                        // トリガーサブステップ（k == 0）は外乱衝突による初期速度ベースライン分離のため、
+                        // 毛先への Split-Impulse 発火時カタパルト不在を個別検証した上で prevTipVel2 をリセットして本測定（k >= 1）を開始する
+                        Assert.Less(currTipVel2.y, 0.35f, $"Trigger substep (k=0) must not catapult tip upward via Step 4.5 (vy={currTipVel2.y:F4} m/s).");
+                        Assert.Less(math.length(currTipVel2), 0.60f, $"Trigger substep (k=0) must not inject a tip velocity spike via Step 4.5 (|v|={math.length(currTipVel2):F4} m/s).");
+                        prevTipVel2 = currTipVel2;
+                    }
+                    else
+                    {
+                        maxSingleSubstepUpwardVelJump2 = math.max(maxSingleSubstepUpwardVelJump2, currTipVel2.y - prevTipVel2.y);
+                        maxSingleSubstepTipVelJump2 = math.max(maxSingleSubstepTipVelJump2, math.length(currTipVel2 - prevTipVel2));
+                        prevTipVel2 = currTipVel2;
+                    }
 
                     for (int i = 1; i < solver2.State.NodesPerRod; i++)
                     {

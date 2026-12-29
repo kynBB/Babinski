@@ -38,7 +38,7 @@ namespace Babinski.Physics.Solver
     public sealed class PonytailSolver : IDisposable
     {
         private const float StepCountEpsilon = 1.0e-5f;
-        private const int ElasticSubIterationsPerConstraintIteration = 3;
+        private const int ElasticSubIterationsPerConstraintIteration = 6;
         private const float StrictPolishRodTriggerRelError = 0.0045f;
         private const float StrictPolishSegmentTriggerRelError = 0.050f;
         private const float FinalSdfViolationToleranceMeters = 5.0e-4f;
@@ -269,13 +269,13 @@ namespace Babinski.Physics.Solver
             }
 
             // Step 4: XPBD 制約射影ループ
-            // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（Stretch-Shear / Bend-Twist / RootOrientation）→
-            // 動的インタラクション球 → ボディ SDF 衝突（累積垂直抗力クーロン摩擦）の順で射影する。
-            // 通常の微小伸縮は質量重み付き Stretch-Shear に委ねて運動量保存・固有周期・収束性を厳密維持し、
-            // 大せん断・急旋回・衝突押し出しで許容伸縮誤差を超えたロッドのみ厳格非伸縮ポリッシュを適用する。
-            // 最終反復で厳格ポリッシュが位置を更新した場合は、衝突・反発制約を後続で再検証して最終状態の整合を保証する。
+            // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（Root-to-Tip Stretch-Shear →
+            // O(N) 三重対角 Axial Stretch → 完全 3x3 ブロック対称 SPD Bend-Twist/Root）→ 動的インタラクション球 → ボディ SDF 衝突。
+            // 臨界減衰比 zeta ~ beta * sqrt(k) を硬さスライダー全域で一定に保つため、実効減衰比を 1 / sqrt(StiffnessScale) で正規化する
+            // （標準 StiffnessScale = 1.0 では完全不変）。
             int iterations = Config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
+            float effectiveDampingBeta = Config.ConstraintDampingBeta / math.sqrt(math.max(HairProfile.MinStiffnessScale, Profile.StiffnessScale));
 
             for (int iter = 0; iter < iterations; iter++)
             {
@@ -287,14 +287,14 @@ namespace Babinski.Physics.Solver
                     for (int r = 0; r < State.RodCount; r++)
                     {
                         CosseratRodConstraints.ProjectStretchShearRootToTip(State, r);
-                        CosseratRodConstraints.ProjectBendTwistRootToTip(State, r, dt, Config.ConstraintDampingBeta);
-                        CosseratRodConstraints.ProjectRootOrientation(
+                        CosseratRodConstraints.SolveAxialStretchTridiagonal(State, r);
+                        CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
                             State,
                             r,
                             currTie.Rotation,
                             prevTie.Rotation,
                             Config.RootOrientationCompliance,
-                            Config.ConstraintDampingBeta,
+                            effectiveDampingBeta,
                             dt);
                     }
                 }
@@ -480,10 +480,10 @@ namespace Babinski.Physics.Solver
             LastFinalViolations = violations;
 
             // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
-            // Step 4.5 の厳格非伸縮ポリッシュによる位置補正は ApplyStrictDistancePolishTracked 内で
+            // Step 4.5 の厳格非伸縮ポリッシュおよび幾何共存用ロッド間反発による位置補正は
             // 呼び出しごとに PrevPositions へ即時 Split-Impulse 分離済みのため、
             // Positions - PrevPositions は後段の非厳格補正の有無・向き・大きさによらず
-            // 厳格射影分のみを厳密除外した純物理変位となる。
+            // Split-Impulse 分のみを厳密除外した純物理変位となる。
             float invDt = 1.0f / dt;
             for (int i = 0; i < nodeCount; i++)
             {

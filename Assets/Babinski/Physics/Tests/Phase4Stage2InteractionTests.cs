@@ -209,11 +209,14 @@ namespace Babinski.Physics.Tests
             int lowerMidNode = (hairProfile.SegmentsPerRod * 2) / 3;
             float3 centroidBefore = ComputeNodeCentroid(solver.State, lowerMidNode);
 
-            // 2. 指プリセット球体（r=2.2cm）を静定後の固定 Y-Z 座標上で -X 側から +X 側へ掃引し、
-            //    フィードバック追従なしで毛束を捉えて進行方向（+X）へ押し分けられることを検証する
+            // 2. 指プリセット球体（r=2.2cm）を毛束外表面の -X 側 5mm 外側から固定 Y-Z 座標上で +X 側へ掃引し、
+            //    初期スポーン貫通の速度キックやフィードバック追従なしで毛束を進行方向（+X）へ押し分けられることを検証する
             DynamicSphereMotionConfig fingerCfg = DynamicSphereMotionConfig.Finger;
             DynamicSphereMotionState sphereState = DynamicSphereMotionState.Inactive;
-            float3 fingerStart = centroidBefore + new float3(-0.055f, 0.0f, 0.0f);
+            float fingerStartX = math.min(
+                centroidBefore.x - 0.055f,
+                ComputeClearLeftSpawnX(solver.State, centroidBefore.y, centroidBefore.z, fingerCfg.RadiusMeters, clearanceMeters: 0.005f));
+            float3 fingerStart = new float3(fingerStartX, centroidBefore.y, centroidBefore.z);
             float3 fingerEnd = centroidBefore + new float3(0.030f, 0.0f, 0.0f);
             DynamicSphereDriver.Begin(ref sphereState, fingerStart, fingerCfg, bodyRig);
 
@@ -246,11 +249,17 @@ namespace Babinski.Physics.Tests
                 centroidBefore.x + 0.015f,
                 $"Finger sweep should displace hair nodes along +X travel direction (beforeX={centroidBefore.x:F4}, afterFingerX={centroidAfterFinger.x:F4}).");
 
-            // 3. M2: 手のひら開始直前の重心（centroidBeforePalm）を基準に、手のひらプリセット球体（r=5.5cm）で
+            // 3. M2: 手のひら開始直前の重心（centroidBeforePalm）を基準に、手のひらプリセット球体（r=5.5cm）を
+            //        毛束外表面の -X 側 5mm 外側から開始して（初期スポーン貫通キックを防止）
             //        lowerMidNode の到達圏内（0.28 m）に沿って右肩越しへ横（+X）かつ前方（+Z）へ毛束を運べることを検証する
             float3 centroidBeforePalm = centroidAfterFinger;
             DynamicSphereMotionConfig palmCfg = DynamicSphereMotionConfig.Palm;
-            float3 palmStart = new float3(centroidBeforePalm.x - 0.070f, centroidBeforePalm.y, centroidBeforePalm.z - 0.025f);
+            float palmStartY = centroidBeforePalm.y;
+            float palmStartZ = centroidBeforePalm.z - 0.025f;
+            float palmStartX = math.min(
+                centroidBeforePalm.x - 0.070f,
+                ComputeClearLeftSpawnX(solver.State, palmStartY, palmStartZ, palmCfg.RadiusMeters, clearanceMeters: 0.005f));
+            float3 palmStart = new float3(palmStartX, palmStartY, palmStartZ);
             float3 palmMid = new float3(centroidBeforePalm.x + 0.045f, centroidBeforePalm.y + 0.02f, centroidBeforePalm.z + 0.005f);
             float3 palmFront = new float3(centroidBeforePalm.x + 0.075f, centroidBeforePalm.y + 0.03f, centroidBeforePalm.z + 0.045f);
             float palmMaxStepAllowed = palmCfg.Sanitized().MaxSpeedMetersPerSec * frameDt + 1e-5f;
@@ -680,6 +689,63 @@ namespace Babinski.Physics.Tests
                 maxObservedMove,
                 maxStep * 0.5f,
                 $"DynamicSphereDriver must actually move toward extreme targets rather than staying stationary (maxObservedMove={maxObservedMove:F5}m, maxStep={maxStep:F5}m).");
+        }
+
+        private static float ComputeClearLeftSpawnX(
+            PonytailState state,
+            float sphereY,
+            float sphereZ,
+            float sphereRadius,
+            float clearanceMeters)
+        {
+            float clearance = math.max(0.0f, clearanceMeters);
+            float safeX = float.PositiveInfinity;
+
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int i = 1; i < state.NodesPerRod; i++)
+                {
+                    int idx = state.GetNodeIndex(r, i);
+                    float3 p = state.Positions[idx];
+                    float reach = sphereRadius + state.CollisionRadii[idx] + clearance;
+                    float dy = p.y - sphereY;
+                    float dz = p.z - sphereZ;
+                    float yzSq = dy * dy + dz * dz;
+                    float reachSq = reach * reach;
+                    if (yzSq < reachSq)
+                    {
+                        safeX = math.min(safeX, p.x - math.sqrt(reachSq - yzSq));
+                    }
+                }
+
+                for (int i = 0; i < state.SegmentsPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(r, i);
+                    int idxB = idxA + 1;
+                    float3 xA = state.Positions[idxA];
+                    float3 xB = state.Positions[idxB];
+                    float rA = state.CollisionRadii[idxA];
+                    float rB = state.CollisionRadii[idxB];
+
+                    for (int s = 1; s <= 3; s++)
+                    {
+                        float t = s * 0.25f;
+                        float3 p = math.lerp(xA, xB, t);
+                        float rad = math.lerp(rA, rB, t);
+                        float reach = sphereRadius + rad + clearance;
+                        float dy = p.y - sphereY;
+                        float dz = p.z - sphereZ;
+                        float yzSq = dy * dy + dz * dz;
+                        float reachSq = reach * reach;
+                        if (yzSq < reachSq)
+                        {
+                            safeX = math.min(safeX, p.x - math.sqrt(reachSq - yzSq));
+                        }
+                    }
+                }
+            }
+
+            return safeX;
         }
 
         private static float3 ComputeNodeCentroid(PonytailState state, int localNodeIndex)
