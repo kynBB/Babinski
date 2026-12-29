@@ -25,8 +25,11 @@ namespace Babinski.Physics.Constraints
     /// <summary>
     /// XPBD + Cosserat Rod の基本弾性制約群（UnityEngine 非依存・Zero-GC・Burst 互換）。
     /// - Stretch-Shear: 必ず Root-to-Tip 一方向 Gauss-Seidel、コンプライアンス 0
-    /// - Axial Stretch Tridiagonal: 1D 鎖の軸方向距離制約を倍精度 O(N) Thomas 直接法（特異時 GS フォールバック付き）で一括収束
-    /// - Bend-Twist / Root Orientation: 離散ダルブーベクトル＋指数剛性勾配＋XPBD 制約内粘性減衰（GS および完全 3x3 ブロック対称 SPD Thomas 直接法）
+    /// - Axial Stretch Tridiagonal: 1D 鎖の軸方向距離制約を倍精度 O(N) Thomas 直接法（スクラッチ不足・特異・オーバーフロー時 GS フォールバック付き）で一括収束
+    /// - Bend-Twist / Root Orientation (GS): 離散ダルブーベクトル＋指数剛性勾配＋XPBD 制約内粘性減衰（Kelvin-Voigt）。
+    ///   <see cref="ProjectBendTwistRootToTip"/> および Clamped Cantilever 固定端姿勢拘束 <see cref="ProjectRootOrientation"/> を個別に射影（ブロック直接法フォールバック兼用）
+    /// - Bend-Twist + Root Orientation (3x3 Block Thomas): <see cref="SolveBendTwistAndRootTridiagonal"/> により
+    ///   根元固定端姿勢拘束（スロット 0、+Infinity 時は単位行へ分離）と全 Bend-Twist 関節（スロット 1..N-1）を完全 3x3 ブロック対称 SPD 三重対角直接法で一括結合収束
     /// - Strict Distance Polish: 大せん断・急旋回・衝突押し出し後に全セグメント長を厳密に自然長 l へ収束（SDF 非貫通ガード付き）
     /// </summary>
     public static class CosseratRodConstraints
@@ -116,18 +119,27 @@ namespace Babinski.Physics.Constraints
         /// 倍精度対称三重対角直接法（O(N) Thomas 法、Zero-GC）で一括収束させ、運動量保存で位置を更新する。
         /// 質量比の大きい有効系（例: w0=0, w1=1e8, w2=1）を誤って特異棄却・桁落ちさせないよう、
         /// 倍精度＋行列スケール床およびノード単位の double3 ネット力積合算を使用し、
-        /// 真に特異・非有限ピボットが生じた場合は黙って行をゼロ化せず Root-to-Tip Gauss-Seidel 軸距離射影へフォールバックする。
+        /// スクラッチ未確保／長不足・特異ピボット・float3 キャストオーバーフロー時は状態を一切部分更新せず
+        /// Root-to-Tip 倍精度 Gauss-Seidel 軸距離射影へフォールバックする。
         /// </summary>
         public static void SolveAxialStretchTridiagonal(PonytailState state, int rodIndex)
         {
             int segCount = state.SegmentsPerRod;
             float segmentLength = state.SegmentLength;
-            if (segCount <= 0 ||
-                segmentLength <= 0.0f ||
-                !math.isfinite(segmentLength) ||
-                !state.StretchScratchDirs.IsCreated ||
-                state.StretchScratchDirs.Length < segCount)
+            if (segCount <= 0 || segmentLength <= 0.0f || !math.isfinite(segmentLength))
             {
+                return;
+            }
+
+            bool hasValidStretchScratch =
+                state.StretchScratchDirs.IsCreated && state.StretchScratchDirs.Length >= segCount &&
+                state.StretchScratchDiag.IsCreated && state.StretchScratchDiag.Length >= segCount &&
+                state.StretchScratchUpper.IsCreated && state.StretchScratchUpper.Length >= segCount &&
+                state.StretchScratchRhs.IsCreated && state.StretchScratchRhs.Length >= segCount;
+
+            if (!hasValidStretchScratch)
+            {
+                ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
                 return;
             }
 
@@ -140,21 +152,47 @@ namespace Babinski.Physics.Constraints
                 double wA = state.InvMasses[nodeA];
                 double wB = state.InvMasses[nodeB];
                 double wSum = wA + wB;
+                if (!math.isfinite(wA) || !math.isfinite(wB) || wA < 0.0 || wB < 0.0 || !math.isfinite(wSum))
+                {
+                    ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                    return;
+                }
 
-                float3 delta = state.Positions[nodeB] - state.Positions[nodeA];
-                float distSq = math.lengthsq(delta);
+                double3 deltaD = (double3)state.Positions[nodeB] - (double3)state.Positions[nodeA];
+                if (!math.all(math.isfinite(deltaD)))
+                {
+                    ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                    return;
+                }
+
+                double distSq = math.lengthsq(deltaD);
                 double dist;
                 float3 dir;
                 if (distSq > DistanceDegenerateSq && math.isfinite(distSq))
                 {
-                    dist = math.sqrt((double)distSq);
-                    dir = delta / (float)dist;
+                    dist = math.sqrt(distSq);
+                    dir = (float3)(deltaD / dist);
+                }
+                else if (!math.isfinite(distSq))
+                {
+                    // 極大距離による lengthsq オーバーフロー時は退化扱いせず最大成分スケーリングで実方向を保持する
+                    double maxComp = math.max(math.abs(deltaD.x), math.max(math.abs(deltaD.y), math.abs(deltaD.z)));
+                    double3 scaled = deltaD / maxComp;
+                    double scaledLen = math.length(scaled);
+                    dist = maxComp * scaledLen;
+                    dir = (float3)(scaled / scaledLen);
                 }
                 else
                 {
                     dist = 0.0;
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
                     dir = math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdx]), new float3(0.0f, 0.0f, 1.0f));
+                }
+
+                if (!math.isfinite(dist) || !math.all(math.isfinite(dir)))
+                {
+                    ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                    return;
                 }
 
                 state.StretchScratchDirs[j] = dir;
@@ -242,19 +280,68 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
+            // Pass 4a: 状態コミット前に全 dLambda(float)・全ノード変位(float3)・更新後座標(float3)の有限性を一括検証
+            // 高質量比（例: w1=1e8, w2=1）で隣接セグメントの力積がほぼ相殺する際の float32 桁落ち（catastrophic cancellation）を防ぐため、
+            // 必ず double3 で (u_{i-1}*dλ_{i-1} - u_i*dλ_i) を合算してから w_i を乗じ、float3 キャスト後まで有限性を検査する。
+            if (solverValid)
+            {
+                for (int j = 0; j < segCount; j++)
+                {
+                    float dLambdaCheck = (float)state.StretchScratchRhs[j];
+                    if (!math.isfinite(dLambdaCheck))
+                    {
+                        solverValid = false;
+                        break;
+                    }
+                }
+            }
+
+            if (solverValid)
+            {
+                for (int i = 0; i <= segCount; i++)
+                {
+                    int nodeIdx = state.GetNodeIndex(rodIndex, i);
+                    double w = state.InvMasses[nodeIdx];
+                    if (w <= 0.0)
+                    {
+                        continue;
+                    }
+
+                    double3 netImpulse = double3.zero;
+                    if (i > 0)
+                    {
+                        netImpulse += (double3)state.StretchScratchDirs[i - 1] * state.StretchScratchRhs[i - 1];
+                    }
+
+                    if (i < segCount)
+                    {
+                        netImpulse -= (double3)state.StretchScratchDirs[i] * state.StretchScratchRhs[i];
+                    }
+
+                    double3 deltaPos = w * netImpulse;
+                    float3 deltaPosF = (float3)deltaPos;
+                    float3 nextPos = state.Positions[nodeIdx] + deltaPosF;
+                    if (!math.all(math.isfinite(deltaPos)) ||
+                        !math.all(math.isfinite(deltaPosF)) ||
+                        !math.all(math.isfinite(nextPos)))
+                    {
+                        solverValid = false;
+                        break;
+                    }
+                }
+            }
+
             if (!solverValid)
             {
                 ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
                 return;
             }
 
-            // Pass 4: ノード単位の倍精度ネット力積合算による位置更新および LambdaStretchShear 累積
-            // 高質量比（例: w1=1e8, w2=1）で隣接セグメントの力積がほぼ相殺する際の float32 桁落ち（catastrophic cancellation）を防ぐため、
-            // 必ず double3 で (u_{i-1}*dλ_{i-1} - u_i*dλ_i) を合算してから w_i を乗じて位置へ反映する。
+            // Pass 4b: 全検証通過後にのみ LambdaStretchShear とノード位置を原子的にコミット
             for (int j = 0; j < segCount; j++)
             {
                 float dLambda = (float)state.StretchScratchRhs[j];
-                if (math.isfinite(dLambda) && dLambda != 0.0f)
+                if (dLambda != 0.0f)
                 {
                     int segIdx = state.GetSegmentIndex(rodIndex, j);
                     state.LambdaStretchShear[segIdx] += state.StretchScratchDirs[j] * dLambda;
@@ -281,10 +368,10 @@ namespace Babinski.Physics.Constraints
                     netImpulse -= (double3)state.StretchScratchDirs[i] * state.StretchScratchRhs[i];
                 }
 
-                double3 deltaPos = w * netImpulse;
-                if (math.all(math.isfinite(deltaPos)) && math.lengthsq(deltaPos) > 0.0)
+                float3 deltaPosF = (float3)(w * netImpulse);
+                if (deltaPosF.x != 0.0f || deltaPosF.y != 0.0f || deltaPosF.z != 0.0f)
                 {
-                    state.Positions[nodeIdx] += (float3)deltaPos;
+                    state.Positions[nodeIdx] += deltaPosF;
                 }
             }
         }
@@ -292,51 +379,94 @@ namespace Babinski.Physics.Constraints
         private static void ProjectAxialStretchGaussSeidelFallback(PonytailState state, int rodIndex)
         {
             float segmentLength = state.SegmentLength;
+            if (state.SegmentsPerRod <= 0 || segmentLength <= 0.0f || !math.isfinite(segmentLength))
+            {
+                return;
+            }
+
             for (int j = 0; j < state.SegmentsPerRod; j++)
             {
                 int nodeA = state.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                float wA = state.InvMasses[nodeA];
-                float wB = state.InvMasses[nodeB];
-                float wSum = wA + wB;
-                if (wSum <= DenomEpsilon)
+                double wA = state.InvMasses[nodeA];
+                double wB = state.InvMasses[nodeB];
+                double wSum = wA + wB;
+                if (!math.isfinite(wA) || !math.isfinite(wB) || wA < 0.0 || wB < 0.0 || !math.isfinite(wSum) || wSum <= DenomEpsilon)
                 {
                     continue;
                 }
 
-                float3 delta = state.Positions[nodeB] - state.Positions[nodeA];
-                float distSq = math.lengthsq(delta);
-                float dist;
-                float3 dir;
+                double3 deltaD = (double3)state.Positions[nodeB] - (double3)state.Positions[nodeA];
+                if (!math.all(math.isfinite(deltaD)))
+                {
+                    continue;
+                }
+
+                double distSq = math.lengthsq(deltaD);
+                double dist;
+                double3 dirD;
                 if (distSq > DistanceDegenerateSq && math.isfinite(distSq))
                 {
                     dist = math.sqrt(distSq);
-                    dir = delta / dist;
+                    dirD = deltaD / dist;
+                }
+                else if (!math.isfinite(distSq))
+                {
+                    double maxComp = math.max(math.abs(deltaD.x), math.max(math.abs(deltaD.y), math.abs(deltaD.z)));
+                    double3 scaled = deltaD / maxComp;
+                    double scaledLen = math.length(scaled);
+                    dist = maxComp * scaledLen;
+                    dirD = scaled / scaledLen;
                 }
                 else
                 {
-                    dist = 0.0f;
+                    dist = 0.0;
                     int segIdxFallback = state.GetSegmentIndex(rodIndex, j);
-                    dir = math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdxFallback]), new float3(0.0f, 0.0f, 1.0f));
+                    dirD = (double3)math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdxFallback]), new float3(0.0f, 0.0f, 1.0f));
                 }
 
-                float dLambda = -(dist - segmentLength) / wSum;
-                if (!math.isfinite(dLambda) || dLambda == 0.0f)
+                if (!math.isfinite(dist) || !math.all(math.isfinite(dirD)))
                 {
                     continue;
                 }
 
-                int segIdx = state.GetSegmentIndex(rodIndex, j);
-                float3 dLambdaVec = dir * dLambda;
-                state.LambdaStretchShear[segIdx] += dLambdaVec;
-                if (wA > 0.0f)
+                double err = dist - segmentLength;
+                if (err == 0.0)
                 {
-                    state.Positions[nodeA] -= wA * dLambdaVec;
+                    continue;
                 }
 
-                if (wB > 0.0f)
+                // 倍精度の質量配分比 (wA/wSum, wB/wSum) を用いて大きな逆質量での float オーバーフローを防止する
+                double shareA = wA / wSum;
+                double shareB = wB / wSum;
+                float3 corrA = wA > 0.0 ? (float3)((err * shareA) * dirD) : float3.zero;
+                float3 corrB = wB > 0.0 ? (float3)(-(err * shareB) * dirD) : float3.zero;
+                float3 nextA = state.Positions[nodeA] + corrA;
+                float3 nextB = state.Positions[nodeB] + corrB;
+
+                if (!math.all(math.isfinite(corrA)) ||
+                    !math.all(math.isfinite(corrB)) ||
+                    !math.all(math.isfinite(nextA)) ||
+                    !math.all(math.isfinite(nextB)))
                 {
-                    state.Positions[nodeB] += wB * dLambdaVec;
+                    continue;
+                }
+
+                float3 dLambdaVecF = (float3)((-err / wSum) * dirD);
+                if (math.all(math.isfinite(dLambdaVecF)))
+                {
+                    int segIdx = state.GetSegmentIndex(rodIndex, j);
+                    state.LambdaStretchShear[segIdx] += dLambdaVecF;
+                }
+
+                if (wA > 0.0)
+                {
+                    state.Positions[nodeA] = nextA;
+                }
+
+                if (wB > 0.0)
+                {
+                    state.Positions[nodeB] = nextB;
                 }
             }
         }
@@ -348,8 +478,8 @@ namespace Babinski.Physics.Constraints
         ///   根元姿勢制約として共有セグメント seg0 を介しスロット 1 と対称結合（<c>L[1] = transpose(U[0])</c>）される。
         ///   <see cref="float.PositiveInfinity"/>（自由ヒンジ）ならスロット 0 は単位行列へ分離され結合項はゼロとなる。
         /// - 完全 3x3 結合: 隣接参照フレーム間の全 3x3 回転行列 <c>R_rel = R_{k-1}^T R_k</c> を用い、曲げ軸間・曲げ-ねじれ結合を正確に保持する。
-        /// - 対称性・原子性: 同一の減衰比 <c>gamma</c> を用いて対称 SPD ブロック系を構成し、万一ブロック反転や回転更新量に
-        ///   非有限・特異が生じた場合はラグランジュ乗数・姿勢を一切部分更新せず既存の GS 制約射影へ安全フォールバックする。
+        /// - 対称性・原子性: 同一の減衰比 <c>gamma</c> を用いて対称 SPD ブロック系を構成し、スクラッチ未確保・不足や
+        ///   ブロック反転・回転更新量に非有限／特異が生じた場合はラグランジュ乗数・姿勢を一切部分更新せず既存の GS 制約射影へ安全フォールバックする。
         /// - NaN / -Infinity コンプライアンスの検証は <paramref name="dt"/> やスクラッチ検査より前に必ず実行する。
         /// </summary>
         public static void SolveBendTwistAndRootTridiagonal(
@@ -385,13 +515,7 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
-            if (segCount <= 0 ||
-                dt <= 0.0f ||
-                !math.isfinite(dt) ||
-                !state.BendScratchDiag.IsCreated ||
-                state.BendScratchDiag.Length < segCount ||
-                !state.BendScratchDeltaThetas.IsCreated ||
-                state.BendScratchDeltaThetas.Length < segCount)
+            if (segCount <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
                 return;
             }
@@ -406,6 +530,22 @@ namespace Babinski.Physics.Constraints
 
             quaternion qTie = math.normalizesafe(targetRotation, quaternion.identity);
             quaternion qPrevTie = math.normalizesafe(prevTargetRotation, quaternion.identity);
+
+            bool hasValidBendScratch =
+                state.BendScratchLower.IsCreated && state.BendScratchLower.Length >= segCount &&
+                state.BendScratchDiag.IsCreated && state.BendScratchDiag.Length >= segCount &&
+                state.BendScratchUpper.IsCreated && state.BendScratchUpper.Length >= segCount &&
+                state.BendScratchRhs.IsCreated && state.BendScratchRhs.Length >= segCount &&
+                state.BendScratchRefRotations.IsCreated && state.BendScratchRefRotations.Length >= segCount &&
+                state.BendScratchDeltaThetas.IsCreated && state.BendScratchDeltaThetas.Length >= segCount;
+
+            if (!hasValidBendScratch)
+            {
+                float safeBetaFloat = (float)safeBeta;
+                ProjectRootOrientation(state, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
+                ProjectBendTwistRootToTip(state, rodIndex, dt, safeBetaFloat);
+                return;
+            }
 
             // Pass 1: 全スロット（0: RootOrientation, 1..N-1: Bend-Twist）の対角 3x3 ブロック・RHS・参照回転を構築
             int seg0 = state.GetSegmentIndex(rodIndex, 0);
