@@ -264,7 +264,13 @@ namespace Babinski.Physics.Solver
             }
 
             // Step 2: 外力（重力＋異方性二次空気抵抗＋局所風速）と角速度による予測更新
-            PredictParticlesAndOrientations(substepTimeOffset);
+            AnisotropicDrag.PredictParticlesAndOrientations(
+                ref buffers,
+                in Profile,
+                in Config,
+                in WindField,
+                Dt,
+                substepTimeOffset);
 
             // Step 3: 根元固定端（第0粒子を補間済み TieFrame 上へ完全固定）
             for (int r = 0; r < RodCount; r++)
@@ -529,100 +535,6 @@ namespace Babinski.Physics.Solver
                 else if (GrabPinSlipped[p] == 0)
                 {
                     GrabPinTensionsNewtons[p] = 0.0f;
-                }
-            }
-        }
-
-        private double3 ComputePrevNodeTangentDouble(int rodIndex, int localNodeIndex)
-        {
-            int nodeIdx = GetNodeIndex(rodIndex, localNodeIndex);
-
-            double3 rawTangent;
-            if (localNodeIndex <= 0)
-            {
-                rawTangent = (double3)PrevPositions[nodeIdx + 1] - (double3)PrevPositions[nodeIdx];
-            }
-            else if (localNodeIndex >= SegmentsPerRod)
-            {
-                rawTangent = (double3)PrevPositions[nodeIdx] - (double3)PrevPositions[nodeIdx - 1];
-            }
-            else
-            {
-                rawTangent = (double3)PrevPositions[nodeIdx + 1] - (double3)PrevPositions[nodeIdx - 1];
-            }
-
-            int fallbackSeg = math.clamp(localNodeIndex - 1, 0, SegmentsPerRod - 1);
-            double3 fallbackDir = CosseratMath.Director3Double(PrevOrientations[GetSegmentIndex(rodIndex, fallbackSeg)]);
-            double lenSq = math.dot(rawTangent, rawTangent);
-            if (!math.isfinite(lenSq) || lenSq <= 1.0e-30)
-            {
-                return fallbackDir;
-            }
-
-            return rawTangent / math.sqrt(lenSq);
-        }
-
-        private void PredictParticlesAndOrientations(float substepTimeOffset)
-        {
-            double dragScale = math.max(0.0, (double)Profile.EffectiveDragScale);
-            double c1Normal = (double)Config.DragLinearNormal * dragScale;
-            double c1Tangent = (double)Config.DragLinearTangent * dragScale;
-            double c2Normal = (double)Config.DragQuadNormal * dragScale;
-            double c2Tangent = (double)Config.DragQuadTangent * dragScale;
-            bool hasDrag = (c1Normal + c1Tangent + c2Normal + c2Tangent) > 0.0;
-
-            double dtD = Dt;
-            double3 gravityStep = (double3)Config.Gravity * dtD;
-
-            for (int r = 0; r < RodCount; r++)
-            {
-                for (int i = 1; i < NodesPerRod; i++)
-                {
-                    int nodeIdx = GetNodeIndex(r, i);
-                    if (InvMasses[nodeIdx] <= 0.0f)
-                    {
-                        continue;
-                    }
-
-                    float3 pos = Positions[nodeIdx];
-                    double3 velD = (double3)Velocities[nodeIdx] + gravityStep;
-
-                    if (hasDrag)
-                    {
-                        float3 windVelF = WindField.SampleVelocity(pos, substepTimeOffset);
-                        if (!math.all(math.isfinite(windVelF)))
-                        {
-                            windVelF = float3.zero;
-                        }
-
-                        double3 windVel = (double3)windVelF;
-                        double3 relVel = velD - windVel;
-                        double3 tangentD = ComputePrevNodeTangentDouble(r, i);
-
-                        double vTangScalar = math.dot(relVel, tangentD);
-                        double3 vTang = tangentD * vTangScalar;
-                        double3 vNorm = relVel - vTang;
-
-                        double tangSpeed = math.abs(vTangScalar);
-                        double normSpeed = math.length(vNorm);
-
-                        double dampTang = 1.0 / (1.0 + dtD * (c1Tangent + c2Tangent * tangSpeed));
-                        double dampNorm = 1.0 / (1.0 + dtD * (c1Normal + c2Normal * normSpeed));
-
-                        velD = windVel + vTang * dampTang + vNorm * dampNorm;
-                    }
-
-                    float3 velF = CosseratMath.ClampMagnitude((float3)velD, Config.MaxLinearSpeed);
-                    Velocities[nodeIdx] = velF;
-                    Positions[nodeIdx] = (float3)((double3)pos + (double3)velF * dtD);
-                }
-
-                for (int j = 0; j < SegmentsPerRod; j++)
-                {
-                    int segIdx = GetSegmentIndex(r, j);
-                    float3 omega = CosseratMath.ClampMagnitude(AngularVelocities[segIdx], Config.MaxAngularSpeed);
-                    AngularVelocities[segIdx] = omega;
-                    Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(Orientations[segIdx], omega * Dt);
                 }
             }
         }
