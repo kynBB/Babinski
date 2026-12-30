@@ -8,8 +8,16 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Constraints
 {
     /// <summary>
-    /// 厳格距離射影（<see cref="CosseratRodConstraints.ProjectDistanceStrictRootToTip"/>）の実測最終結果（Zero-GC / Burst 互換）。
+    /// 厳格距離射影（<see cref="CosseratRodConstraints.ProjectDistanceStrictRootToTip(PonytailState, int, in BodySdfRigPair, in SolverConfig, float, float, out StrictDistanceProjectionResult)"/>）の
+    /// 実測最終結果（Zero-GC / Burst 互換）。
     /// </summary>
+    /// <remarks>
+    /// SDF 付きで厳格距離射影を呼ぶ場合は、<c>bool</c> のみ返すオーバーロードではなく必ず
+    /// <c>out StrictDistanceProjectionResult</c> 版を使用して <see cref="LengthSatisfied"/> / <see cref="SdfSatisfied"/> を確認すること。
+    /// なお <see cref="SdfSatisfied"/> / <see cref="MaxResidualSdfPenetration"/> は本関数単体で扱う可動節点のみを対象とし、
+    /// セグメント中点 SDF・動的球・ロッド間反発を含む最終 4 制約共存の判定は上位の
+    /// <see cref="PonytailSolver"/>（および <see cref="PonytailSubstepBurstJob"/>）の <c>MeasureFinalViolations</c> 側で補完する前提。
+    /// </remarks>
     public struct StrictDistanceProjectionResult
     {
         public bool AnyMoved;
@@ -41,6 +49,14 @@ namespace Babinski.Physics.Constraints
         private const double BlockDetRelFloor = 1.0e-18;
         private const double MinSafeDt = 1.0e-6;
         private const float DistanceDegenerateSq = 1.0e-12f;
+
+        // 厳格距離射影の 3 段階相対許容誤差（階層関係: 1e-6 < 2e-5 < 1e-4 << PonytailSolver Step 4.5 トリガー 4.5e-3 / 5.0e-2）:
+        // 1. StrictDistanceToleranceRatio (1e-6): 単一セグメント球面射影をスキップする数値丸め境界（不要な微小書き換え防止）。
+        // 2. StrictFabrikConvergeRelTolerance (2e-5): 両端固定サブチェーン FABRIK／rigidLift 再整合ループの早期収束終了基準。
+        // 3. StrictFinalLengthVerifyRelTolerance (1e-4): 関数末尾の LengthSatisfied 合格基準（float32 座標丸めや SDF ガード往復で
+        //    FABRIK 早期終了閾値 2e-5 をわずかに上回っても 0.01% 以内なら単体パス合格とし、最終状態 4 制約共存の最終判定は
+        //    上位 PonytailSolver.MeasureFinalViolations 側のゲートに委ねる責務境界）。
+        // 4. StrictFinalSdfVerifyToleranceMeters (1e-4 m): 関数末尾の可動節点 SDF 残存貫通許容値（中点 SDF・動的球は上位側で補完）。
         private const float StrictDistanceToleranceRatio = 1.0e-6f;
         private const float StrictFabrikConvergeRelTolerance = 2.0e-5f;
         private const float StrictFinalLengthVerifyRelTolerance = 1.0e-4f;
@@ -1150,9 +1166,15 @@ namespace Babinski.Physics.Constraints
         }
 
         /// <summary>
-        /// 厳格非伸縮性ポリッシュ（純粋幾何版）: Root-to-Tip 順で全セグメント長を自然長 l へ一致させる。
+        /// 厳格非伸縮性ポリッシュ（純粋幾何・簡易版）: Root-to-Tip 順で全セグメント長を自然長 l へ一致させる。
         /// 少なくとも1粒子が実際に位置更新された場合のみ true を返す。
         /// </summary>
+        /// <remarks>
+        /// 警告: 本オーバーロードは <see cref="StrictDistanceProjectionResult"/> を返さないため、
+        /// 到達不能な固定 <c>nodeB</c> 区間を含む場合の残存長さ違反（<see cref="StrictDistanceProjectionResult.LengthSatisfied"/> == false）を検知できない。
+        /// 固定節点を含む経路や残存誤差の検証が必要な呼び出し側では、
+        /// <see cref="ProjectDistanceStrictRootToTip(PonytailState, int, in BodySdfRigPair, in SolverConfig, float, float, out StrictDistanceProjectionResult)"/> を使用すること。
+        /// </remarks>
         public static bool ProjectDistanceStrictRootToTip(PonytailState state, int rodIndex)
         {
             return ProjectDistanceStrictRootToTip(
@@ -1161,19 +1183,22 @@ namespace Babinski.Physics.Constraints
                 BodySdfRigPair.Empty,
                 SolverConfig.Default,
                 0.0f,
-                1.0f);
+                1.0f,
+                out _);
         }
 
         /// <summary>
-        /// 厳格非伸縮性ポリッシュ（ボディ SDF 非貫通ガード＋固定 nodeB サブチェーン分解対応付き）:
-        /// 大せん断・急旋回・衝突押し出し後に残る |xB - xA| != l の伸びを Root-to-Tip 順で厳密に除去する。
-        /// 固定粒子（InvMass <= 0）でロッドをサブチェーン分解し、
-        /// - 自由先頭/自由末尾サブチェーン: rigidLift で可動アンカーも持ち上げた場合に前区間を再整合する。
-        /// - 両端固定サブチェーン: 終端2区間を2球交線円（SDF ガード付き）で同時確定し、固定 nodeB 区間長を壊さない。
-        /// 関数末尾で全セグメント長および可動節点 SDF 貫通を実測検証し、<paramref name="result"/> に残存違反を返す。
-        /// 姿勢クォータニオン q は更新しないため、固定端（ProjectRootOrientation）やねじれ解を乱さない。
+        /// 厳格非伸縮性ポリッシュ（互換用・結果破棄オーバーロード）。
         /// 少なくとも1粒子が実際に位置更新された場合のみ true を返す。
         /// </summary>
+        /// <remarks>
+        /// 警告（API フットガン防止）: 本オーバーロードは内部で <c>out _</c> により <see cref="StrictDistanceProjectionResult"/> を破棄するため、
+        /// 固定アンカー埋没による残存 SDF 貫通（<see cref="StrictDistanceProjectionResult.SdfSatisfied"/> == false）や
+        /// 到達不能固定区間による残存長さ違反（<see cref="StrictDistanceProjectionResult.LengthSatisfied"/> == false）を握り潰す恐れがある。
+        /// 新規コード・ソルバー本体・SDF ガード検証では、必ず
+        /// <see cref="ProjectDistanceStrictRootToTip(PonytailState, int, in BodySdfRigPair, in SolverConfig, float, float, out StrictDistanceProjectionResult)"/>
+        /// を呼び出し、<c>result</c> を明示確認すること。
+        /// </remarks>
         public static bool ProjectDistanceStrictRootToTip(
             PonytailState state,
             int rodIndex,
@@ -1193,8 +1218,21 @@ namespace Babinski.Physics.Constraints
         }
 
         /// <summary>
-        /// 厳格非伸縮性ポリッシュ（実測検証結果返却オーバーロード）。
+        /// 厳格非伸縮性ポリッシュ（推奨・実測検証結果返却オーバーロード）:
+        /// 大せん断・急旋回・衝突押し出し後に残る |xB - xA| != l の伸びを Root-to-Tip 順で厳密に除去する。
+        /// 固定粒子（InvMass <= 0）でロッドをサブチェーン分解し、
+        /// - 自由先頭/自由末尾サブチェーン: rigidLift で可動アンカーも持ち上げた場合に前区間を再整合する。
+        /// - 両端固定サブチェーン: 終端2区間を2球交線円（SDF ガード付き）で同時確定し、固定 nodeB 区間長を壊さない。
+        /// 関数末尾で全セグメント長および可動節点 SDF 貫通を実測検証し、<paramref name="result"/> に残存違反を返す。
+        /// 姿勢クォータニオン q は更新しないため、固定端（ProjectRootOrientation）やねじれ解を乱さない。
+        /// 少なくとも1粒子が実際に位置更新された場合のみ true を返す。
         /// </summary>
+        /// <remarks>
+        /// 本関数末尾の <paramref name="result"/> 検証スコープは「全セグメント長（許容 <c>StrictFinalLengthVerifyRelTolerance = 1e-4</c>）」と
+        /// 「可動節点の Body SDF 貫通（許容 <c>StrictFinalSdfVerifyToleranceMeters = 1e-4 m</c>）」に限定される。
+        /// セグメント中点 SDF・Stage 2 動的球・ロッド間反発を含む最終状態 4 制約共存の検証は、
+        /// 上位 <see cref="PonytailSolver"/> / <see cref="PonytailSubstepBurstJob"/> の <c>MeasureFinalViolations</c> 側で補完される前提。
+        /// </remarks>
         public static bool ProjectDistanceStrictRootToTip(
             PonytailState state,
             int rodIndex,
@@ -1445,7 +1483,7 @@ namespace Babinski.Physics.Constraints
                 }
             }
 
-            // 関数末尾の実測最終検証（全セグメント長＋可動節点 SDF 貫通）
+            // 関数末尾の実測最終検証（全セグメント長＋可動節点 SDF 貫通。中点 SDF・動的球は上位 MeasureFinalViolations 側で補完）
             double maxSegRelErrD = 0.0;
             double totalLenD = 0.0;
             double segLenD = segmentLength;
