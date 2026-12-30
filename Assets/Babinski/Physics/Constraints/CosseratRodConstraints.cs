@@ -2191,6 +2191,11 @@ namespace Babinski.Physics.Constraints
                 return modified;
             }
 
+            // SurfaceClearEpsilon (1 um) の意図的な非対称設計（Managed / Burst とも本 internal static 関数を直接共有）:
+            // - Phase 1/2 の終了判定および最終検証ブロック突入判定では contactMarginD - SurfaceClearEpsilon を用いる。
+            //   float32 座標丸めによるサブマイクロメートル級の残留誤差で不要な極点ジャンプや rigidLift 連鎖が起きるのを防ぐため。
+            // - 一方、極端な幾何配置で Phase 1/2 を抜けても 1 um 以上めり込み最終検証ブロックへ突入した場合は、
+            //   下部の rigidLift 算出で減算無しの厳密な contactMarginD を使用し、1 um の残留貫通を残さず完全に押し戻す。
             const double SurfaceClearEpsilon = 1.0e-6;
 
             // Phase 1: 球面 |x - anchorPos| = segmentLength 上で SDF 外向き法線成分を pen だけ厳密に増やす閉形式射影
@@ -2311,6 +2316,8 @@ namespace Babinski.Physics.Constraints
                     }
                 }
 
+                // 最終救済ブロックに突入した極端配置では SurfaceClearEpsilon を差し引かず、
+                // 厳密な contactMarginD まで rigidLift で押し戻して 1 um 残留も残さない（非対称意図）。
                 if (dFinal < contactMarginD)
                 {
                     double residualPen = contactMarginD - dFinal;

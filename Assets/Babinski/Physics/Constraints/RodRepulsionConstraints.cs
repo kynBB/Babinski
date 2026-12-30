@@ -158,6 +158,7 @@ namespace Babinski.Physics.Constraints
         /// <summary>
         /// 指定した許容重なり率 maxAllowedOverlapRatio = (minDist - dist) / minDist を超える
         /// ロッド間重なりが（minLocalNodeIndex 以降の自由節点に）存在するかを空間ハッシュで高速判定する。
+        /// ComputeMaxPairwiseOverlapRatio と同一の倍精度中間演算を用い、閾値超過ペアを発見した時点で早期終了する。
         /// </summary>
         public static bool HasExcessiveOverlap(
             PonytailState state,
@@ -172,8 +173,6 @@ namespace Babinski.Physics.Constraints
             PopulateSpatialHash(state);
             int nodesPerRod = state.NodesPerRod;
             int startNode = math.clamp(minLocalNodeIndex, 1, nodesPerRod);
-            float allowedDistFactor = math.max(0.0f, 1.0f - math.clamp(maxAllowedOverlapRatio, 0.0f, 1.0f));
-            float allowedDistFactorSq = allowedDistFactor * allowedDistFactor;
 
             for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
             {
@@ -205,14 +204,18 @@ namespace Babinski.Physics.Constraints
                                         localB >= startNode &&
                                         math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        float wSum = wA + state.InvMasses[idxB];
-                                        float minDist = rA + state.CollisionRadii[idxB];
-                                        if (wSum > 0.0f && minDist > 0.0f)
+                                        double wSum = (double)wA + (double)state.InvMasses[idxB];
+                                        double minDist = (double)rA + (double)state.CollisionRadii[idxB];
+                                        if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            float distSq = math.lengthsq(state.Positions[idxB] - xA);
-                                            if (distSq < (minDist * minDist) * allowedDistFactorSq)
+                                            double distSq = math.lengthsq((double3)state.Positions[idxB] - (double3)xA);
+                                            if (distSq < minDist * minDist)
                                             {
-                                                return true;
+                                                float ratio = (float)((minDist - math.sqrt(distSq)) / minDist);
+                                                if (!math.isfinite(ratio) || ratio > maxAllowedOverlapRatio)
+                                                {
+                                                    return true;
+                                                }
                                             }
                                         }
                                     }
