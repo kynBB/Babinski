@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using Babinski.Physics.Config;
 using Unity.Collections;
 using Unity.Mathematics;
@@ -79,6 +80,132 @@ namespace Babinski.Physics.Data
             HasBodySdfViolation == 0 &&
             HasDynamicSphereViolation == 0 &&
             HasRepulsionViolation == 0;
+    }
+
+    /// <summary>
+    /// <see cref="PonytailState"/> の NativeArray 群とトポロジ値を束ねるアンマネージド軽量ビュー。
+    /// Managed / Burst 共通カーネルへ <c>ref</c> 渡しすることで、構造体コピーや防御コピーを抑止しつつ
+    /// 単一ソースの物理演算へ接続するための基盤型。
+    /// </summary>
+    internal struct PonytailStateBuffers
+    {
+        // トポロジ・形状スカラー
+        public int RodCount;
+        public int SegmentsPerRod;
+        public int NodesPerRod;
+        public int TotalNodeCount;
+        public int TotalSegmentCount;
+        public float SegmentLength;
+        public float MaxCollisionRadius;
+
+        // 粒子 SoA バッファ（長さ: TotalNodeCount）
+        public NativeArray<float3> Positions;
+        public NativeArray<float3> PrevPositions;
+        public NativeArray<float3> Velocities;
+        [ReadOnly] public NativeArray<float> InvMasses;
+        [ReadOnly] public NativeArray<float> CollisionRadii;
+        public NativeArray<float3> Step45SplitImpulseBeforePositions;
+        public NativeArray<float3> StrictDistancePositionDeltas;
+        [WriteOnly] public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
+
+        // セグメント SoA バッファ（長さ: TotalSegmentCount）
+        public NativeArray<quaternion> Orientations;
+        public NativeArray<quaternion> PrevOrientations;
+        public NativeArray<float3> AngularVelocities;
+        [ReadOnly] public NativeArray<float3> RestDarboux;
+        [ReadOnly] public NativeArray<float> InvInertias;
+        [ReadOnly] public NativeArray<float> BendCompliances;
+        [ReadOnly] public NativeArray<float> TwistCompliances;
+
+        // 制約ラグランジュ乗数・ボディ SDF 接触スロット・Stage 2 テレメトリ
+        public NativeArray<float3> LambdaStretchShear;
+        public NativeArray<float3> LambdaBendTwist;
+        public NativeArray<float3> LambdaRootOrientation;
+        public NativeArray<float> LambdaGrabPin;
+        public NativeArray<BodyContactFrictionSlot> BodyContactSlots;
+        public NativeArray<int> BodyContactSlotCounts;
+        public NativeArray<float> GrabPinTensionsNewtons;
+        public NativeArray<byte> GrabPinSlipped;
+
+        // ロッド間衝突用 Zero-GC 空間ハッシュスクラッチバッファ
+        public NativeArray<int> SpatialHashHeads;
+        public NativeArray<int> SpatialHashNext;
+        public NativeArray<int3> SpatialHashCellCoords;
+        public NativeArray<int> SpatialHashContactCounts;
+
+        // 1D 三重対角直接法用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）
+        public NativeArray<float3> StretchScratchDirs;
+        public NativeArray<double> StretchScratchDiag;
+        public NativeArray<double> StretchScratchUpper;
+        public NativeArray<double> StretchScratchRhs;
+        public NativeArray<double3x3> BendScratchLower;
+        public NativeArray<double3x3> BendScratchDiag;
+        public NativeArray<double3x3> BendScratchUpper;
+        public NativeArray<double3> BendScratchRhs;
+        public NativeArray<quaternion> BendScratchRefRotations;
+        public NativeArray<float3> BendScratchDeltaThetas;
+
+        // 結び目ローカル根元オフセット（長さ: RodCount）
+        [ReadOnly] public NativeArray<float3> RodRootOffsets;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly int GetNodeIndex(int rodIndex, int localNodeIndex)
+        {
+            return rodIndex * NodesPerRod + localNodeIndex;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly int GetSegmentIndex(int rodIndex, int localSegmentIndex)
+        {
+            return rodIndex * SegmentsPerRod + localSegmentIndex;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly int GetBodyContactSlotIndex(int nodeIdx, int slotOffset)
+        {
+            return nodeIdx * PonytailState.MaxBodyContactSlotsPerNode + slotOffset;
+        }
+
+        /// <summary>
+        /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする共通カーネル（Burst 互換）。
+        /// </summary>
+        internal static void ClearLagrangeMultipliers(ref PonytailStateBuffers buffers)
+        {
+            for (int i = 0; i < buffers.TotalSegmentCount; i++)
+            {
+                buffers.LambdaStretchShear[i] = float3.zero;
+                buffers.LambdaBendTwist[i] = float3.zero;
+            }
+
+            for (int i = 0; i < buffers.LambdaRootOrientation.Length; i++)
+            {
+                buffers.LambdaRootOrientation[i] = float3.zero;
+            }
+
+            for (int i = 0; i < buffers.LambdaGrabPin.Length; i++)
+            {
+                buffers.LambdaGrabPin[i] = 0.0f;
+            }
+
+            for (int i = 0; i < buffers.TotalNodeCount; i++)
+            {
+                int activeCount = buffers.BodyContactSlotCounts[i];
+                if (activeCount > 0)
+                {
+                    int baseIdx = i * PonytailState.MaxBodyContactSlotsPerNode;
+                    int clearLimit = math.min(activeCount, PonytailState.MaxBodyContactSlotsPerNode);
+                    for (int s = 0; s < clearLimit; s++)
+                    {
+                        buffers.BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
+                    }
+
+                    buffers.BodyContactSlotCounts[i] = 0;
+                }
+
+                buffers.SpatialHashContactCounts[i] = 0;
+                buffers.StrictDistancePositionDeltas[i] = float3.zero;
+            }
+        }
     }
 
     /// <summary>
@@ -465,46 +592,83 @@ namespace Babinski.Physics.Data
         }
 
         /// <summary>
+        /// 既定根元オフセットを用いた <see cref="PonytailStateBuffers"/> ビューを構築する（Zero-GC）。
+        /// </summary>
+        internal PonytailStateBuffers AsBuffers()
+        {
+            return AsBuffers(DefaultRodRootOffsets);
+        }
+
+        /// <summary>
+        /// 指定した根元オフセットを用いた <see cref="PonytailStateBuffers"/> ビューを構築する（Zero-GC）。
+        /// </summary>
+        internal PonytailStateBuffers AsBuffers(NativeArray<float3> rodRootOffsets)
+        {
+            EnsureCreated();
+
+            return new PonytailStateBuffers
+            {
+                RodCount = RodCount,
+                SegmentsPerRod = SegmentsPerRod,
+                NodesPerRod = NodesPerRod,
+                TotalNodeCount = TotalNodeCount,
+                TotalSegmentCount = TotalSegmentCount,
+                SegmentLength = SegmentLength,
+                MaxCollisionRadius = MaxCollisionRadius,
+
+                Positions = Positions,
+                PrevPositions = PrevPositions,
+                Velocities = Velocities,
+                InvMasses = InvMasses,
+                CollisionRadii = CollisionRadii,
+                Step45SplitImpulseBeforePositions = Step45SplitImpulseBeforePositions,
+                StrictDistancePositionDeltas = StrictDistancePositionDeltas,
+                LastFinalViolationsBuffer = LastFinalViolationsBuffer,
+
+                Orientations = Orientations,
+                PrevOrientations = PrevOrientations,
+                AngularVelocities = AngularVelocities,
+                RestDarboux = RestDarboux,
+                InvInertias = InvInertias,
+                BendCompliances = BendCompliances,
+                TwistCompliances = TwistCompliances,
+
+                LambdaStretchShear = LambdaStretchShear,
+                LambdaBendTwist = LambdaBendTwist,
+                LambdaRootOrientation = LambdaRootOrientation,
+                LambdaGrabPin = LambdaGrabPin,
+                BodyContactSlots = BodyContactSlots,
+                BodyContactSlotCounts = BodyContactSlotCounts,
+                GrabPinTensionsNewtons = GrabPinTensionsNewtons,
+                GrabPinSlipped = GrabPinSlipped,
+
+                SpatialHashHeads = SpatialHashHeads,
+                SpatialHashNext = SpatialHashNext,
+                SpatialHashCellCoords = SpatialHashCellCoords,
+                SpatialHashContactCounts = SpatialHashContactCounts,
+
+                StretchScratchDirs = StretchScratchDirs,
+                StretchScratchDiag = StretchScratchDiag,
+                StretchScratchUpper = StretchScratchUpper,
+                StretchScratchRhs = StretchScratchRhs,
+                BendScratchLower = BendScratchLower,
+                BendScratchDiag = BendScratchDiag,
+                BendScratchUpper = BendScratchUpper,
+                BendScratchRhs = BendScratchRhs,
+                BendScratchRefRotations = BendScratchRefRotations,
+                BendScratchDeltaThetas = BendScratchDeltaThetas,
+
+                RodRootOffsets = rodRootOffsets.IsCreated ? rodRootOffsets : DefaultRodRootOffsets
+            };
+        }
+
+        /// <summary>
         /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする。
         /// </summary>
         public void ClearLagrangeMultipliers()
         {
-            EnsureCreated();
-
-            for (int i = 0; i < TotalSegmentCount; i++)
-            {
-                LambdaStretchShear[i] = float3.zero;
-                LambdaBendTwist[i] = float3.zero;
-            }
-
-            for (int i = 0; i < LambdaRootOrientation.Length; i++)
-            {
-                LambdaRootOrientation[i] = float3.zero;
-            }
-
-            for (int i = 0; i < LambdaGrabPin.Length; i++)
-            {
-                LambdaGrabPin[i] = 0.0f;
-            }
-
-            for (int i = 0; i < TotalNodeCount; i++)
-            {
-                int activeCount = BodyContactSlotCounts[i];
-                if (activeCount > 0)
-                {
-                    int baseIdx = i * MaxBodyContactSlotsPerNode;
-                    int clearLimit = math.min(activeCount, MaxBodyContactSlotsPerNode);
-                    for (int s = 0; s < clearLimit; s++)
-                    {
-                        BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
-                    }
-
-                    BodyContactSlotCounts[i] = 0;
-                }
-
-                SpatialHashContactCounts[i] = 0;
-                StrictDistancePositionDeltas[i] = float3.zero;
-            }
+            PonytailStateBuffers buffers = AsBuffers();
+            PonytailStateBuffers.ClearLagrangeMultipliers(ref buffers);
         }
 
         /// <summary>

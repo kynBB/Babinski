@@ -164,6 +164,67 @@ namespace Babinski.Physics.Solver
         /// <see cref="PonytailSolver.CreateSubstepBurstJob"/> から直接 <c>Run()</c> / <c>Schedule()</c> する呼び出し側は、
         /// no-op 入力で本メソッドを呼んだ後に <see cref="LastFinalViolationsBuffer"/>[0] が最新計測値やゼロへ更新されている前提を置かないこと。
         /// </remarks>
+        /// <summary>
+        /// この Job が参照する NativeArray 群とトポロジ値を <see cref="PonytailStateBuffers"/> ビューとして返す。
+        /// </summary>
+        internal readonly PonytailStateBuffers AsBuffers()
+        {
+            return new PonytailStateBuffers
+            {
+                RodCount = RodCount,
+                SegmentsPerRod = SegmentsPerRod,
+                NodesPerRod = NodesPerRod,
+                TotalNodeCount = TotalNodeCount,
+                TotalSegmentCount = TotalSegmentCount,
+                SegmentLength = SegmentLength,
+                MaxCollisionRadius = MaxCollisionRadius,
+
+                Positions = Positions,
+                PrevPositions = PrevPositions,
+                Velocities = Velocities,
+                InvMasses = InvMasses,
+                CollisionRadii = CollisionRadii,
+                Step45SplitImpulseBeforePositions = Step45SplitImpulseBeforePositions,
+                StrictDistancePositionDeltas = StrictDistancePositionDeltas,
+                LastFinalViolationsBuffer = LastFinalViolationsBuffer,
+
+                Orientations = Orientations,
+                PrevOrientations = PrevOrientations,
+                AngularVelocities = AngularVelocities,
+                RestDarboux = RestDarboux,
+                InvInertias = InvInertias,
+                BendCompliances = BendCompliances,
+                TwistCompliances = TwistCompliances,
+
+                LambdaStretchShear = LambdaStretchShear,
+                LambdaBendTwist = LambdaBendTwist,
+                LambdaRootOrientation = LambdaRootOrientation,
+                LambdaGrabPin = LambdaGrabPin,
+                BodyContactSlots = BodyContactSlots,
+                BodyContactSlotCounts = BodyContactSlotCounts,
+                GrabPinTensionsNewtons = GrabPinTensionsNewtons,
+                GrabPinSlipped = GrabPinSlipped,
+
+                SpatialHashHeads = SpatialHashHeads,
+                SpatialHashNext = SpatialHashNext,
+                SpatialHashCellCoords = SpatialHashCellCoords,
+                SpatialHashContactCounts = SpatialHashContactCounts,
+
+                StretchScratchDirs = StretchScratchDirs,
+                StretchScratchDiag = StretchScratchDiag,
+                StretchScratchUpper = StretchScratchUpper,
+                StretchScratchRhs = StretchScratchRhs,
+                BendScratchLower = BendScratchLower,
+                BendScratchDiag = BendScratchDiag,
+                BendScratchUpper = BendScratchUpper,
+                BendScratchRhs = BendScratchRhs,
+                BendScratchRefRotations = BendScratchRefRotations,
+                BendScratchDeltaThetas = BendScratchDeltaThetas,
+
+                RodRootOffsets = RodRootOffsets
+            };
+        }
+
         public void Execute()
         {
             if (SubstepCount <= 0 || Dt <= 0.0f || !math.isfinite(Dt) || RodCount <= 0 || SegmentsPerRod <= 0)
@@ -172,23 +233,24 @@ namespace Babinski.Physics.Solver
                 return;
             }
 
+            PonytailStateBuffers buffers = AsBuffers();
             for (int k = 1; k <= SubstepCount; k++)
             {
                 float prevTau = (float)(k - 1) / SubstepCount;
                 float currTau = (float)k / SubstepCount;
                 float substepTimeOffset = (k - 1) * Dt;
-                ExecuteSingleSubstep(prevTau, currTau, substepTimeOffset, recordFinalViolations: k == SubstepCount);
+                ExecuteSingleSubstep(ref buffers, prevTau, currTau, substepTimeOffset, recordFinalViolations: k == SubstepCount);
             }
         }
 
-        private void ExecuteSingleSubstep(float prevTau, float currTau, float substepTimeOffset, bool recordFinalViolations)
+        private void ExecuteSingleSubstep(ref PonytailStateBuffers buffers, float prevTau, float currTau, float substepTimeOffset, bool recordFinalViolations)
         {
             // Step 0: サブステップ進行度 tau in (0, 1] で境界条件を補間
             TieFrame prevTie = EvaluateTieFrame(prevTau);
             TieFrame currTie = EvaluateTieFrame(currTau);
 
             // Step 1: 前状態退避・ラグランジュ乗数＆累積接触履歴ゼロクリア・非アクティブ掴みピンのリセット
-            ClearLagrangeMultipliers();
+            PonytailStateBuffers.ClearLagrangeMultipliers(ref buffers);
             PrepareGrabPinsForSubstep();
 
             for (int i = 0; i < TotalNodeCount; i++)
@@ -448,44 +510,6 @@ namespace Babinski.Physics.Solver
                 PrevRotation = TiePrevRotation,
                 CurrRotation = TieCurrRotation
             }.Evaluate(tau);
-        }
-
-        private void ClearLagrangeMultipliers()
-        {
-            for (int i = 0; i < TotalSegmentCount; i++)
-            {
-                LambdaStretchShear[i] = float3.zero;
-                LambdaBendTwist[i] = float3.zero;
-            }
-
-            for (int i = 0; i < LambdaRootOrientation.Length; i++)
-            {
-                LambdaRootOrientation[i] = float3.zero;
-            }
-
-            for (int i = 0; i < LambdaGrabPin.Length; i++)
-            {
-                LambdaGrabPin[i] = 0.0f;
-            }
-
-            for (int i = 0; i < TotalNodeCount; i++)
-            {
-                int activeCount = BodyContactSlotCounts[i];
-                if (activeCount > 0)
-                {
-                    int baseIdx = i * PonytailState.MaxBodyContactSlotsPerNode;
-                    int clearLimit = math.min(activeCount, PonytailState.MaxBodyContactSlotsPerNode);
-                    for (int s = 0; s < clearLimit; s++)
-                    {
-                        BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
-                    }
-
-                    BodyContactSlotCounts[i] = 0;
-                }
-
-                SpatialHashContactCounts[i] = 0;
-                StrictDistancePositionDeltas[i] = float3.zero;
-            }
         }
 
         private void PrepareGrabPinsForSubstep()
