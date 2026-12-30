@@ -11,9 +11,10 @@ namespace Babinski.Physics.Solver
     /// </summary>
     /// <remarks>
     /// 防御的注記（倍精度中間演算）: <c>ComputePrevNodeTangentDouble</c> および
-    /// <see cref="PredictParticlesAndOrientations"/> 内の重力・半陰的空気抵抗更新で <c>double</c> / <c>double3</c> 中間演算を
+    /// <c>PredictParticlesAndOrientations</c> 内の重力・半陰的空気抵抗更新で <c>double</c> / <c>double3</c> 中間演算を
     /// 用いるのは、Mono / Burst（<c>FloatMode.Strict</c>）間の接線ベクトル・減衰係数の丸め差を抑止するためである。
-    /// 将来の性能最適化で精度変更を行う場合は、<c>PonytailSubstepBurstJob.PredictParticlesAndOrientations</c> と必ず対称変更し、
+    /// Managed / BurstJob は <c>PonytailStateBuffers</c> 経由で同一の <c>internal static</c> カーネルを共有する。
+    /// 将来の性能最適化で精度変更を行う場合は、
     /// <c>BurstSolverEquivalenceTests</c> および物理回帰 4 テストを再検証すること。
     /// </remarks>
     public static class AnisotropicDrag
@@ -64,27 +65,27 @@ namespace Babinski.Physics.Solver
             return math.normalizesafe(rawTangent, fallbackDir);
         }
 
-        private static double3 ComputePrevNodeTangentDouble(PonytailState state, int rodIndex, int localNodeIndex)
+        internal static double3 ComputePrevNodeTangentDouble(ref PonytailStateBuffers buffers, int rodIndex, int localNodeIndex)
         {
-            int segmentsPerRod = state.SegmentsPerRod;
-            int nodeIdx = state.GetNodeIndex(rodIndex, localNodeIndex);
+            int segmentsPerRod = buffers.SegmentsPerRod;
+            int nodeIdx = buffers.GetNodeIndex(rodIndex, localNodeIndex);
 
             double3 rawTangent;
             if (localNodeIndex <= 0)
             {
-                rawTangent = (double3)state.PrevPositions[nodeIdx + 1] - (double3)state.PrevPositions[nodeIdx];
+                rawTangent = (double3)buffers.PrevPositions[nodeIdx + 1] - (double3)buffers.PrevPositions[nodeIdx];
             }
             else if (localNodeIndex >= segmentsPerRod)
             {
-                rawTangent = (double3)state.PrevPositions[nodeIdx] - (double3)state.PrevPositions[nodeIdx - 1];
+                rawTangent = (double3)buffers.PrevPositions[nodeIdx] - (double3)buffers.PrevPositions[nodeIdx - 1];
             }
             else
             {
-                rawTangent = (double3)state.PrevPositions[nodeIdx + 1] - (double3)state.PrevPositions[nodeIdx - 1];
+                rawTangent = (double3)buffers.PrevPositions[nodeIdx + 1] - (double3)buffers.PrevPositions[nodeIdx - 1];
             }
 
             int fallbackSeg = math.clamp(localNodeIndex - 1, 0, segmentsPerRod - 1);
-            double3 fallbackDir = CosseratMath.Director3Double(state.PrevOrientations[state.GetSegmentIndex(rodIndex, fallbackSeg)]);
+            double3 fallbackDir = CosseratMath.Director3Double(buffers.PrevOrientations[buffers.GetSegmentIndex(rodIndex, fallbackSeg)]);
             double lenSq = math.dot(rawTangent, rawTangent);
             if (!math.isfinite(lenSq) || lenSq <= 1.0e-30)
             {
@@ -105,6 +106,18 @@ namespace Babinski.Physics.Solver
             float dt,
             float substepTimeOffset)
         {
+            PonytailStateBuffers buffers = state.AsBuffers();
+            PredictParticlesAndOrientations(ref buffers, in profile, in config, in windField, dt, substepTimeOffset);
+        }
+
+        internal static void PredictParticlesAndOrientations(
+            ref PonytailStateBuffers buffers,
+            in HairProfile profile,
+            in SolverConfig config,
+            in WindField windField,
+            float dt,
+            float substepTimeOffset)
+        {
             double dragScale = math.max(0.0, (double)profile.EffectiveDragScale);
             double c1Normal = (double)config.DragLinearNormal * dragScale;
             double c1Tangent = (double)config.DragLinearTangent * dragScale;
@@ -115,19 +128,19 @@ namespace Babinski.Physics.Solver
             double dtD = dt;
             double3 gravityStep = (double3)config.Gravity * dtD;
 
-            for (int r = 0; r < state.RodCount; r++)
+            for (int r = 0; r < buffers.RodCount; r++)
             {
                 // 第0粒子は固定端（InvMass == 0）なので、自由粒子 1..NodesPerRod-1 を予測する
-                for (int i = 1; i < state.NodesPerRod; i++)
+                for (int i = 1; i < buffers.NodesPerRod; i++)
                 {
-                    int nodeIdx = state.GetNodeIndex(r, i);
-                    if (state.InvMasses[nodeIdx] <= 0.0f)
+                    int nodeIdx = buffers.GetNodeIndex(r, i);
+                    if (buffers.InvMasses[nodeIdx] <= 0.0f)
                     {
                         continue;
                     }
 
-                    float3 pos = state.Positions[nodeIdx];
-                    double3 velD = (double3)state.Velocities[nodeIdx] + gravityStep;
+                    float3 pos = buffers.Positions[nodeIdx];
+                    double3 velD = (double3)buffers.Velocities[nodeIdx] + gravityStep;
 
                     if (hasDrag)
                     {
@@ -139,7 +152,7 @@ namespace Babinski.Physics.Solver
 
                         double3 windVel = (double3)windVelF;
                         double3 relVel = velD - windVel;
-                        double3 tangentD = ComputePrevNodeTangentDouble(state, r, i);
+                        double3 tangentD = ComputePrevNodeTangentDouble(ref buffers, r, i);
 
                         double vTangScalar = math.dot(relVel, tangentD);
                         double3 vTang = tangentD * vTangScalar;
@@ -156,17 +169,17 @@ namespace Babinski.Physics.Solver
                     }
 
                     float3 velF = CosseratMath.ClampMagnitude((float3)velD, config.MaxLinearSpeed);
-                    state.Velocities[nodeIdx] = velF;
-                    state.Positions[nodeIdx] = (float3)((double3)pos + (double3)velF * dtD);
+                    buffers.Velocities[nodeIdx] = velF;
+                    buffers.Positions[nodeIdx] = (float3)((double3)pos + (double3)velF * dtD);
                 }
 
                 // セグメント姿勢の角速度予測更新（人工的な全体角減衰は入れず物理純粋性を維持）
-                for (int j = 0; j < state.SegmentsPerRod; j++)
+                for (int j = 0; j < buffers.SegmentsPerRod; j++)
                 {
-                    int segIdx = state.GetSegmentIndex(r, j);
-                    float3 omega = CosseratMath.ClampMagnitude(state.AngularVelocities[segIdx], config.MaxAngularSpeed);
-                    state.AngularVelocities[segIdx] = omega;
-                    state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(state.Orientations[segIdx], omega * dt);
+                    int segIdx = buffers.GetSegmentIndex(r, j);
+                    float3 omega = CosseratMath.ClampMagnitude(buffers.AngularVelocities[segIdx], config.MaxAngularSpeed);
+                    buffers.AngularVelocities[segIdx] = omega;
+                    buffers.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(buffers.Orientations[segIdx], omega * dt);
                 }
             }
         }
