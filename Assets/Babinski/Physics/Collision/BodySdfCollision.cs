@@ -10,6 +10,11 @@ namespace Babinski.Physics.Collision
     /// 接触面（プリミティブ ID・接触経路・正規化法線）ごとに独立した摩擦スロットを保持し、
     /// 複数接触の独立コーン維持・消滅時／法線急変時の摩擦解放・中点接触との一貫した sticky 再適用を実現する。
     /// </summary>
+    /// <remarks>
+    /// Managed / BurstJob は <c>PonytailStateBuffers</c> 経由で同一の <c>internal static</c> カーネルを共有する。
+    /// 将来の性能最適化で精度変更を行う場合は、
+    /// <c>BurstSolverEquivalenceTests</c>・<c>CollisionAndFrictionTests</c> および <c>PhysicsCoreStabilityTests</c> を再検証すること。
+    /// </remarks>
     public static class BodySdfCollision
     {
         private const float TangentialEpsilon = 1.0e-9f;
@@ -133,9 +138,20 @@ namespace Babinski.Physics.Collision
             float prevTau,
             float currTau)
         {
+            PonytailStateBuffers buffers = state.AsBuffers();
+            Project(ref buffers, in rigPair, in config, prevTau, currTau);
+        }
+
+        internal static void Project(
+            ref PonytailStateBuffers buffers,
+            in BodySdfRigPair rigPair,
+            in SolverConfig config,
+            float prevTau,
+            float currTau)
+        {
             if (rigPair.PrimitiveCount <= 0)
             {
-                ReleaseAllBodyContacts(state);
+                ReleaseAllBodyContacts(ref buffers);
                 return;
             }
 
@@ -146,9 +162,9 @@ namespace Babinski.Physics.Collision
             float smoothMinK = math.max(0.0f, rigPair.SmoothMinK);
 
             // この Project パスでの接触消滅判定のため、既存アクティブスロットの ActiveInCurrentPass を 0 にリセット（O(アクティブ接触数)）
-            for (int nodeIdx = 0; nodeIdx < state.TotalNodeCount; nodeIdx++)
+            for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
             {
-                int slotCount = state.BodyContactSlotCounts[nodeIdx];
+                int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
                 if (slotCount <= 0)
                 {
                     continue;
@@ -157,33 +173,33 @@ namespace Babinski.Physics.Collision
                 int baseIdx = nodeIdx * PonytailState.MaxBodyContactSlotsPerNode;
                 for (int s = 0; s < slotCount; s++)
                 {
-                    BodyContactFrictionSlot slot = state.BodyContactSlots[baseIdx + s];
+                    BodyContactFrictionSlot slot = buffers.BodyContactSlots[baseIdx + s];
                     slot.ActiveInCurrentPass = 0;
-                    state.BodyContactSlots[baseIdx + s] = slot;
+                    buffers.BodyContactSlots[baseIdx + s] = slot;
                 }
             }
 
-            for (int r = 0; r < state.RodCount; r++)
+            for (int r = 0; r < buffers.RodCount; r++)
             {
                 // 1. セグメント中点の事前押し出し＋接触面別摩擦（鎖骨・肩の曲面稜線への弦食い込み防止、任意有効）
                 if (projectMidpoints)
                 {
-                    for (int i = 0; i < state.SegmentsPerRod; i++)
+                    for (int i = 0; i < buffers.SegmentsPerRod; i++)
                     {
-                        int idxA = state.GetNodeIndex(r, i);
+                        int idxA = buffers.GetNodeIndex(r, i);
                         int idxB = idxA + 1;
-                        float wA = state.InvMasses[idxA];
-                        float wB = state.InvMasses[idxB];
+                        float wA = buffers.InvMasses[idxA];
+                        float wB = buffers.InvMasses[idxB];
                         float wSum = wA + wB;
                         if (wSum <= 0.0f)
                         {
                             continue;
                         }
 
-                        float3 xA = state.Positions[idxA];
-                        float3 xB = state.Positions[idxB];
+                        float3 xA = buffers.Positions[idxA];
+                        float3 xB = buffers.Positions[idxB];
                         float3 mid = (float3)(0.5 * ((double3)xA + (double3)xB));
-                        float midMargin = (float)(0.5 * ((double)state.CollisionRadii[idxA] + (double)state.CollisionRadii[idxB]) + (double)clearance);
+                        float midMargin = (float)(0.5 * ((double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB]) + (double)clearance);
 
                         float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
                         if (!math.isfinite(dMid))
@@ -211,7 +227,7 @@ namespace Babinski.Physics.Collision
                                 float pushA = (float)(2.0 * (double)midPen * shareA);
                                 float3 pushedA = (float3)((double3)xA + (double3)midSample.Normal * (double)pushA);
                                 ResolveBodyContact(
-                                    state,
+                                    ref buffers,
                                     idxA,
                                     midSample.DominantPrimitiveIndex,
                                     BodyContactKind.Midpoint,
@@ -229,7 +245,7 @@ namespace Babinski.Physics.Collision
                                 float pushB = (float)(2.0 * (double)midPen * shareB);
                                 float3 pushedB = (float3)((double3)xB + (double3)midSample.Normal * (double)pushB);
                                 ResolveBodyContact(
-                                    state,
+                                    ref buffers,
                                     idxB,
                                     midSample.DominantPrimitiveIndex,
                                     BodyContactKind.Midpoint,
@@ -245,10 +261,10 @@ namespace Babinski.Physics.Collision
                         else if (((double)dMid - (double)midMargin) <= (double)SurfaceStickyToleranceMeters)
                         {
                             // 非貫通だが中点が表面直上にある場合、ノード単体側と同等の sticky 再適用を行い接触経路間の一貫性を保つ
-                            if (wA > 0.0f && state.BodyContactSlotCounts[idxA] > 0)
+                            if (wA > 0.0f && buffers.BodyContactSlotCounts[idxA] > 0)
                             {
                                 ReapplyStickyContactsForQuery(
-                                    state,
+                                    ref buffers,
                                     idxA,
                                     BodyContactKind.Midpoint,
                                     i,
@@ -262,10 +278,10 @@ namespace Babinski.Physics.Collision
                                     muDynamic);
                             }
 
-                            if (wB > 0.0f && state.BodyContactSlotCounts[idxB] > 0)
+                            if (wB > 0.0f && buffers.BodyContactSlotCounts[idxB] > 0)
                             {
                                 ReapplyStickyContactsForQuery(
-                                    state,
+                                    ref buffers,
                                     idxB,
                                     BodyContactKind.Midpoint,
                                     i,
@@ -283,16 +299,16 @@ namespace Babinski.Physics.Collision
                 }
 
                 // 2. 第0粒子は TieFrame 固定端（InvMass == 0）のため自由粒子 1..NodesPerRod-1 へ厳格押し出し＋接触面別相対クーロン摩擦
-                for (int i = 1; i < state.NodesPerRod; i++)
+                for (int i = 1; i < buffers.NodesPerRod; i++)
                 {
-                    int nodeIdx = state.GetNodeIndex(r, i);
-                    if (state.InvMasses[nodeIdx] <= 0.0f)
+                    int nodeIdx = buffers.GetNodeIndex(r, i);
+                    if (buffers.InvMasses[nodeIdx] <= 0.0f)
                     {
                         continue;
                     }
 
-                    float3 x = state.Positions[nodeIdx];
-                    float contactMargin = state.CollisionRadii[nodeIdx] + clearance;
+                    float3 x = buffers.Positions[nodeIdx];
+                    float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
 
                     float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, x);
                     if (math.isfinite(d))
@@ -306,7 +322,7 @@ namespace Babinski.Physics.Collision
                             {
                                 float3 xPushed = (float3)((double3)x + (double3)sample.Normal * (double)exactPenetration);
                                 ResolveBodyContact(
-                                    state,
+                                    ref buffers,
                                     nodeIdx,
                                     sample.DominantPrimitiveIndex,
                                     BodyContactKind.Node,
@@ -320,17 +336,17 @@ namespace Babinski.Physics.Collision
 
                                 // 複数プリミティブ接触（継ぎ目等）で同一ノードに別の Node スロットが併存している場合、
                                 // まだ表面直上に留まっている他接触面にも独立に sticky 再適用を行う
-                                if (state.BodyContactSlotCounts[nodeIdx] > 1)
+                                if (buffers.BodyContactSlotCounts[nodeIdx] > 1)
                                 {
                                     ReapplyStickyContactsForQuery(
-                                        state,
+                                        ref buffers,
                                         nodeIdx,
                                         BodyContactKind.Node,
                                         -1,
                                         rigPair,
                                         prevTau,
                                         currTau,
-                                        state.Positions[nodeIdx],
+                                        buffers.Positions[nodeIdx],
                                         contactMargin,
                                         smoothMinK,
                                         muStatic,
@@ -338,13 +354,13 @@ namespace Babinski.Physics.Collision
                                 }
                             }
                         }
-                        else if (state.BodyContactSlotCounts[nodeIdx] > 0 &&
+                        else if (buffers.BodyContactSlotCounts[nodeIdx] > 0 &&
                                  ((double)d - (double)contactMargin) <= (double)SurfaceStickyToleranceMeters)
                         {
                             // iter >= 1 で Stretch-Shear 後に表面直上へ留まっている粒子も、
                             // 同サブステップ内で維持されている各接触面の累積垂直抗力を忘れず静止／動摩擦コーンを再適用する
                             ReapplyStickyContactsForQuery(
-                                state,
+                                ref buffers,
                                 nodeIdx,
                                 BodyContactKind.Node,
                                 -1,
@@ -360,9 +376,9 @@ namespace Babinski.Physics.Collision
                     }
 
                     // 3. 今パスで消滅した接触スロットの摩擦寄与を解放し、残存アクティブ接触の摩擦コーン整合を同パス内で再検証する
-                    if (state.BodyContactSlotCounts[nodeIdx] > 0)
+                    if (buffers.BodyContactSlotCounts[nodeIdx] > 0)
                     {
-                        ReleaseInactiveContactsForNode(state, nodeIdx, rigPair, prevTau, currTau, contactMargin, muStatic, muDynamic);
+                        ReleaseInactiveContactsForNode(ref buffers, nodeIdx, rigPair, prevTau, currTau, contactMargin, muStatic, muDynamic);
                     }
                 }
             }
@@ -375,7 +391,7 @@ namespace Babinski.Physics.Collision
         /// - 別プリミティブ／別接触経路: 独立したスロットを確保して別個の摩擦コーンとして解決する（満杯時は最小押し出しスロットを解放置換）。
         /// </summary>
         private static void ResolveBodyContact(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int nodeIdx,
             int primitiveIndex,
             BodyContactKind contactKind,
@@ -390,18 +406,18 @@ namespace Babinski.Physics.Collision
             float3 n = CosseratMath.NormalizeVec3DoubleToFloat(rawNormal, float3.zero);
             if (!math.all(math.isfinite(n)) || math.lengthsq(n) <= 0.5f || pushout <= 0.0f || !math.isfinite(pushout))
             {
-                state.Positions[nodeIdx] = xPushed;
+                buffers.Positions[nodeIdx] = xPushed;
                 return;
             }
 
             int baseIdx = nodeIdx * PonytailState.MaxBodyContactSlotsPerNode;
-            int slotCount = state.BodyContactSlotCounts[nodeIdx];
+            int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
 
             // 1. 同一キー（PrimitiveIndex, ContactKind, SubKey）かつ同一接平面（cosθ >= threshold）の既存スロットを検索
             int sameKeyDifferentNormalSlot = -1;
             for (int s = 0; s < slotCount; s++)
             {
-                BodyContactFrictionSlot existing = state.BodyContactSlots[baseIdx + s];
+                BodyContactFrictionSlot existing = buffers.BodyContactSlots[baseIdx + s];
                 if (existing.PrimitiveIndex == primitiveIndex &&
                     existing.ContactKind == contactKind &&
                     existing.SubKey == subKey)
@@ -413,7 +429,7 @@ namespace Babinski.Physics.Collision
                         float3 frictionVec = existing.AccumulatedFrictionApplied;
                         float3 xFinal = ApplyCoulombFrictionIncremental(
                             xPushed,
-                            state.PrevPositions[nodeIdx],
+                            buffers.PrevPositions[nodeIdx],
                             bodyDisplacement,
                             n,
                             totalPush,
@@ -426,8 +442,8 @@ namespace Babinski.Physics.Collision
                         existing.Normal = n;
                         existing.BodyDisplacement = bodyDisplacement;
                         existing.ActiveInCurrentPass = 1;
-                        state.BodyContactSlots[baseIdx + s] = existing;
-                        state.Positions[nodeIdx] = xFinal;
+                        buffers.BodyContactSlots[baseIdx + s] = existing;
+                        buffers.Positions[nodeIdx] = xFinal;
                         return;
                     }
 
@@ -439,13 +455,13 @@ namespace Babinski.Physics.Collision
             // 2. 同キーで法線が大きく変わった場合: 旧接触の摩擦補正を解放してから新接触として再計算する
             if (sameKeyDifferentNormalSlot >= 0)
             {
-                BodyContactFrictionSlot oldSlot = state.BodyContactSlots[baseIdx + sameKeyDifferentNormalSlot];
+                BodyContactFrictionSlot oldSlot = buffers.BodyContactSlots[baseIdx + sameKeyDifferentNormalSlot];
                 float3 xReleased = ReleaseFrictionNonPenetrating(xPushed, oldSlot.AccumulatedFrictionApplied, n);
 
                 float3 freshFriction = float3.zero;
                 float3 xFinal = ApplyCoulombFrictionIncremental(
                     xReleased,
-                    state.PrevPositions[nodeIdx],
+                    buffers.PrevPositions[nodeIdx],
                     bodyDisplacement,
                     n,
                     pushout,
@@ -453,7 +469,7 @@ namespace Babinski.Physics.Collision
                     muStatic,
                     muDynamic);
 
-                state.BodyContactSlots[baseIdx + sameKeyDifferentNormalSlot] = new BodyContactFrictionSlot
+                buffers.BodyContactSlots[baseIdx + sameKeyDifferentNormalSlot] = new BodyContactFrictionSlot
                 {
                     PrimitiveIndex = primitiveIndex,
                     SubKey = subKey,
@@ -464,7 +480,7 @@ namespace Babinski.Physics.Collision
                     Normal = n,
                     BodyDisplacement = bodyDisplacement
                 };
-                state.Positions[nodeIdx] = xFinal;
+                buffers.Positions[nodeIdx] = xFinal;
                 return;
             }
 
@@ -474,19 +490,19 @@ namespace Babinski.Physics.Collision
             if (slotCount < PonytailState.MaxBodyContactSlotsPerNode)
             {
                 targetSlot = slotCount;
-                state.BodyContactSlotCounts[nodeIdx] = slotCount + 1;
+                buffers.BodyContactSlotCounts[nodeIdx] = slotCount + 1;
             }
             else
             {
-                targetSlot = FindEvictionSlot(state, baseIdx, slotCount);
-                BodyContactFrictionSlot evicted = state.BodyContactSlots[baseIdx + targetSlot];
+                targetSlot = FindEvictionSlot(ref buffers, baseIdx, slotCount);
+                BodyContactFrictionSlot evicted = buffers.BodyContactSlots[baseIdx + targetSlot];
                 xStart = ReleaseFrictionNonPenetrating(xStart, evicted.AccumulatedFrictionApplied, n);
             }
 
             float3 newFriction = float3.zero;
             float3 xResolved = ApplyCoulombFrictionIncremental(
                 xStart,
-                state.PrevPositions[nodeIdx],
+                buffers.PrevPositions[nodeIdx],
                 bodyDisplacement,
                 n,
                 pushout,
@@ -494,7 +510,7 @@ namespace Babinski.Physics.Collision
                 muStatic,
                 muDynamic);
 
-            state.BodyContactSlots[baseIdx + targetSlot] = new BodyContactFrictionSlot
+            buffers.BodyContactSlots[baseIdx + targetSlot] = new BodyContactFrictionSlot
             {
                 PrimitiveIndex = primitiveIndex,
                 SubKey = subKey,
@@ -505,11 +521,11 @@ namespace Babinski.Physics.Collision
                 Normal = n,
                 BodyDisplacement = bodyDisplacement
             };
-            state.Positions[nodeIdx] = xResolved;
+            buffers.Positions[nodeIdx] = xResolved;
         }
 
         private static void ReapplyStickyContactsForQuery(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int nodeIdx,
             BodyContactKind contactKind,
             int subKey,
@@ -522,7 +538,7 @@ namespace Babinski.Physics.Collision
             float muStatic,
             float muDynamic)
         {
-            int slotCount = state.BodyContactSlotCounts[nodeIdx];
+            int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
             if (slotCount <= 0)
             {
                 return;
@@ -537,7 +553,7 @@ namespace Babinski.Physics.Collision
 
             for (int s = 0; s < slotCount; s++)
             {
-                BodyContactFrictionSlot slot = state.BodyContactSlots[baseIdx + s];
+                BodyContactFrictionSlot slot = buffers.BodyContactSlots[baseIdx + s];
                 if (slot.ActiveInCurrentPass != 0 ||
                     slot.ContactKind != contactKind ||
                     slot.SubKey != subKey ||
@@ -593,7 +609,7 @@ namespace Babinski.Physics.Collision
                 }
 
                 n = CosseratMath.NormalizeVec3DoubleToFloat(updatedNormal, n);
-                float3 dispQueryPos = contactKind == BodyContactKind.Node ? state.Positions[nodeIdx] : queryPos;
+                float3 dispQueryPos = contactKind == BodyContactKind.Node ? buffers.Positions[nodeIdx] : queryPos;
                 float3 bodyDisp = EvaluateStickyBodyDisplacement(
                     rigPair,
                     slot.PrimitiveIndex,
@@ -604,8 +620,8 @@ namespace Babinski.Physics.Collision
 
                 float3 frictionApplied = slot.AccumulatedFrictionApplied;
                 float3 xFinal = ApplyCoulombFrictionIncremental(
-                    state.Positions[nodeIdx],
-                    state.PrevPositions[nodeIdx],
+                    buffers.Positions[nodeIdx],
+                    buffers.PrevPositions[nodeIdx],
                     bodyDisp,
                     n,
                     slot.AccumulatedPushout,
@@ -617,8 +633,8 @@ namespace Babinski.Physics.Collision
                 slot.BodyDisplacement = bodyDisp;
                 slot.AccumulatedFrictionApplied = frictionApplied;
                 slot.ActiveInCurrentPass = 1;
-                state.BodyContactSlots[baseIdx + s] = slot;
-                state.Positions[nodeIdx] = xFinal;
+                buffers.BodyContactSlots[baseIdx + s] = slot;
+                buffers.Positions[nodeIdx] = xFinal;
             }
         }
 
@@ -705,7 +721,7 @@ namespace Babinski.Physics.Collision
         /// 解放後に残存アクティブスロットへ即時クーロン摩擦再検証を行い、最終的な非貫通を合成 SDF 再検証で担保する。
         /// </summary>
         private static void ReleaseInactiveContactsForNode(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int nodeIdx,
             in BodySdfRigPair rigPair,
             float prevTau,
@@ -714,7 +730,7 @@ namespace Babinski.Physics.Collision
             float muStatic,
             float muDynamic)
         {
-            int slotCount = state.BodyContactSlotCounts[nodeIdx];
+            int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
             if (slotCount <= 0)
             {
                 return;
@@ -727,12 +743,12 @@ namespace Babinski.Physics.Collision
             int writeIdx = 0;
             for (int readIdx = 0; readIdx < slotCount; readIdx++)
             {
-                BodyContactFrictionSlot slot = state.BodyContactSlots[baseIdx + readIdx];
+                BodyContactFrictionSlot slot = buffers.BodyContactSlots[baseIdx + readIdx];
                 if (slot.ActiveInCurrentPass != 0)
                 {
                     if (writeIdx != readIdx)
                     {
-                        state.BodyContactSlots[baseIdx + writeIdx] = slot;
+                        buffers.BodyContactSlots[baseIdx + writeIdx] = slot;
                     }
 
                     writeIdx++;
@@ -755,10 +771,10 @@ namespace Babinski.Physics.Collision
 
             for (int clearIdx = writeIdx; clearIdx < slotCount; clearIdx++)
             {
-                state.BodyContactSlots[baseIdx + clearIdx] = BodyContactFrictionSlot.Empty;
+                buffers.BodyContactSlots[baseIdx + clearIdx] = BodyContactFrictionSlot.Empty;
             }
 
-            state.BodyContactSlotCounts[nodeIdx] = writeIdx;
+            buffers.BodyContactSlotCounts[nodeIdx] = writeIdx;
 
             if (math.lengthsq(totalRelease) <= ReleaseEpsilonSq)
             {
@@ -773,7 +789,7 @@ namespace Babinski.Physics.Collision
                 bool clamped = false;
                 for (int a = 0; a < writeIdx; a++)
                 {
-                    double3 activeN = CosseratMath.NormalizeVec3D((double3)state.BodyContactSlots[baseIdx + a].Normal, double3.zero);
+                    double3 activeN = CosseratMath.NormalizeVec3D((double3)buffers.BodyContactSlots[baseIdx + a].Normal, double3.zero);
                     if (math.lengthsq(activeN) <= 0.5)
                     {
                         continue;
@@ -798,7 +814,7 @@ namespace Babinski.Physics.Collision
                 return;
             }
 
-            float3 xCandidate = (float3)((double3)state.Positions[nodeIdx] + totalRelease);
+            float3 xCandidate = (float3)((double3)buffers.Positions[nodeIdx] + totalRelease);
 
             // 解放移動で合成 SDF へ再貫通しないことを検証（凹継ぎ目等の安全ガード）
             float dCand = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
@@ -824,14 +840,14 @@ namespace Babinski.Physics.Collision
                     double3 iterStart = (double3)xCandidate;
                     for (int a = 0; a < writeIdx; a++)
                     {
-                        BodyContactFrictionSlot activeSlot = state.BodyContactSlots[baseIdx + a];
+                        BodyContactFrictionSlot activeSlot = buffers.BodyContactSlots[baseIdx + a];
                         float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
                         bool validNormal = math.all(math.isfinite(activeN)) && math.lengthsq(activeN) > 0.5f;
 
                         float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
                         xCandidate = ApplyCoulombFrictionIncremental(
                             xCandidate,
-                            state.PrevPositions[nodeIdx],
+                            buffers.PrevPositions[nodeIdx],
                             activeSlot.BodyDisplacement,
                             validNormal ? activeN : float3.zero,
                             activeSlot.AccumulatedPushout,
@@ -845,7 +861,7 @@ namespace Babinski.Physics.Collision
                         }
 
                         activeSlot.AccumulatedFrictionApplied = activeFriction;
-                        state.BodyContactSlots[baseIdx + a] = activeSlot;
+                        buffers.BodyContactSlots[baseIdx + a] = activeSlot;
                         anyActiveReapplied = true;
                     }
 
@@ -872,14 +888,14 @@ namespace Babinski.Physics.Collision
                 }
             }
 
-            state.Positions[nodeIdx] = xCandidate;
+            buffers.Positions[nodeIdx] = xCandidate;
         }
 
-        private static void ReleaseAllBodyContacts(PonytailState state)
+        private static void ReleaseAllBodyContacts(ref PonytailStateBuffers buffers)
         {
-            for (int nodeIdx = 0; nodeIdx < state.TotalNodeCount; nodeIdx++)
+            for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
             {
-                int slotCount = state.BodyContactSlotCounts[nodeIdx];
+                int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
                 if (slotCount <= 0)
                 {
                     continue;
@@ -889,19 +905,19 @@ namespace Babinski.Physics.Collision
                 float3 totalRelease = float3.zero;
                 for (int s = 0; s < slotCount; s++)
                 {
-                    float3 f = state.BodyContactSlots[baseIdx + s].AccumulatedFrictionApplied;
+                    float3 f = buffers.BodyContactSlots[baseIdx + s].AccumulatedFrictionApplied;
                     if (math.all(math.isfinite(f)))
                     {
                         totalRelease += f;
                     }
 
-                    state.BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
+                    buffers.BodyContactSlots[baseIdx + s] = BodyContactFrictionSlot.Empty;
                 }
 
-                state.BodyContactSlotCounts[nodeIdx] = 0;
-                if (state.InvMasses[nodeIdx] > 0.0f && math.lengthsq(totalRelease) > ReleaseEpsilonSq)
+                buffers.BodyContactSlotCounts[nodeIdx] = 0;
+                if (buffers.InvMasses[nodeIdx] > 0.0f && math.lengthsq(totalRelease) > ReleaseEpsilonSq)
                 {
-                    state.Positions[nodeIdx] += totalRelease;
+                    buffers.Positions[nodeIdx] += totalRelease;
                 }
             }
         }
@@ -920,15 +936,15 @@ namespace Babinski.Physics.Collision
             return (float3)((double3)xPushed + safeRelease);
         }
 
-        private static int FindEvictionSlot(PonytailState state, int baseIdx, int slotCount)
+        private static int FindEvictionSlot(ref PonytailStateBuffers buffers, int baseIdx, int slotCount)
         {
             int bestSlot = 0;
-            bool bestWasInactive = state.BodyContactSlots[baseIdx].ActiveInCurrentPass == 0;
-            float bestPush = state.BodyContactSlots[baseIdx].AccumulatedPushout;
+            bool bestWasInactive = buffers.BodyContactSlots[baseIdx].ActiveInCurrentPass == 0;
+            float bestPush = buffers.BodyContactSlots[baseIdx].AccumulatedPushout;
 
             for (int s = 1; s < slotCount; s++)
             {
-                BodyContactFrictionSlot candidate = state.BodyContactSlots[baseIdx + s];
+                BodyContactFrictionSlot candidate = buffers.BodyContactSlots[baseIdx + s];
                 bool candInactive = candidate.ActiveInCurrentPass == 0;
                 if ((candInactive && !bestWasInactive) ||
                     (candInactive == bestWasInactive && candidate.AccumulatedPushout < bestPush))
