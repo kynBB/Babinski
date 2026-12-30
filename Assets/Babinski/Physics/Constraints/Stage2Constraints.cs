@@ -10,6 +10,11 @@ namespace Babinski.Physics.Constraints
     /// - 掴みピン制約：XPBD 累積ラグランジュ乗数から実張力 [N] を監視し、閾値超過ですり抜け解除する
     /// - 動的インタラクション球：撫でる・かき分ける操作用の見えない球体 SDF 衝突＋相対クーロン摩擦
     /// </summary>
+    /// <remarks>
+    /// Managed / BurstJob は <c>PonytailStateBuffers</c> 経由で同一の <c>internal static</c> カーネルを共有する。
+    /// 将来の性能最適化で精度変更を行う場合は、
+    /// <c>BurstSolverEquivalenceTests</c> および <c>Phase4Stage2InteractionTests</c> を再検証すること。
+    /// </remarks>
     public static class Stage2Constraints
     {
         private const float DistanceEpsilon = 1.0e-7f;
@@ -26,21 +31,27 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static void PrepareGrabPinsForSubstep(PonytailState state, in Stage2Input stage2Input)
         {
+            PonytailStateBuffers buffers = state.AsBuffers();
+            PrepareGrabPinsForSubstep(ref buffers, in stage2Input);
+        }
+
+        internal static void PrepareGrabPinsForSubstep(ref PonytailStateBuffers buffers, in Stage2Input stage2Input)
+        {
             int count = math.clamp(stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
 
             for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
             {
-                state.LambdaGrabPin[p] = 0.0f;
+                buffers.LambdaGrabPin[p] = 0.0f;
 
-                bool active = p < count && stage2Input.GetGrabPin(p).Active;
+                bool active = p < count && stage2Input.GetGrabPinOrDefault(p).Active;
                 if (!active)
                 {
-                    state.GrabPinSlipped[p] = 0;
-                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    buffers.GrabPinSlipped[p] = 0;
+                    buffers.GrabPinTensionsNewtons[p] = 0.0f;
                 }
-                else if (state.GrabPinSlipped[p] == 0)
+                else if (buffers.GrabPinSlipped[p] == 0)
                 {
-                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    buffers.GrabPinTensionsNewtons[p] = 0.0f;
                 }
             }
         }
@@ -62,6 +73,12 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static void ProjectGrabPins(PonytailState state, in Stage2Input stage2Input, float dt, float currTau)
         {
+            PonytailStateBuffers buffers = state.AsBuffers();
+            ProjectGrabPins(ref buffers, in stage2Input, dt, currTau);
+        }
+
+        internal static void ProjectGrabPins(ref PonytailStateBuffers buffers, in Stage2Input stage2Input, float dt, float currTau)
+        {
             int count = math.clamp(stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
             if (count <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
@@ -73,33 +90,33 @@ namespace Babinski.Physics.Constraints
 
             for (int p = 0; p < count; p++)
             {
-                GrabPinInput pin = stage2Input.GetGrabPin(p);
+                GrabPinInput pin = stage2Input.GetGrabPinOrDefault(p);
                 if (!pin.Active)
                 {
-                    state.LambdaGrabPin[p] = 0.0f;
-                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    buffers.LambdaGrabPin[p] = 0.0f;
+                    buffers.GrabPinTensionsNewtons[p] = 0.0f;
                     continue;
                 }
 
-                if (state.GrabPinSlipped[p] != 0)
+                if (buffers.GrabPinSlipped[p] != 0)
                 {
                     continue;
                 }
 
-                if (pin.RodIndex < 0 || pin.RodIndex >= state.RodCount ||
-                    pin.NodeIndex <= 0 || pin.NodeIndex >= state.NodesPerRod)
+                if (pin.RodIndex < 0 || pin.RodIndex >= buffers.RodCount ||
+                    pin.NodeIndex <= 0 || pin.NodeIndex >= buffers.NodesPerRod)
                 {
-                    state.LambdaGrabPin[p] = 0.0f;
-                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    buffers.LambdaGrabPin[p] = 0.0f;
+                    buffers.GrabPinTensionsNewtons[p] = 0.0f;
                     continue;
                 }
 
-                int nodeIdx = state.GetNodeIndex(pin.RodIndex, pin.NodeIndex);
-                double w = state.InvMasses[nodeIdx];
+                int nodeIdx = buffers.GetNodeIndex(pin.RodIndex, pin.NodeIndex);
+                double w = buffers.InvMasses[nodeIdx];
                 if (w <= 0.0)
                 {
-                    state.LambdaGrabPin[p] = 0.0f;
-                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    buffers.LambdaGrabPin[p] = 0.0f;
+                    buffers.GrabPinTensionsNewtons[p] = 0.0f;
                     continue;
                 }
 
@@ -109,19 +126,19 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                double3 x = (double3)state.Positions[nodeIdx];
+                double3 x = (double3)buffers.Positions[nodeIdx];
                 double3 diff = x - (double3)targetPos;
                 double dist = math.length(diff);
                 if (!math.isfinite(dist))
                 {
-                    state.GrabPinTensionsNewtons[p] = 0.0f;
+                    buffers.GrabPinTensionsNewtons[p] = 0.0f;
                     continue;
                 }
 
                 if (dist <= DistanceEpsilon)
                 {
                     // 同サブステップの前反復で収束済みならその累積張力を維持し、初回から目標一致なら 0 N を反映する
-                    state.GrabPinTensionsNewtons[p] = (float)(math.abs((double)state.LambdaGrabPin[p]) * invDtSq);
+                    buffers.GrabPinTensionsNewtons[p] = (float)(math.abs((double)buffers.LambdaGrabPin[p]) * invDtSq);
                     continue;
                 }
 
@@ -130,11 +147,11 @@ namespace Babinski.Physics.Constraints
                 double denom = w + alphaTilde;
                 if (denom <= 1.0e-20)
                 {
-                    state.GrabPinTensionsNewtons[p] = (float)(math.abs((double)state.LambdaGrabPin[p]) * invDtSq);
+                    buffers.GrabPinTensionsNewtons[p] = (float)(math.abs((double)buffers.LambdaGrabPin[p]) * invDtSq);
                     continue;
                 }
 
-                double lambda = state.LambdaGrabPin[p];
+                double lambda = buffers.LambdaGrabPin[p];
                 double dLambda = -(dist + alphaTilde * lambda) / denom;
                 double nextLambda = lambda + dLambda;
                 double tensionNewtons = math.abs(nextLambda) * invDtSq;
@@ -143,21 +160,21 @@ namespace Babinski.Physics.Constraints
                 double maxTension = pin.MaxTensionNewtons;
                 if (maxTension > 0.0 && tensionNewtons > maxTension)
                 {
-                    state.GrabPinSlipped[p] = 1;
+                    buffers.GrabPinSlipped[p] = 1;
 
                     // 破断瞬間のみ保持上限までにクランプし、以降の反復・サブステップでは完全解放
                     double maxLambda = maxTension * dtSq;
                     double clampedNextLambda = math.clamp(nextLambda, -maxLambda, maxLambda);
                     double clampedDeltaLambda = clampedNextLambda - lambda;
-                    state.LambdaGrabPin[p] = (float)clampedNextLambda;
-                    state.GrabPinTensionsNewtons[p] = (float)(math.abs(clampedNextLambda) * invDtSq);
-                    state.Positions[nodeIdx] = (float3)(x + (w * clampedDeltaLambda) * dir);
+                    buffers.LambdaGrabPin[p] = (float)clampedNextLambda;
+                    buffers.GrabPinTensionsNewtons[p] = (float)(math.abs(clampedNextLambda) * invDtSq);
+                    buffers.Positions[nodeIdx] = (float3)(x + (w * clampedDeltaLambda) * dir);
                     continue;
                 }
 
-                state.LambdaGrabPin[p] = (float)nextLambda;
-                state.GrabPinTensionsNewtons[p] = (float)tensionNewtons;
-                state.Positions[nodeIdx] = (float3)(x + (w * dLambda) * dir);
+                buffers.LambdaGrabPin[p] = (float)nextLambda;
+                buffers.GrabPinTensionsNewtons[p] = (float)tensionNewtons;
+                buffers.Positions[nodeIdx] = (float3)(x + (w * dLambda) * dir);
             }
         }
 
@@ -178,6 +195,16 @@ namespace Babinski.Physics.Constraints
             float prevTau,
             float currTau)
         {
+            PonytailStateBuffers buffers = state.AsBuffers();
+            ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
+        }
+
+        internal static void ProjectDynamicSpheres(
+            ref PonytailStateBuffers buffers,
+            in Stage2Input stage2Input,
+            float prevTau,
+            float currTau)
+        {
             int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
             if (count <= 0)
             {
@@ -189,7 +216,7 @@ namespace Babinski.Physics.Constraints
 
             for (int s = 0; s < count; s++)
             {
-                DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
+                DynamicSphereInput sphere = stage2Input.GetDynamicSphereOrDefault(s);
                 if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
                 {
                     continue;
@@ -213,7 +240,7 @@ namespace Babinski.Physics.Constraints
                 float muDynamic = (float)muDynamicD;
                 double sphereRadiusD = sphere.Radius;
 
-                for (int r = 0; r < state.RodCount; r++)
+                for (int r = 0; r < buffers.RodCount; r++)
                 {
                     // 1. 線分最近点を用いた capsule-segment 射影（細い指球の弦すり抜け防止）
                     //    最近点 q = b0 * xA + b1 * xB (b0 = 1 - t, b1 = t, t in [0, 1]) に対し、
@@ -223,19 +250,19 @@ namespace Babinski.Physics.Constraints
                     //    例外: 片側 pinned で 0 < b < 0.25 かつ wEff > 1.0e-12 の場合は 4 * pen クランプにより
                     //    残留貫通は (1 - 4 * b) * pen（b -> 0+ で上限 pen に漸近）。b = 0 特異点および
                     //    wEff <= 1.0e-12 では continue でスキップするため残留貫通は pen（100%）となる。
-                    for (int i = 0; i < state.SegmentsPerRod; i++)
+                    for (int i = 0; i < buffers.SegmentsPerRod; i++)
                     {
-                        int idxA = state.GetNodeIndex(r, i);
-                        int idxB = state.GetNodeIndex(r, i + 1);
-                        double wA = state.InvMasses[idxA];
-                        double wB = state.InvMasses[idxB];
+                        int idxA = buffers.GetNodeIndex(r, i);
+                        int idxB = buffers.GetNodeIndex(r, i + 1);
+                        double wA = buffers.InvMasses[idxA];
+                        double wB = buffers.InvMasses[idxB];
                         if (wA + wB <= 0.0)
                         {
                             continue;
                         }
 
-                        double3 xA = (double3)state.Positions[idxA];
-                        double3 xB = (double3)state.Positions[idxB];
+                        double3 xA = (double3)buffers.Positions[idxA];
+                        double3 xB = (double3)buffers.Positions[idxB];
                         double3 seg = xB - xA;
                         double segLenSq = math.lengthsq(seg);
 
@@ -253,7 +280,7 @@ namespace Babinski.Physics.Constraints
                         double b0 = 1.0 - t;
                         double b1 = t;
                         double3 closest = b0 * xA + b1 * xB;
-                        double segRadius = b0 * (double)state.CollisionRadii[idxA] + b1 * (double)state.CollisionRadii[idxB];
+                        double segRadius = b0 * (double)buffers.CollisionRadii[idxA] + b1 * (double)buffers.CollisionRadii[idxB];
                         double minDist = sphereRadiusD + segRadius;
 
                         double3 diff = closest - currCenterD;
@@ -285,9 +312,9 @@ namespace Babinski.Physics.Constraints
                                 pushA = math.min(pushA, pen * maxSinglePinnedLeverRatio);
                             }
 
-                            state.Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
+                            buffers.Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
                                 (float3)(xA + normalD * pushA),
-                                state.PrevPositions[idxA],
+                                buffers.PrevPositions[idxA],
                                 deltaSphere,
                                 normal,
                                 (float)pushA,
@@ -303,9 +330,9 @@ namespace Babinski.Physics.Constraints
                                 pushB = math.min(pushB, pen * maxSinglePinnedLeverRatio);
                             }
 
-                            state.Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
+                            buffers.Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
                                 (float3)(xB + normalD * pushB),
-                                state.PrevPositions[idxB],
+                                buffers.PrevPositions[idxB],
                                 deltaSphere,
                                 normal,
                                 (float)pushB,
@@ -315,16 +342,16 @@ namespace Babinski.Physics.Constraints
                     }
 
                     // 2. 自由粒子の厳格押し出し＋相対クーロン摩擦
-                    for (int i = 1; i < state.NodesPerRod; i++)
+                    for (int i = 1; i < buffers.NodesPerRod; i++)
                     {
-                        int nodeIdx = state.GetNodeIndex(r, i);
-                        if (state.InvMasses[nodeIdx] <= 0.0f)
+                        int nodeIdx = buffers.GetNodeIndex(r, i);
+                        if (buffers.InvMasses[nodeIdx] <= 0.0f)
                         {
                             continue;
                         }
 
-                        double3 x = (double3)state.Positions[nodeIdx];
-                        double minDist = sphereRadiusD + (double)state.CollisionRadii[nodeIdx];
+                        double3 x = (double3)buffers.Positions[nodeIdx];
+                        double minDist = sphereRadiusD + (double)buffers.CollisionRadii[nodeIdx];
                         double3 diff = x - currCenterD;
                         double distSq = math.lengthsq(diff);
 
@@ -340,9 +367,9 @@ namespace Babinski.Physics.Constraints
 
                         double penetration = minDist - dist;
                         float3 xPushed = (float3)(x + normalD * penetration);
-                        state.Positions[nodeIdx] = BodySdfCollision.ApplyCoulombFriction(
+                        buffers.Positions[nodeIdx] = BodySdfCollision.ApplyCoulombFriction(
                             xPushed,
-                            state.PrevPositions[nodeIdx],
+                            buffers.PrevPositions[nodeIdx],
                             deltaSphere,
                             (float3)normalD,
                             (float)penetration,
