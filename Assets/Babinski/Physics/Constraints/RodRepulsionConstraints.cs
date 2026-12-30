@@ -10,6 +10,11 @@ namespace Babinski.Physics.Constraints
     /// 固定サイズ空間ハッシュ（PonytailState 事前確保バッファ）と
     /// 接触多重度によるヤコビ正規化（多本数密集時の反発発散防止）により完全 Zero-GC で実行する。
     /// </summary>
+    /// <remarks>
+    /// Managed / BurstJob は <c>PonytailStateBuffers</c> 経由で同一の <c>internal static</c> カーネルを共有する。
+    /// 将来の性能最適化で精度変更を行う場合は、
+    /// <c>BurstSolverEquivalenceTests</c>・<c>CollisionAndFrictionTests</c> および <c>PhysicsCoreStabilityTests</c> を再検証すること。
+    /// </remarks>
     public static class RodRepulsionConstraints
     {
         private const float MinCellSize = 0.01f;
@@ -30,30 +35,41 @@ namespace Babinski.Physics.Constraints
             float dt,
             float relaxation = 0.5f)
         {
-            if (state.RodCount < 2 || state.MaxCollisionRadius <= 0.0f)
+            PonytailStateBuffers buffers = state.AsBuffers();
+            return Project(ref buffers, in profile, in config, dt, relaxation);
+        }
+
+        internal static bool Project(
+            ref PonytailStateBuffers buffers,
+            in HairProfile profile,
+            in SolverConfig config,
+            float dt,
+            float relaxation = 0.5f)
+        {
+            if (buffers.RodCount < 2 || buffers.MaxCollisionRadius <= 0.0f)
             {
                 return false;
             }
 
-            PopulateSpatialHash(state);
-            for (int i = 0; i < state.TotalNodeCount; i++)
+            PopulateSpatialHash(ref buffers);
+            for (int i = 0; i < buffers.TotalNodeCount; i++)
             {
-                state.SpatialHashContactCounts[i] = 0;
+                buffers.SpatialHashContactCounts[i] = 0;
             }
 
-            int nodesPerRod = state.NodesPerRod;
+            int nodesPerRod = buffers.NodesPerRod;
             bool anyOverlap = false;
 
             // Pass 1: 各粒子の同時オーバーラップ多重度をカウント（多本数密集時の過大押し出し・連鎖爆発を防止）
-            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            for (int rodA = 0; rodA < buffers.RodCount - 1; rodA++)
             {
                 for (int i = 0; i < nodesPerRod; i++)
                 {
-                    int idxA = state.GetNodeIndex(rodA, i);
-                    float wA = state.InvMasses[idxA];
-                    float rA = state.CollisionRadii[idxA];
-                    float3 xA = state.Positions[idxA];
-                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+                    int idxA = buffers.GetNodeIndex(rodA, i);
+                    float wA = buffers.InvMasses[idxA];
+                    float rA = buffers.CollisionRadii[idxA];
+                    float3 xA = buffers.Positions[idxA];
+                    int3 baseCell = buffers.SpatialHashCellCoords[idxA];
 
                     for (int dz = -1; dz <= 1; dz++)
                     {
@@ -63,24 +79,24 @@ namespace Babinski.Physics.Constraints
                             {
                                 int3 neighborCell = baseCell + new int3(dx, dy, dz);
                                 int bucket = HashCell(neighborCell);
-                                int idxB = state.SpatialHashHeads[bucket];
+                                int idxB = buffers.SpatialHashHeads[bucket];
 
                                 while (idxB >= 0)
                                 {
-                                    int nextB = state.SpatialHashNext[idxB];
+                                    int nextB = buffers.SpatialHashNext[idxB];
                                     int rodB = idxB / nodesPerRod;
 
-                                    if (rodB > rodA && math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                    if (rodB > rodA && math.all(buffers.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        double wSum = (double)wA + (double)state.InvMasses[idxB];
-                                        double minDist = (double)rA + (double)state.CollisionRadii[idxB];
+                                        double wSum = (double)wA + (double)buffers.InvMasses[idxB];
+                                        double minDist = (double)rA + (double)buffers.CollisionRadii[idxB];
                                         if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            double distSq = math.lengthsq((double3)state.Positions[idxB] - (double3)xA);
+                                            double distSq = math.lengthsq((double3)buffers.Positions[idxB] - (double3)xA);
                                             if (distSq < minDist * minDist)
                                             {
-                                                state.SpatialHashContactCounts[idxA]++;
-                                                state.SpatialHashContactCounts[idxB]++;
+                                                buffers.SpatialHashContactCounts[idxA]++;
+                                                buffers.SpatialHashContactCounts[idxB]++;
                                                 anyOverlap = true;
                                             }
                                         }
@@ -105,19 +121,19 @@ namespace Babinski.Physics.Constraints
             bool anyMoved = false;
 
             // Pass 2: 接触多重度で正規化したソフト反発と運動量保存クーロン摩擦を射影
-            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            for (int rodA = 0; rodA < buffers.RodCount - 1; rodA++)
             {
                 for (int i = 0; i < nodesPerRod; i++)
                 {
-                    int idxA = state.GetNodeIndex(rodA, i);
-                    float wA = state.InvMasses[idxA];
-                    int countA = state.SpatialHashContactCounts[idxA];
+                    int idxA = buffers.GetNodeIndex(rodA, i);
+                    float wA = buffers.InvMasses[idxA];
+                    int countA = buffers.SpatialHashContactCounts[idxA];
                     if (countA <= 0)
                     {
                         continue;
                     }
 
-                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+                    int3 baseCell = buffers.SpatialHashCellCoords[idxA];
 
                     for (int dz = -1; dz <= 1; dz++)
                     {
@@ -127,18 +143,18 @@ namespace Babinski.Physics.Constraints
                             {
                                 int3 neighborCell = baseCell + new int3(dx, dy, dz);
                                 int bucket = HashCell(neighborCell);
-                                int idxB = state.SpatialHashHeads[bucket];
+                                int idxB = buffers.SpatialHashHeads[bucket];
 
                                 while (idxB >= 0)
                                 {
-                                    int nextB = state.SpatialHashNext[idxB];
+                                    int nextB = buffers.SpatialHashNext[idxB];
                                     int rodB = idxB / nodesPerRod;
 
-                                    if (rodB > rodA && math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                    if (rodB > rodA && math.all(buffers.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        int contactMult = math.max(1, math.max(countA, state.SpatialHashContactCounts[idxB]));
+                                        int contactMult = math.max(1, math.max(countA, buffers.SpatialHashContactCounts[idxB]));
                                         float effectiveRelax = baseRelax / contactMult;
-                                        if (ResolveNodePair(state, idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, effectiveRelax))
+                                        if (ResolveNodePair(ref buffers, idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, effectiveRelax))
                                         {
                                             anyMoved = true;
                                         }
@@ -165,24 +181,33 @@ namespace Babinski.Physics.Constraints
             float maxAllowedOverlapRatio,
             int minLocalNodeIndex = 2)
         {
-            if (state.RodCount < 2 || state.MaxCollisionRadius <= 0.0f)
+            PonytailStateBuffers buffers = state.AsBuffers();
+            return HasExcessiveOverlap(ref buffers, maxAllowedOverlapRatio, minLocalNodeIndex);
+        }
+
+        internal static bool HasExcessiveOverlap(
+            ref PonytailStateBuffers buffers,
+            float maxAllowedOverlapRatio,
+            int minLocalNodeIndex = 2)
+        {
+            if (buffers.RodCount < 2 || buffers.MaxCollisionRadius <= 0.0f)
             {
                 return false;
             }
 
-            PopulateSpatialHash(state);
-            int nodesPerRod = state.NodesPerRod;
+            PopulateSpatialHash(ref buffers);
+            int nodesPerRod = buffers.NodesPerRod;
             int startNode = math.clamp(minLocalNodeIndex, 1, nodesPerRod);
 
-            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            for (int rodA = 0; rodA < buffers.RodCount - 1; rodA++)
             {
                 for (int i = startNode; i < nodesPerRod; i++)
                 {
-                    int idxA = state.GetNodeIndex(rodA, i);
-                    float wA = state.InvMasses[idxA];
-                    float rA = state.CollisionRadii[idxA];
-                    float3 xA = state.Positions[idxA];
-                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+                    int idxA = buffers.GetNodeIndex(rodA, i);
+                    float wA = buffers.InvMasses[idxA];
+                    float rA = buffers.CollisionRadii[idxA];
+                    float3 xA = buffers.Positions[idxA];
+                    int3 baseCell = buffers.SpatialHashCellCoords[idxA];
 
                     for (int dz = -1; dz <= 1; dz++)
                     {
@@ -192,23 +217,23 @@ namespace Babinski.Physics.Constraints
                             {
                                 int3 neighborCell = baseCell + new int3(dx, dy, dz);
                                 int bucket = HashCell(neighborCell);
-                                int idxB = state.SpatialHashHeads[bucket];
+                                int idxB = buffers.SpatialHashHeads[bucket];
 
                                 while (idxB >= 0)
                                 {
-                                    int nextB = state.SpatialHashNext[idxB];
+                                    int nextB = buffers.SpatialHashNext[idxB];
                                     int rodB = idxB / nodesPerRod;
                                     int localB = idxB - rodB * nodesPerRod;
 
                                     if (rodB > rodA &&
                                         localB >= startNode &&
-                                        math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                        math.all(buffers.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        double wSum = (double)wA + (double)state.InvMasses[idxB];
-                                        double minDist = (double)rA + (double)state.CollisionRadii[idxB];
+                                        double wSum = (double)wA + (double)buffers.InvMasses[idxB];
+                                        double minDist = (double)rA + (double)buffers.CollisionRadii[idxB];
                                         if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            double distSq = math.lengthsq((double3)state.Positions[idxB] - (double3)xA);
+                                            double distSq = math.lengthsq((double3)buffers.Positions[idxB] - (double3)xA);
                                             if (distSq < minDist * minDist)
                                             {
                                                 float ratio = (float)((minDist - math.sqrt(distSq)) / minDist);
@@ -236,25 +261,31 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static float ComputeMaxPairwiseOverlapRatio(PonytailState state, int minLocalNodeIndex = 1)
         {
-            if (state.RodCount < 2 || state.MaxCollisionRadius <= 0.0f)
+            PonytailStateBuffers buffers = state.AsBuffers();
+            return ComputeMaxPairwiseOverlapRatio(ref buffers, minLocalNodeIndex);
+        }
+
+        internal static float ComputeMaxPairwiseOverlapRatio(ref PonytailStateBuffers buffers, int minLocalNodeIndex = 1)
+        {
+            if (buffers.RodCount < 2 || buffers.MaxCollisionRadius <= 0.0f)
             {
                 return 0.0f;
             }
 
-            PopulateSpatialHash(state);
-            int nodesPerRod = state.NodesPerRod;
+            PopulateSpatialHash(ref buffers);
+            int nodesPerRod = buffers.NodesPerRod;
             int startNode = math.clamp(minLocalNodeIndex, 1, nodesPerRod);
             float maxRatio = 0.0f;
 
-            for (int rodA = 0; rodA < state.RodCount - 1; rodA++)
+            for (int rodA = 0; rodA < buffers.RodCount - 1; rodA++)
             {
                 for (int i = startNode; i < nodesPerRod; i++)
                 {
-                    int idxA = state.GetNodeIndex(rodA, i);
-                    float wA = state.InvMasses[idxA];
-                    float rA = state.CollisionRadii[idxA];
-                    float3 xA = state.Positions[idxA];
-                    int3 baseCell = state.SpatialHashCellCoords[idxA];
+                    int idxA = buffers.GetNodeIndex(rodA, i);
+                    float wA = buffers.InvMasses[idxA];
+                    float rA = buffers.CollisionRadii[idxA];
+                    float3 xA = buffers.Positions[idxA];
+                    int3 baseCell = buffers.SpatialHashCellCoords[idxA];
 
                     for (int dz = -1; dz <= 1; dz++)
                     {
@@ -264,23 +295,23 @@ namespace Babinski.Physics.Constraints
                             {
                                 int3 neighborCell = baseCell + new int3(dx, dy, dz);
                                 int bucket = HashCell(neighborCell);
-                                int idxB = state.SpatialHashHeads[bucket];
+                                int idxB = buffers.SpatialHashHeads[bucket];
 
                                 while (idxB >= 0)
                                 {
-                                    int nextB = state.SpatialHashNext[idxB];
+                                    int nextB = buffers.SpatialHashNext[idxB];
                                     int rodB = idxB / nodesPerRod;
                                     int localB = idxB - rodB * nodesPerRod;
 
                                     if (rodB > rodA &&
                                         localB >= startNode &&
-                                        math.all(state.SpatialHashCellCoords[idxB] == neighborCell))
+                                        math.all(buffers.SpatialHashCellCoords[idxB] == neighborCell))
                                     {
-                                        double wSum = (double)wA + (double)state.InvMasses[idxB];
-                                        double minDist = (double)rA + (double)state.CollisionRadii[idxB];
+                                        double wSum = (double)wA + (double)buffers.InvMasses[idxB];
+                                        double minDist = (double)rA + (double)buffers.CollisionRadii[idxB];
                                         if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            double distSq = math.lengthsq((double3)state.Positions[idxB] - (double3)xA);
+                                            double distSq = math.lengthsq((double3)buffers.Positions[idxB] - (double3)xA);
                                             if (distSq < minDist * minDist)
                                             {
                                                 float ratio = (float)((minDist - math.sqrt(distSq)) / minDist);
@@ -300,32 +331,32 @@ namespace Babinski.Physics.Constraints
             return maxRatio;
         }
 
-        private static void PopulateSpatialHash(PonytailState state)
+        private static void PopulateSpatialHash(ref PonytailStateBuffers buffers)
         {
-            double cellSize = math.max((double)MinCellSize, 2.0 * (double)state.MaxCollisionRadius);
+            double cellSize = math.max((double)MinCellSize, 2.0 * (double)buffers.MaxCollisionRadius);
             double invCellSize = 1.0 / cellSize;
 
             for (int b = 0; b < PonytailState.SpatialHashBucketCount; b++)
             {
-                state.SpatialHashHeads[b] = -1;
+                buffers.SpatialHashHeads[b] = -1;
             }
 
-            for (int r = 0; r < state.RodCount; r++)
+            for (int r = 0; r < buffers.RodCount; r++)
             {
-                for (int i = 0; i < state.NodesPerRod; i++)
+                for (int i = 0; i < buffers.NodesPerRod; i++)
                 {
-                    int nodeIdx = state.GetNodeIndex(r, i);
-                    int3 cell = (int3)math.floor((double3)state.Positions[nodeIdx] * invCellSize);
-                    state.SpatialHashCellCoords[nodeIdx] = cell;
+                    int nodeIdx = buffers.GetNodeIndex(r, i);
+                    int3 cell = (int3)math.floor((double3)buffers.Positions[nodeIdx] * invCellSize);
+                    buffers.SpatialHashCellCoords[nodeIdx] = cell;
                     int bucket = HashCell(cell);
-                    state.SpatialHashNext[nodeIdx] = state.SpatialHashHeads[bucket];
-                    state.SpatialHashHeads[bucket] = nodeIdx;
+                    buffers.SpatialHashNext[nodeIdx] = buffers.SpatialHashHeads[bucket];
+                    buffers.SpatialHashHeads[bucket] = nodeIdx;
                 }
             }
         }
 
         private static bool ResolveNodePair(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int idxA,
             int idxB,
             int rodA,
@@ -336,21 +367,21 @@ namespace Babinski.Physics.Constraints
             float relaxation)
         {
             double wAD = wA;
-            double wB = state.InvMasses[idxB];
+            double wB = buffers.InvMasses[idxB];
             double wSum = wAD + wB;
             if (wSum <= 0.0)
             {
                 return false;
             }
 
-            double minDist = (double)state.CollisionRadii[idxA] + (double)state.CollisionRadii[idxB];
+            double minDist = (double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB];
             if (minDist <= 0.0)
             {
                 return false;
             }
 
-            double3 xA = (double3)state.Positions[idxA];
-            double3 xB = (double3)state.Positions[idxB];
+            double3 xA = (double3)buffers.Positions[idxA];
+            double3 xB = (double3)buffers.Positions[idxB];
             double3 delta = xB - xA;
             double distSq = math.lengthsq(delta);
 
@@ -395,8 +426,8 @@ namespace Babinski.Physics.Constraints
             if (muHairD > 0.0)
             {
                 double deltaD = wSum * dLambda;
-                double3 dxA = xA - (double3)state.PrevPositions[idxA];
-                double3 dxB = xB - (double3)state.PrevPositions[idxB];
+                double3 dxA = xA - (double3)buffers.PrevPositions[idxA];
+                double3 dxB = xB - (double3)buffers.PrevPositions[idxB];
                 double3 dxRel = dxB - dxA;
                 double3 dxTang = dxRel - math.dot(dxRel, normal) * normal;
                 double dTang = math.length(dxTang);
@@ -414,12 +445,12 @@ namespace Babinski.Physics.Constraints
 
             if (wAD > 0.0)
             {
-                state.Positions[idxA] = (float3)xA;
+                buffers.Positions[idxA] = (float3)xA;
             }
 
             if (wB > 0.0)
             {
-                state.Positions[idxB] = (float3)xB;
+                buffers.Positions[idxB] = (float3)xB;
             }
 
             return true;

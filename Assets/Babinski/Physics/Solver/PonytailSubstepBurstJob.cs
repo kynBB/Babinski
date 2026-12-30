@@ -44,10 +44,6 @@ namespace Babinski.Physics.Solver
     {
         // 基本数値定数
         private const float DenomEpsilon = 1.0e-20f;
-        private const float MinCellSize = 0.01f;
-        private const float DistanceEpsilon = 1.0e-7f;
-        private const float TangentialEpsilon = 1.0e-9f;
-        private const int HashMask = PonytailState.SpatialHashBucketCount - 1;
 
         // PR #57 Step 4 弾性サブ反復・三重対角直接法定数
         private const int ElasticSubIterationsPerConstraintIteration = 6;
@@ -286,7 +282,7 @@ namespace Babinski.Physics.Solver
             for (int iter = 0; iter < iterations; iter++)
             {
                 Stage2Constraints.ProjectGrabPins(ref buffers, in Stage2Input, Dt, currTau);
-                ProjectRodRepulsion(repulsionRelaxation);
+                RodRepulsionConstraints.Project(ref buffers, in Profile, in Config, Dt, repulsionRelaxation);
 
                 for (int elasticSub = 0; elasticSub < ElasticSubIterationsPerConstraintIteration; elasticSub++)
                 {
@@ -315,6 +311,7 @@ namespace Babinski.Physics.Solver
             bool hasRodRepulsion = RodCount >= 2 && MaxCollisionRadius > 0.0f;
 
             FinalConstraintViolationFlags violationFlags = CheckFinalViolationsEarlyOut(
+                ref buffers,
                 hasBodySdf,
                 hasDynamicSpheres,
                 hasRodRepulsion,
@@ -345,7 +342,7 @@ namespace Babinski.Physics.Solver
                 if ((anyMoved || violationFlags.HasRepulsionViolation) && hasRodRepulsion)
                 {
                     float repRelax = violationFlags.HasRepulsionViolation ? 0.25f : 0.10f;
-                    anyMoved |= ApplyRodRepulsionSplitImpulse(repRelax);
+                    anyMoved |= ApplyRodRepulsionSplitImpulse(ref buffers, repRelax);
                 }
 
                 if ((anyMoved || violationFlags.HasDynamicSphereViolation) && hasDynamicSpheres)
@@ -361,6 +358,7 @@ namespace Babinski.Physics.Solver
                 }
 
                 violationFlags = CheckFinalViolationsEarlyOut(
+                    ref buffers,
                     hasBodySdf,
                     hasDynamicSpheres,
                     hasRodRepulsion,
@@ -400,6 +398,7 @@ namespace Babinski.Physics.Solver
                     }
 
                     violationFlags = CheckFinalViolationsEarlyOut(
+                        ref buffers,
                         hasBodySdf,
                         hasDynamicSpheres,
                         hasRodRepulsion,
@@ -414,7 +413,7 @@ namespace Babinski.Physics.Solver
                 bool postMoved = false;
                 if (violationFlags.HasRepulsionViolation && hasRodRepulsion)
                 {
-                    postMoved |= ApplyRodRepulsionSplitImpulse(0.25f);
+                    postMoved |= ApplyRodRepulsionSplitImpulse(ref buffers, 0.25f);
                 }
 
                 if (violationFlags.HasDynamicSphereViolation && hasDynamicSpheres)
@@ -433,6 +432,7 @@ namespace Babinski.Physics.Solver
                 {
                     guardMoved = true;
                     violationFlags = CheckFinalViolationsEarlyOut(
+                        ref buffers,
                         hasBodySdf,
                         hasDynamicSpheres,
                         hasRodRepulsion,
@@ -453,6 +453,7 @@ namespace Babinski.Physics.Solver
                         }
 
                         violationFlags = CheckFinalViolationsEarlyOut(
+                            ref buffers,
                             hasBodySdf,
                             hasDynamicSpheres,
                             hasRodRepulsion,
@@ -469,6 +470,7 @@ namespace Babinski.Physics.Solver
             if (recordFinalViolations)
             {
                 LastFinalViolationsBuffer[0] = MeasureFinalViolations(
+                    ref buffers,
                     hasBodySdf,
                     hasDynamicSpheres,
                     hasRodRepulsion,
@@ -514,385 +516,6 @@ namespace Babinski.Physics.Solver
                 PrevRotation = TiePrevRotation,
                 CurrRotation = TieCurrRotation
             }.Evaluate(tau);
-        }
-
-        private void PopulateSpatialHash()
-        {
-            double cellSize = math.max((double)MinCellSize, 2.0 * (double)MaxCollisionRadius);
-            double invCellSize = 1.0 / cellSize;
-
-            for (int b = 0; b < PonytailState.SpatialHashBucketCount; b++)
-            {
-                SpatialHashHeads[b] = -1;
-            }
-
-            for (int r = 0; r < RodCount; r++)
-            {
-                for (int i = 0; i < NodesPerRod; i++)
-                {
-                    int nodeIdx = GetNodeIndex(r, i);
-                    int3 cell = (int3)math.floor((double3)Positions[nodeIdx] * invCellSize);
-                    SpatialHashCellCoords[nodeIdx] = cell;
-                    int bucket = HashCell(cell);
-                    SpatialHashNext[nodeIdx] = SpatialHashHeads[bucket];
-                    SpatialHashHeads[bucket] = nodeIdx;
-                }
-            }
-        }
-
-        private bool ProjectRodRepulsion(float relaxation)
-        {
-            if (RodCount < 2 || MaxCollisionRadius <= 0.0f)
-            {
-                return false;
-            }
-
-            PopulateSpatialHash();
-            for (int i = 0; i < TotalNodeCount; i++)
-            {
-                SpatialHashContactCounts[i] = 0;
-            }
-
-            bool anyOverlap = false;
-
-            // Pass 1: 各粒子の同時オーバーラップ多重度をカウント
-            for (int rodA = 0; rodA < RodCount - 1; rodA++)
-            {
-                for (int i = 0; i < NodesPerRod; i++)
-                {
-                    int idxA = GetNodeIndex(rodA, i);
-                    float wA = InvMasses[idxA];
-                    float rA = CollisionRadii[idxA];
-                    float3 xA = Positions[idxA];
-                    int3 baseCell = SpatialHashCellCoords[idxA];
-
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        for (int dy = -1; dy <= 1; dy++)
-                        {
-                            for (int dx = -1; dx <= 1; dx++)
-                            {
-                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
-                                int bucket = HashCell(neighborCell);
-                                int idxB = SpatialHashHeads[bucket];
-
-                                while (idxB >= 0)
-                                {
-                                    int nextB = SpatialHashNext[idxB];
-                                    int rodB = idxB / NodesPerRod;
-
-                                    if (rodB > rodA && math.all(SpatialHashCellCoords[idxB] == neighborCell))
-                                    {
-                                        double wSum = (double)wA + (double)InvMasses[idxB];
-                                        double minDist = (double)rA + (double)CollisionRadii[idxB];
-                                        if (wSum > 0.0 && minDist > 0.0)
-                                        {
-                                            double distSq = math.lengthsq((double3)Positions[idxB] - (double3)xA);
-                                            if (distSq < minDist * minDist)
-                                            {
-                                                SpatialHashContactCounts[idxA]++;
-                                                SpatialHashContactCounts[idxB]++;
-                                                anyOverlap = true;
-                                            }
-                                        }
-                                    }
-
-                                    idxB = nextB;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!anyOverlap)
-            {
-                return false;
-            }
-
-            float alphaTilde = (float)(math.max(0.0, (double)Config.RodRepulsionCompliance) / ((double)Dt * (double)Dt));
-            float muHair = (float)(math.max(0.0, (double)Config.HairFriction) * (double)Profile.EffectiveHairCohesionScale);
-            float baseRelax = math.clamp(relaxation, 0.05f, 1.0f);
-            bool anyMoved = false;
-
-            // Pass 2: 接触多重度で正規化したソフト反発と運動量保存クーロン摩擦を射影
-            for (int rodA = 0; rodA < RodCount - 1; rodA++)
-            {
-                for (int i = 0; i < NodesPerRod; i++)
-                {
-                    int idxA = GetNodeIndex(rodA, i);
-                    float wA = InvMasses[idxA];
-                    int countA = SpatialHashContactCounts[idxA];
-                    if (countA <= 0)
-                    {
-                        continue;
-                    }
-
-                    int3 baseCell = SpatialHashCellCoords[idxA];
-
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        for (int dy = -1; dy <= 1; dy++)
-                        {
-                            for (int dx = -1; dx <= 1; dx++)
-                            {
-                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
-                                int bucket = HashCell(neighborCell);
-                                int idxB = SpatialHashHeads[bucket];
-
-                                while (idxB >= 0)
-                                {
-                                    int nextB = SpatialHashNext[idxB];
-                                    int rodB = idxB / NodesPerRod;
-
-                                    if (rodB > rodA && math.all(SpatialHashCellCoords[idxB] == neighborCell))
-                                    {
-                                        int contactMult = math.max(1, math.max(countA, SpatialHashContactCounts[idxB]));
-                                        float effectiveRelax = baseRelax / contactMult;
-                                        if (ResolveRepulsionNodePair(idxA, idxB, rodA, rodB, wA, alphaTilde, muHair, effectiveRelax))
-                                        {
-                                            anyMoved = true;
-                                        }
-                                    }
-
-                                    idxB = nextB;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            return anyMoved;
-        }
-
-        private bool HasExcessiveOverlap(float maxAllowedOverlapRatio, int minLocalNodeIndex)
-        {
-            if (RodCount < 2 || MaxCollisionRadius <= 0.0f)
-            {
-                return false;
-            }
-
-            PopulateSpatialHash();
-            int startNode = math.clamp(minLocalNodeIndex, 1, NodesPerRod);
-
-            for (int rodA = 0; rodA < RodCount - 1; rodA++)
-            {
-                for (int i = startNode; i < NodesPerRod; i++)
-                {
-                    int idxA = GetNodeIndex(rodA, i);
-                    float wA = InvMasses[idxA];
-                    float rA = CollisionRadii[idxA];
-                    float3 xA = Positions[idxA];
-                    int3 baseCell = SpatialHashCellCoords[idxA];
-
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        for (int dy = -1; dy <= 1; dy++)
-                        {
-                            for (int dx = -1; dx <= 1; dx++)
-                            {
-                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
-                                int bucket = HashCell(neighborCell);
-                                int idxB = SpatialHashHeads[bucket];
-
-                                while (idxB >= 0)
-                                {
-                                    int nextB = SpatialHashNext[idxB];
-                                    int rodB = idxB / NodesPerRod;
-                                    int localB = idxB - rodB * NodesPerRod;
-
-                                    if (rodB > rodA &&
-                                        localB >= startNode &&
-                                        math.all(SpatialHashCellCoords[idxB] == neighborCell))
-                                    {
-                                        double wSum = (double)wA + (double)InvMasses[idxB];
-                                        double minDist = (double)rA + (double)CollisionRadii[idxB];
-                                        if (wSum > 0.0 && minDist > 0.0)
-                                        {
-                                            double distSq = math.lengthsq((double3)Positions[idxB] - (double3)xA);
-                                            if (distSq < minDist * minDist)
-                                            {
-                                                float ratio = (float)((minDist - math.sqrt(distSq)) / minDist);
-                                                if (!math.isfinite(ratio) || ratio > maxAllowedOverlapRatio)
-                                                {
-                                                    return true;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    idxB = nextB;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        private float ComputeMaxPairwiseOverlapRatio(int minLocalNodeIndex)
-        {
-            if (RodCount < 2 || MaxCollisionRadius <= 0.0f)
-            {
-                return 0.0f;
-            }
-
-            PopulateSpatialHash();
-            int startNode = math.clamp(minLocalNodeIndex, 1, NodesPerRod);
-            float maxRatio = 0.0f;
-
-            for (int rodA = 0; rodA < RodCount - 1; rodA++)
-            {
-                for (int i = startNode; i < NodesPerRod; i++)
-                {
-                    int idxA = GetNodeIndex(rodA, i);
-                    float wA = InvMasses[idxA];
-                    float rA = CollisionRadii[idxA];
-                    float3 xA = Positions[idxA];
-                    int3 baseCell = SpatialHashCellCoords[idxA];
-
-                    for (int dz = -1; dz <= 1; dz++)
-                    {
-                        for (int dy = -1; dy <= 1; dy++)
-                        {
-                            for (int dx = -1; dx <= 1; dx++)
-                            {
-                                int3 neighborCell = baseCell + new int3(dx, dy, dz);
-                                int bucket = HashCell(neighborCell);
-                                int idxB = SpatialHashHeads[bucket];
-
-                                while (idxB >= 0)
-                                {
-                                    int nextB = SpatialHashNext[idxB];
-                                    int rodB = idxB / NodesPerRod;
-                                    int localB = idxB - rodB * NodesPerRod;
-
-                                    if (rodB > rodA &&
-                                        localB >= startNode &&
-                                        math.all(SpatialHashCellCoords[idxB] == neighborCell))
-                                    {
-                                        double wSum = (double)wA + (double)InvMasses[idxB];
-                                        double minDist = (double)rA + (double)CollisionRadii[idxB];
-                                        if (wSum > 0.0 && minDist > 0.0)
-                                        {
-                                            double distSq = math.lengthsq((double3)Positions[idxB] - (double3)xA);
-                                            if (distSq < minDist * minDist)
-                                            {
-                                                float ratio = (float)((minDist - math.sqrt(distSq)) / minDist);
-                                                maxRatio = math.max(maxRatio, ratio);
-                                            }
-                                        }
-                                    }
-
-                                    idxB = nextB;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            return maxRatio;
-        }
-
-        private bool ResolveRepulsionNodePair(
-            int idxA,
-            int idxB,
-            int rodA,
-            int rodB,
-            float wA,
-            float alphaTilde,
-            float muHair,
-            float relaxation)
-        {
-            double wAD = wA;
-            double wB = InvMasses[idxB];
-            double wSum = wAD + wB;
-            if (wSum <= 0.0)
-            {
-                return false;
-            }
-
-            double minDist = (double)CollisionRadii[idxA] + (double)CollisionRadii[idxB];
-            if (minDist <= 0.0)
-            {
-                return false;
-            }
-
-            double3 xA = (double3)Positions[idxA];
-            double3 xB = (double3)Positions[idxB];
-            double3 delta = xB - xA;
-            double distSq = math.lengthsq(delta);
-
-            if (distSq >= minDist * minDist)
-            {
-                return false;
-            }
-
-            double dist;
-            double3 normal;
-            if (distSq > (double)DistanceEpsilon * (double)DistanceEpsilon)
-            {
-                dist = math.sqrt(distSq);
-                normal = delta / dist;
-            }
-            else
-            {
-                dist = 0.0;
-                double angle = rodA * 1.6180339 + rodB * 2.3999632;
-                double3 rawN = new double3(math.cos(angle), 0.1, math.sin(angle));
-                normal = rawN / math.length(rawN);
-            }
-
-            double penetration = minDist - dist;
-            double denom = wSum + (double)alphaTilde;
-            if (denom <= DenomEpsilon)
-            {
-                return false;
-            }
-
-            double dLambda = (penetration / denom) * (double)relaxation;
-            double3 pushA = -wAD * dLambda * normal;
-            double3 pushB = wB * dLambda * normal;
-
-            xA += pushA;
-            xB += pushB;
-
-            double muHairD = muHair;
-            if (muHairD > 0.0)
-            {
-                double deltaD = wSum * dLambda;
-                double3 dxA = xA - (double3)PrevPositions[idxA];
-                double3 dxB = xB - (double3)PrevPositions[idxB];
-                double3 dxRel = dxB - dxA;
-                double3 dxTang = dxRel - math.dot(dxRel, normal) * normal;
-                double dTang = math.length(dxTang);
-
-                if (dTang > TangentialEpsilon && deltaD > 0.0)
-                {
-                    double scale = math.min(1.0, (muHairD * deltaD) / dTang);
-                    double3 corrTang = dxTang * scale;
-                    double invWSum = 1.0 / wSum;
-
-                    xA += (wAD * invWSum) * corrTang;
-                    xB -= (wB * invWSum) * corrTang;
-                }
-            }
-
-            if (wAD > 0.0)
-            {
-                Positions[idxA] = (float3)xA;
-            }
-
-            if (wB > 0.0)
-            {
-                Positions[idxB] = (float3)xB;
-            }
-
-            return true;
         }
 
         private void ProjectStretchShearRootToTip(int rodIndex)
@@ -2472,6 +2095,7 @@ namespace Babinski.Physics.Solver
         }
 
         private FinalConstraintViolationFlags CheckFinalViolationsEarlyOut(
+            ref PonytailStateBuffers buffers,
             bool hasBodySdf,
             bool hasDynamicSpheres,
             bool hasRodRepulsion,
@@ -2482,7 +2106,7 @@ namespace Babinski.Physics.Solver
                 HasLengthViolation = HasLengthViolationEarlyOut(),
                 HasBodySdfViolation = hasBodySdf && HasBodySdfViolationEarlyOut(currTau),
                 HasDynamicSphereViolation = hasDynamicSpheres && HasDynamicSphereViolationEarlyOut(currTau),
-                HasRepulsionViolation = hasRodRepulsion && HasExcessiveOverlap(FinalRepulsionMaxOverlapRatio, 2)
+                HasRepulsionViolation = hasRodRepulsion && RodRepulsionConstraints.HasExcessiveOverlap(ref buffers, FinalRepulsionMaxOverlapRatio, 2)
             };
         }
 
@@ -2669,6 +2293,7 @@ namespace Babinski.Physics.Solver
         }
 
         private FinalConstraintViolationsNative MeasureFinalViolations(
+            ref PonytailStateBuffers buffers,
             bool hasBodySdf,
             bool hasDynamicSpheres,
             bool hasRodRepulsion,
@@ -2867,7 +2492,7 @@ namespace Babinski.Physics.Solver
             // 4. ロッド間反発重なり率（body/dynamic の有無や pass 番号に依存せず無条件実測）
             if (hasRodRepulsion)
             {
-                v.MaxRepulsionOverlapRatio = ComputeMaxPairwiseOverlapRatio(2);
+                v.MaxRepulsionOverlapRatio = RodRepulsionConstraints.ComputeMaxPairwiseOverlapRatio(ref buffers, 2);
                 bool hasRepulsionViolation =
                     !math.isfinite(v.MaxRepulsionOverlapRatio) ||
                     v.MaxRepulsionOverlapRatio > FinalRepulsionMaxOverlapRatio;
@@ -2914,14 +2539,14 @@ namespace Babinski.Physics.Solver
             return moved;
         }
 
-        private bool ApplyRodRepulsionSplitImpulse(float relaxation)
+        private bool ApplyRodRepulsionSplitImpulse(ref PonytailStateBuffers buffers, float relaxation)
         {
             for (int i = 0; i < TotalNodeCount; i++)
             {
                 Step45SplitImpulseBeforePositions[i] = Positions[i];
             }
 
-            bool moved = ProjectRodRepulsion(relaxation);
+            bool moved = RodRepulsionConstraints.Project(ref buffers, in Profile, in Config, Dt, relaxation);
             if (moved)
             {
                 for (int i = 0; i < TotalNodeCount; i++)
@@ -3641,15 +3266,6 @@ namespace Babinski.Physics.Solver
             }
 
             return maxPen;
-        }
-
-        private static int HashCell(int3 cell)
-        {
-            unchecked
-            {
-                int h = (cell.x * 73856093) ^ (cell.y * 19349663) ^ (cell.z * 83492791);
-                return h & HashMask;
-            }
         }
     }
 }
