@@ -2585,13 +2585,29 @@ namespace Babinski.Physics.Solver
                 return;
             }
 
-            for (int a = 0; a < writeIdx; a++)
+            int clampIters = writeIdx > 1 ? 4 : 1;
+            for (int iter = 0; iter < clampIters; iter++)
             {
-                double3 activeN = (double3)BodyContactSlots[baseIdx + a].Normal;
-                double inward = math.dot(totalRelease, activeN);
-                if (inward < 0.0)
+                bool clamped = false;
+                for (int a = 0; a < writeIdx; a++)
                 {
-                    totalRelease -= inward * activeN;
+                    double3 activeN = CosseratMath.NormalizeVec3D((double3)BodyContactSlots[baseIdx + a].Normal, double3.zero);
+                    if (math.lengthsq(activeN) <= 0.5)
+                    {
+                        continue;
+                    }
+
+                    double inward = math.dot(totalRelease, activeN);
+                    if (inward < 0.0)
+                    {
+                        totalRelease -= inward * activeN;
+                        clamped = true;
+                    }
+                }
+
+                if (!clamped)
+                {
+                    break;
                 }
             }
 
@@ -2618,35 +2634,41 @@ namespace Babinski.Physics.Solver
             if (writeIdx > 0)
             {
                 bool anyActiveReapplied = false;
-                for (int a = 0; a < writeIdx; a++)
+                int coneIters = writeIdx > 1 ? 4 : 1;
+                for (int iter = 0; iter < coneIters; iter++)
                 {
-                    BodyContactFrictionSlot activeSlot = BodyContactSlots[baseIdx + a];
-                    if (activeSlot.AccumulatedPushout <= 0.0f)
+                    double3 iterStart = (double3)xCandidate;
+                    for (int a = 0; a < writeIdx; a++)
                     {
-                        continue;
+                        BodyContactFrictionSlot activeSlot = BodyContactSlots[baseIdx + a];
+                        float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
+                        bool validNormal = math.all(math.isfinite(activeN)) && math.lengthsq(activeN) > 0.5f;
+
+                        float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
+                        xCandidate = BodySdfCollision.ApplyCoulombFrictionIncremental(
+                            xCandidate,
+                            PrevPositions[nodeIdx],
+                            activeSlot.BodyDisplacement,
+                            validNormal ? activeN : float3.zero,
+                            activeSlot.AccumulatedPushout,
+                            ref activeFriction,
+                            muStatic,
+                            muDynamic);
+
+                        if (validNormal)
+                        {
+                            activeSlot.Normal = activeN;
+                        }
+
+                        activeSlot.AccumulatedFrictionApplied = activeFriction;
+                        BodyContactSlots[baseIdx + a] = activeSlot;
+                        anyActiveReapplied = true;
                     }
 
-                    float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
-                    if (!math.all(math.isfinite(activeN)) || math.lengthsq(activeN) <= 0.5f)
+                    if (math.lengthsq((double3)xCandidate - iterStart) <= ReleaseEpsilonSq)
                     {
-                        continue;
+                        break;
                     }
-
-                    float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
-                    xCandidate = BodySdfCollision.ApplyCoulombFrictionIncremental(
-                        xCandidate,
-                        PrevPositions[nodeIdx],
-                        activeSlot.BodyDisplacement,
-                        activeN,
-                        activeSlot.AccumulatedPushout,
-                        ref activeFriction,
-                        muStatic,
-                        muDynamic);
-
-                    activeSlot.Normal = activeN;
-                    activeSlot.AccumulatedFrictionApplied = activeFriction;
-                    BodyContactSlots[baseIdx + a] = activeSlot;
-                    anyActiveReapplied = true;
                 }
 
                 if (anyActiveReapplied)

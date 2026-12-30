@@ -624,7 +624,9 @@ namespace Babinski.Physics.Collision
 
         /// <summary>
         /// sticky 再適用時のボディ表面変位を評価する（Burst 互換）。
-        /// 静止または純粋並進プリミティブでは剛体変位が位置非依存のためスロットのキャッシュ値を再利用し、
+        /// 接触スロットは毎サブステップ先頭の <c>ClearLagrangeMultipliers</c> で全消去されるため、
+        /// 同一サブステップ内の全反復で <c>[prevTau, currTau]</c> は不変であり、
+        /// 静止または純粋並進プリミティブではキャッシュ値（初期接触時の Smooth-Min 合成変位を含む）をそのまま厳密再利用できる。
         /// 回転プリミティブでは現在位置 <paramref name="queryPos"/> に対する剛体追従変位を倍精度で再評価して
         /// 摩擦適用後の位置移動による変位ドリフト誤差を防ぐ。
         /// </summary>
@@ -763,14 +765,31 @@ namespace Babinski.Physics.Collision
                 return;
             }
 
-            // 残存アクティブ接触面の内側へ再貫通しないよう内向き成分のみクランプして解放する
-            for (int a = 0; a < writeIdx; a++)
+            // 残存アクティブ接触面の内側へ再貫通しないよう正規化法線で内向き成分のみクランプして解放する
+            // （非直交の複数アクティブ接触残存時は有界反復で収束させ、1 パス順序依存を抑える）
+            int clampIters = writeIdx > 1 ? 4 : 1;
+            for (int iter = 0; iter < clampIters; iter++)
             {
-                double3 activeN = (double3)state.BodyContactSlots[baseIdx + a].Normal;
-                double inward = math.dot(totalRelease, activeN);
-                if (inward < 0.0)
+                bool clamped = false;
+                for (int a = 0; a < writeIdx; a++)
                 {
-                    totalRelease -= inward * activeN;
+                    double3 activeN = CosseratMath.NormalizeVec3D((double3)state.BodyContactSlots[baseIdx + a].Normal, double3.zero);
+                    if (math.lengthsq(activeN) <= 0.5)
+                    {
+                        continue;
+                    }
+
+                    double inward = math.dot(totalRelease, activeN);
+                    if (inward < 0.0)
+                    {
+                        totalRelease -= inward * activeN;
+                        clamped = true;
+                    }
+                }
+
+                if (!clamped)
+                {
+                    break;
                 }
             }
 
@@ -795,41 +814,48 @@ namespace Babinski.Physics.Collision
             }
 
             // 残存アクティブ接触の摩擦コーンを同パス内で即時再検証し、非アクティブ解放の接線成分によるスリップ漏れを防ぐ
+            // （退化押し出し／不正法線スロットもスキップせず ApplyCoulombFrictionIncremental 経由で全成分解放・ゼロクリアする）
             if (writeIdx > 0)
             {
                 bool anyActiveReapplied = false;
-                for (int a = 0; a < writeIdx; a++)
+                int coneIters = writeIdx > 1 ? 4 : 1;
+                for (int iter = 0; iter < coneIters; iter++)
                 {
-                    BodyContactFrictionSlot activeSlot = state.BodyContactSlots[baseIdx + a];
-                    if (activeSlot.AccumulatedPushout <= 0.0f)
+                    double3 iterStart = (double3)xCandidate;
+                    for (int a = 0; a < writeIdx; a++)
                     {
-                        continue;
+                        BodyContactFrictionSlot activeSlot = state.BodyContactSlots[baseIdx + a];
+                        float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
+                        bool validNormal = math.all(math.isfinite(activeN)) && math.lengthsq(activeN) > 0.5f;
+
+                        float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
+                        xCandidate = ApplyCoulombFrictionIncremental(
+                            xCandidate,
+                            state.PrevPositions[nodeIdx],
+                            activeSlot.BodyDisplacement,
+                            validNormal ? activeN : float3.zero,
+                            activeSlot.AccumulatedPushout,
+                            ref activeFriction,
+                            muStatic,
+                            muDynamic);
+
+                        if (validNormal)
+                        {
+                            activeSlot.Normal = activeN;
+                        }
+
+                        activeSlot.AccumulatedFrictionApplied = activeFriction;
+                        state.BodyContactSlots[baseIdx + a] = activeSlot;
+                        anyActiveReapplied = true;
                     }
 
-                    float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
-                    if (!math.all(math.isfinite(activeN)) || math.lengthsq(activeN) <= 0.5f)
+                    if (math.lengthsq((double3)xCandidate - iterStart) <= ReleaseEpsilonSq)
                     {
-                        continue;
+                        break;
                     }
-
-                    float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
-                    xCandidate = ApplyCoulombFrictionIncremental(
-                        xCandidate,
-                        state.PrevPositions[nodeIdx],
-                        activeSlot.BodyDisplacement,
-                        activeN,
-                        activeSlot.AccumulatedPushout,
-                        ref activeFriction,
-                        muStatic,
-                        muDynamic);
-
-                    activeSlot.Normal = activeN;
-                    activeSlot.AccumulatedFrictionApplied = activeFriction;
-                    state.BodyContactSlots[baseIdx + a] = activeSlot;
-                    anyActiveReapplied = true;
                 }
 
-                // 曲面 SDF 上での接線摩擦再適用に伴う微小貫通も最終ガードで確実に除去する
+                // 曲面 SDF 上での接線摩擦再適用・退化解放に伴う微小貫通も最終ガードで確実に除去する
                 if (anyActiveReapplied)
                 {
                     float dAfterReapply = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
