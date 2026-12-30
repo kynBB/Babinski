@@ -315,7 +315,7 @@ namespace Babinski.Physics.Tests
             bool observedAccelClamp = false;
             int nonBoundStopFrames = 0;
             float maxMeasuredFrameAngSpeed = 0.0f;
-            // 原点固定ではなく初期状態（state.AnglesDeg）起点で初期化し、非零初期状態でも初回フレームの差分を prevStateAngles と整合させる
+            // prevOutputAngles を原点固定ではなく初期状態（state.AnglesDeg）起点で初期化し、非零初期状態でも初回フレームの出力角度差分が正しく計算されるようにする
             float3 prevOutputAngles = state.AnglesDeg;
 
             // 1. +1000 deg / -1000 deg への極端なフルスイング反転（15フレーム保持）を与え、角加速度・角速度クランプ双方を発火させる
@@ -383,7 +383,7 @@ namespace Babinski.Physics.Tests
 
             // 仕様外のテストカバレッジ下限: 全 60 フレーム（60 Hz で 15 フレーム半周期 × 4 回）のうち
             // 角加速度クランプ検証は非境界停止フレーム（!WasAngularBoundVelocityZeroed）のみが対象となるため、
-            // 反転ピーク付近での短時間の境界接触余地（<10 フレーム）を残しつつ検証が空振りしない >= 50 フレーム（約 83%）を要求する。
+            // 反転ピーク付近での短時間の境界停止余地（最大 10 フレーム、<= 10 フレーム）を許容しつつ検証が空振りしない >= 50 フレーム（約 83.3% 以上）を要求する。
             Assert.GreaterOrEqual(nonBoundStopFrames, 50, "Majority of violent swing frames must be non-bound-stop frames subject to angular accel clamp.");
             Assert.IsTrue(observedAccelClamp, "Violent reversals must engage angular acceleration clamp.");
             Assert.IsTrue(observedSpeedClamp, "Sustained full-range violent swings must engage angular speed clamp.");
