@@ -47,8 +47,6 @@ namespace Babinski.Physics.Solver
         private const float MinCellSize = 0.01f;
         private const float DistanceEpsilon = 1.0e-7f;
         private const float TangentialEpsilon = 1.0e-9f;
-        private const float DegenerateSegLenSq = 1.0e-12f;
-        private const float MaxSinglePinnedLeverRatio = 4.0f;
         private const int HashMask = PonytailState.SpatialHashBucketCount - 1;
 
         // PR #57 Step 4 弾性サブ反復・三重対角直接法定数
@@ -251,7 +249,7 @@ namespace Babinski.Physics.Solver
 
             // Step 1: 前状態退避・ラグランジュ乗数＆累積接触履歴ゼロクリア・非アクティブ掴みピンのリセット
             PonytailStateBuffers.ClearLagrangeMultipliers(ref buffers);
-            PrepareGrabPinsForSubstep();
+            Stage2Constraints.PrepareGrabPinsForSubstep(ref buffers, in Stage2Input);
 
             for (int i = 0; i < TotalNodeCount; i++)
             {
@@ -287,7 +285,7 @@ namespace Babinski.Physics.Solver
 
             for (int iter = 0; iter < iterations; iter++)
             {
-                ProjectGrabPins(currTau);
+                Stage2Constraints.ProjectGrabPins(ref buffers, in Stage2Input, Dt, currTau);
                 ProjectRodRepulsion(repulsionRelaxation);
 
                 for (int elasticSub = 0; elasticSub < ElasticSubIterationsPerConstraintIteration; elasticSub++)
@@ -305,7 +303,7 @@ namespace Babinski.Physics.Solver
                     }
                 }
 
-                ProjectDynamicSpheres(prevTau, currTau);
+                Stage2Constraints.ProjectDynamicSpheres(ref buffers, in Stage2Input, prevTau, currTau);
                 ProjectBodySdf(prevTau, currTau);
             }
 
@@ -352,7 +350,7 @@ namespace Babinski.Physics.Solver
 
                 if ((anyMoved || violationFlags.HasDynamicSphereViolation) && hasDynamicSpheres)
                 {
-                    ProjectDynamicSpheres(prevTau, currTau);
+                    Stage2Constraints.ProjectDynamicSpheres(ref buffers, in Stage2Input, prevTau, currTau);
                     anyMoved = true;
                 }
 
@@ -421,7 +419,7 @@ namespace Babinski.Physics.Solver
 
                 if (violationFlags.HasDynamicSphereViolation && hasDynamicSpheres)
                 {
-                    ProjectDynamicSpheres(prevTau, currTau);
+                    Stage2Constraints.ProjectDynamicSpheres(ref buffers, in Stage2Input, prevTau, currTau);
                     postMoved = true;
                 }
 
@@ -516,125 +514,6 @@ namespace Babinski.Physics.Solver
                 PrevRotation = TiePrevRotation,
                 CurrRotation = TieCurrRotation
             }.Evaluate(tau);
-        }
-
-        private void PrepareGrabPinsForSubstep()
-        {
-            int count = math.clamp(Stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
-
-            for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
-            {
-                LambdaGrabPin[p] = 0.0f;
-
-                bool active = p < count && Stage2Input.GetGrabPinOrDefault(p).Active;
-                if (!active)
-                {
-                    GrabPinSlipped[p] = 0;
-                    GrabPinTensionsNewtons[p] = 0.0f;
-                }
-                else if (GrabPinSlipped[p] == 0)
-                {
-                    GrabPinTensionsNewtons[p] = 0.0f;
-                }
-            }
-        }
-
-        private void ProjectGrabPins(float currTau)
-        {
-            int count = math.clamp(Stage2Input.GrabPinCount, 0, Stage2Input.MaxGrabPins);
-            if (count <= 0)
-            {
-                return;
-            }
-
-            double dtSq = (double)Dt * (double)Dt;
-            double invDtSq = 1.0 / dtSq;
-
-            for (int p = 0; p < count; p++)
-            {
-                GrabPinInput pin = Stage2Input.GetGrabPinOrDefault(p);
-                if (!pin.Active)
-                {
-                    LambdaGrabPin[p] = 0.0f;
-                    GrabPinTensionsNewtons[p] = 0.0f;
-                    continue;
-                }
-
-                if (GrabPinSlipped[p] != 0)
-                {
-                    continue;
-                }
-
-                if (pin.RodIndex < 0 || pin.RodIndex >= RodCount ||
-                    pin.NodeIndex <= 0 || pin.NodeIndex >= NodesPerRod)
-                {
-                    LambdaGrabPin[p] = 0.0f;
-                    GrabPinTensionsNewtons[p] = 0.0f;
-                    continue;
-                }
-
-                int nodeIdx = GetNodeIndex(pin.RodIndex, pin.NodeIndex);
-                double w = InvMasses[nodeIdx];
-                if (w <= 0.0)
-                {
-                    LambdaGrabPin[p] = 0.0f;
-                    GrabPinTensionsNewtons[p] = 0.0f;
-                    continue;
-                }
-
-                float3 targetPos = pin.EvaluateTarget(currTau);
-                if (!math.all(math.isfinite(targetPos)))
-                {
-                    continue;
-                }
-
-                double3 x = (double3)Positions[nodeIdx];
-                double3 diff = x - (double3)targetPos;
-                double dist = math.length(diff);
-                if (!math.isfinite(dist))
-                {
-                    GrabPinTensionsNewtons[p] = 0.0f;
-                    continue;
-                }
-
-                if (dist <= DistanceEpsilon)
-                {
-                    GrabPinTensionsNewtons[p] = (float)(math.abs((double)LambdaGrabPin[p]) * invDtSq);
-                    continue;
-                }
-
-                double3 dir = diff / dist;
-                double alphaTilde = math.max(0.0, (double)pin.Compliance) * invDtSq;
-                double denom = w + alphaTilde;
-                if (denom <= DenomEpsilon)
-                {
-                    GrabPinTensionsNewtons[p] = (float)(math.abs((double)LambdaGrabPin[p]) * invDtSq);
-                    continue;
-                }
-
-                double lambda = LambdaGrabPin[p];
-                double dLambda = -(dist + alphaTilde * lambda) / denom;
-                double nextLambda = lambda + dLambda;
-                double tensionNewtons = math.abs(nextLambda) * invDtSq;
-
-                double maxTension = pin.MaxTensionNewtons;
-                if (maxTension > 0.0 && tensionNewtons > maxTension)
-                {
-                    GrabPinSlipped[p] = 1;
-
-                    double maxLambda = maxTension * dtSq;
-                    double clampedNextLambda = math.clamp(nextLambda, -maxLambda, maxLambda);
-                    double clampedDeltaLambda = clampedNextLambda - lambda;
-                    LambdaGrabPin[p] = (float)clampedNextLambda;
-                    GrabPinTensionsNewtons[p] = (float)(math.abs(clampedNextLambda) * invDtSq);
-                    Positions[nodeIdx] = (float3)(x + (w * clampedDeltaLambda) * dir);
-                    continue;
-                }
-
-                LambdaGrabPin[p] = (float)nextLambda;
-                GrabPinTensionsNewtons[p] = (float)tensionNewtons;
-                Positions[nodeIdx] = (float3)(x + (w * dLambda) * dir);
-            }
         }
 
         private void PopulateSpatialHash()
@@ -1911,172 +1790,6 @@ namespace Babinski.Physics.Solver
 
             double3 dThetaWorldD = wQ * CosseratMath.RotateVectorDouble(qTie, dLambdaLocD);
             Orientations[seg0] = CosseratMath.IntegrateWorldRotation(q0, (float3)dThetaWorldD);
-        }
-
-        private void ProjectDynamicSpheres(float prevTau, float currTau)
-        {
-            int count = math.clamp(Stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
-            if (count <= 0)
-            {
-                return;
-            }
-
-            for (int s = 0; s < count; s++)
-            {
-                DynamicSphereInput sphere = Stage2Input.GetDynamicSphereOrDefault(s);
-                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
-                {
-                    continue;
-                }
-
-                float3 prevCenter = sphere.EvaluateCenter(prevTau);
-                float3 currCenter = sphere.EvaluateCenter(currTau);
-                if (!math.all(math.isfinite(prevCenter)) || !math.all(math.isfinite(currCenter)))
-                {
-                    continue;
-                }
-
-                double3 prevCenterD = (double3)prevCenter;
-                double3 currCenterD = (double3)currCenter;
-                double3 deltaSphereD = currCenterD - prevCenterD;
-                float3 deltaSphere = (float3)deltaSphereD;
-
-                double muStaticD = math.max(0.0, (double)sphere.Friction);
-                double muDynamicD = muStaticD * (2.0 / 3.0);
-                float muStatic = (float)muStaticD;
-                float muDynamic = (float)muDynamicD;
-                double sphereRadiusD = sphere.Radius;
-
-                for (int r = 0; r < RodCount; r++)
-                {
-                    // 1. 線分最近点を用いた capsule-segment 射影
-                    for (int i = 0; i < SegmentsPerRod; i++)
-                    {
-                        int idxA = GetNodeIndex(r, i);
-                        int idxB = idxA + 1;
-                        double wA = InvMasses[idxA];
-                        double wB = InvMasses[idxB];
-                        if (wA + wB <= 0.0)
-                        {
-                            continue;
-                        }
-
-                        double3 xA = (double3)Positions[idxA];
-                        double3 xB = (double3)Positions[idxB];
-                        double3 seg = xB - xA;
-                        double segLenSq = math.lengthsq(seg);
-
-                        double t;
-                        if (segLenSq <= DegenerateSegLenSq)
-                        {
-                            t = wA <= 0.0 ? 1.0 : (wB <= 0.0 ? 0.0 : 0.5);
-                        }
-                        else
-                        {
-                            t = math.saturate(math.dot(currCenterD - xA, seg) / segLenSq);
-                        }
-
-                        double b0 = 1.0 - t;
-                        double b1 = t;
-                        double3 closest = b0 * xA + b1 * xB;
-                        double segRadius = b0 * (double)CollisionRadii[idxA] + b1 * (double)CollisionRadii[idxB];
-                        double minDist = sphereRadiusD + segRadius;
-
-                        double3 diff = closest - currCenterD;
-                        double distSq = math.lengthsq(diff);
-                        if (distSq >= minDist * minDist)
-                        {
-                            continue;
-                        }
-
-                        double wEff = wA * (b0 * b0) + wB * (b1 * b1);
-                        if (wEff <= 1.0e-12)
-                        {
-                            continue;
-                        }
-
-                        double dist = math.sqrt(distSq);
-                        double3 normalD = dist > DistanceEpsilon
-                            ? diff / dist
-                            : CosseratMath.NormalizeVec3D(deltaSphereD, new double3(0.0, 1.0, 0.0));
-                        float3 normal = (float3)normalD;
-                        double pen = minDist - dist;
-                        double invWEff = 1.0 / wEff;
-
-                        if (wA > 0.0 && b0 > 0.0)
-                        {
-                            double pushA = pen * (wA * b0 * invWEff);
-                            if (wB <= 0.0)
-                            {
-                                pushA = math.min(pushA, pen * MaxSinglePinnedLeverRatio);
-                            }
-
-                            Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
-                                (float3)(xA + normalD * pushA),
-                                PrevPositions[idxA],
-                                deltaSphere,
-                                normal,
-                                (float)pushA,
-                                muStatic,
-                                muDynamic);
-                        }
-
-                        if (wB > 0.0 && b1 > 0.0)
-                        {
-                            double pushB = pen * (wB * b1 * invWEff);
-                            if (wA <= 0.0)
-                            {
-                                pushB = math.min(pushB, pen * MaxSinglePinnedLeverRatio);
-                            }
-
-                            Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
-                                (float3)(xB + normalD * pushB),
-                                PrevPositions[idxB],
-                                deltaSphere,
-                                normal,
-                                (float)pushB,
-                                muStatic,
-                                muDynamic);
-                        }
-                    }
-
-                    // 2. 自由粒子の厳格押し出し＋相対クーロン摩擦
-                    for (int i = 1; i < NodesPerRod; i++)
-                    {
-                        int nodeIdx = GetNodeIndex(r, i);
-                        if (InvMasses[nodeIdx] <= 0.0f)
-                        {
-                            continue;
-                        }
-
-                        double3 x = (double3)Positions[nodeIdx];
-                        double minDist = sphereRadiusD + (double)CollisionRadii[nodeIdx];
-                        double3 diff = x - currCenterD;
-                        double distSq = math.lengthsq(diff);
-
-                        if (distSq >= minDist * minDist)
-                        {
-                            continue;
-                        }
-
-                        double dist = math.sqrt(distSq);
-                        double3 normalD = dist > DistanceEpsilon
-                            ? diff / dist
-                            : CosseratMath.NormalizeVec3D(deltaSphereD, new double3(0.0, 1.0, 0.0));
-
-                        double penetration = minDist - dist;
-                        float3 xPushed = (float3)(x + normalD * penetration);
-                        Positions[nodeIdx] = BodySdfCollision.ApplyCoulombFriction(
-                            xPushed,
-                            PrevPositions[nodeIdx],
-                            deltaSphere,
-                            (float3)normalD,
-                            (float)penetration,
-                            muStatic,
-                            muDynamic);
-                    }
-                }
-            }
         }
 
         private void ProjectBodySdf(float prevTau, float currTau)
