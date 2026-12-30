@@ -579,18 +579,18 @@ namespace Babinski.Physics.Tests
                 state.PrevPositions[n2] = state.Positions[n2];
 
                 // Pass 1: prim 0 のみ貫通（prim 1・2 は外側）
-                state.PrevPositions[n1] = new float3(0.008f, 0.0f, 0.0f);
-                state.Positions[n1] = new float3(0.008f, -0.006f, 0.0f);
+                state.PrevPositions[n1] = new float3(0.0001f, 0.0f, 0.0f);
+                state.Positions[n1] = new float3(0.004f, -0.004f, 0.0f);
                 BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
                 Assert.AreEqual(1, state.BodyContactSlotCounts[n1], "Pass 1 must create prim 0 slot.");
 
-                // Pass 2: prim 0 sticky 帯を維持しつつ prim 1 のみ貫通（非直交 2 スロット共存）
-                state.Positions[n1] = new float3(-0.00465f, 0.00005f, 0.0f);
+                // Pass 2: prim 1 押し出し後がコーナー (0.00008, 0.00008, 0) へ着地し prim 0 sticky 帯を維持（非直交 2 スロット共存）
+                state.Positions[n1] = new float3(-0.002518f, -0.00142f, 0.0f);
                 BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
                 Assert.AreEqual(2, state.BodyContactSlotCounts[n1], "Pass 2 must keep prim 0 and prim 1 coexisting.");
 
-                // Pass 3: prim 0・1 を sticky 帯に保ったまま prim 2（+Z 壁）へ貫通し非ゼロ X 摩擦を蓄積させる
-                state.Positions[n1] = new float3(0.00008f, 0.00008f, -0.002f);
+                // Pass 3: prim 0・1 を sticky 帯に保ったまま prim 2（+Z 壁）へ貫通し非ゼロ X 摩擦（-0.0005 m 級）を蓄積させる
+                state.Positions[n1] = new float3(-0.00040f, 0.00008f, -0.002f);
                 BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
                 Assert.AreEqual(3, state.BodyContactSlotCounts[n1], "Pass 3 must have 3 coexisting slots before prim 2 disappears.");
 
