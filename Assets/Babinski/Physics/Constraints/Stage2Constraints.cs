@@ -164,9 +164,13 @@ namespace Babinski.Physics.Constraints
         /// <summary>
         /// 動的インタラクション球（指・手のひら）との衝突押し出しおよび相対クーロン摩擦を射影する。
         /// 細い指球でもセグメント間をすり抜けないよう線分上の最近点による capsule-segment 射影＋自由粒子射影を実行する。
-        /// なお、片側固定端点（wA &lt;= 0 または wB &lt;= 0）に極めて近い接触点（可動端の重心重み &lt; 0.25）では、
-        /// てこ比 1/b の特異増大による数値発散を防ぐため押し出し量を maxSinglePinnedLeverRatio（4x）へ上限クランプする
-        /// （固定アンカー極近傍に限り、厳密押し出しより安定性を優先して微小な残留貫通を許容する例外仕様）。
+        /// なお、片側固定端点（wA &lt;= 0 または wB &lt;= 0）では固定アンカーを動かせないため、可動端の重心重みを b
+        /// （wA &lt;= 0 なら b1、wB &lt;= 0 なら b0）とすると、0 &lt; b &lt; 0.25（1 / maxSinglePinnedLeverRatio）かつ
+        /// wEff &gt; 1.0e-12 の領域で押し出し量を maxSinglePinnedLeverRatio * pen（4 * pen）へ上限クランプする。
+        /// このクランプ時の最近点 q の変位は 4 * b * pen に留まるため残留貫通は (1 - 4 * b) * pen となり、
+        /// b → 0+ では残留量は微小ではなく上限が pen へ漸近する。
+        /// さらに b = 0 特異点（および wEff = w_movable * b^2 &lt;= 1.0e-12）では射影自体を continue でスキップするため、
+        /// 両端とも変位せず残留貫通は pen（100%）そのままとなる（数値発散回避を厳密押し出しより優先する安定性例外仕様）。
         /// </summary>
         public static void ProjectDynamicSpheres(
             PonytailState state,
@@ -215,8 +219,10 @@ namespace Babinski.Physics.Constraints
                     //    最近点 q = b0 * xA + b1 * xB (b0 = 1 - t, b1 = t, t in [0, 1]) に対し、
                     //    XPBD の有効逆質量 wEff = wA * b0^2 + wB * b1^2 を用いて
                     //      pushA = pen * (wA * b0 / wEff), pushB = pen * (wB * b1 / wEff)
-                    //    を配分する（両端可動または固定端から離れた点では q が厳密に pen だけ動く；
-                    //    片側 pinned かつ可動端重み < 0.25 の極近傍のみ特異発散防止のため 4x 上限クランプを適用する例外あり）。
+                    //    を配分する（両端可動または片側 pinned で可動端重み b >= 0.25 なら q が厳密に pen だけ動く）。
+                    //    例外: 片側 pinned で 0 < b < 0.25 かつ wEff > 1.0e-12 の場合は 4 * pen クランプにより
+                    //    残留貫通は (1 - 4 * b) * pen（b -> 0+ で上限 pen に漸近）。b = 0 特異点および
+                    //    wEff <= 1.0e-12 では continue でスキップするため残留貫通は pen（100%）となる。
                     for (int i = 0; i < state.SegmentsPerRod; i++)
                     {
                         int idxA = state.GetNodeIndex(r, i);

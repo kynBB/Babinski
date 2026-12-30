@@ -334,6 +334,12 @@ namespace Babinski.Physics.Character
             float h1Floor = math.min(h1Max, 0.004f);
             float h1Normal = math.min(h1Max, endClearance * 0.85f);
 
+            // 零長契約: h1Floor <= 1e-5f（約 10 µm。Sanitized() により tieEntryTangentScaleMeters >= 0.005 m
+            // が保証されるため、実際には chordLen <= 2.5e-5 m ≈ 25 µm で b0 と tieEntryPos がほぼ一致する
+            // 極小スケール条件）では tieEntryPos をそのまま返して意図的に b2 = b3 とする。
+            // この場合 3 次ベジェ終端接線 B'(1) = 3 * (b3 - b2) は零化し得るが、25 µm 未満での数値ノイズ・
+            // オーバーシュートを避けることを優先する。なお終端節点（k == nodesPerCurve - 1）のマテリアルフレームは
+            // 明示的に tangent = tieForward を使うため姿勢フレーム自体は退化しない。
             if (h1Floor <= 1e-5f)
             {
                 return tieEntryPos;

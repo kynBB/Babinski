@@ -315,7 +315,8 @@ namespace Babinski.Physics.Tests
             bool observedAccelClamp = false;
             int nonBoundStopFrames = 0;
             float maxMeasuredFrameAngSpeed = 0.0f;
-            float3 prevOutputAngles = float3.zero;
+            // 原点固定ではなく初期状態（state.AnglesDeg）起点で初期化し、非零初期状態でも初回フレームの差分を prevStateAngles と整合させる
+            float3 prevOutputAngles = state.AnglesDeg;
 
             // 1. +1000 deg / -1000 deg への極端なフルスイング反転（15フレーム保持）を与え、角加速度・角速度クランプ双方を発火させる
             for (int f = 0; f < 60; f++)
@@ -380,9 +381,15 @@ namespace Babinski.Physics.Tests
                 observedAccelClamp |= output.WasAngularAccelClamped;
             }
 
+            // 仕様外のテストカバレッジ下限: 全 60 フレーム（60 Hz で 15 フレーム半周期 × 4 回）のうち
+            // 角加速度クランプ検証は非境界停止フレーム（!WasAngularBoundVelocityZeroed）のみが対象となるため、
+            // 反転ピーク付近での短時間の境界接触余地（<10 フレーム）を残しつつ検証が空振りしない >= 50 フレーム（約 83%）を要求する。
             Assert.GreaterOrEqual(nonBoundStopFrames, 50, "Majority of violent swing frames must be non-bound-stop frames subject to angular accel clamp.");
             Assert.IsTrue(observedAccelClamp, "Violent reversals must engage angular acceleration clamp.");
             Assert.IsTrue(observedSpeedClamp, "Sustained full-range violent swings must engage angular speed clamp.");
+            // 仕様外のテスト活性（非静止）下限: Default 設定（MaxAngularSpeed=540 deg/s, MaxAngularAccel=4500 deg/s^2）では
+            // 静止から上限速度到達まで 540/4500 = 0.12 s（約 7.2 フレーム）であり、15 フレーム半周期内で十分到達するため
+            // 上限の 50%（270 deg/s）を要求して、動かず上限クランプだけ空振り PASS する退化実装を排除する。
             Assert.Greater(
                 maxMeasuredFrameAngSpeed,
                 cfg.MaxAngularSpeedDegPerSec * 0.5f,
@@ -438,6 +445,11 @@ namespace Babinski.Physics.Tests
             // LastAngularAccelDegPerSecSq / AngularAccelDegPerSecSq が並進側と対称に
             // クランプ後の実速度変化 (nextVel - prevVel) / subDt と厳密一致することを検証する。
             HeadDragConfig cfg = HeadDragConfig.Default;
+            // 仕様／HeadDragConfig 由来の設定値ではなく、HeadDragSolver.MaxInternalStepSeconds（1/240 s）に合わせて
+            // subSteps == 1（subDt == singleSubstepDt）で実行させるための固定刻み幅。
+            // 複数サブステップに分かれると後続の境界保持サブステップで LastAngularAccelDegPerSecSq / LastLinearAccelMetersPerSecSq が
+            // 0 で上書きされるため単一サブステップを保証している。なお後続アサートの絶対許容（角 1e-2f / 並進 1e-3f）は
+            // この 1/240 s 刻みでの出力スケール（約 28,800 deg/s^2 / 約 120 m/s^2）に対する float32 丸めマージン。
             const float singleSubstepDt = 1.0f / 240.0f;
 
             HeadDragState state = HeadDragState.Zero;
