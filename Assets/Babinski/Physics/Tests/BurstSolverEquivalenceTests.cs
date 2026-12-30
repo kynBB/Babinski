@@ -2,6 +2,7 @@ using System;
 using Babinski.Physics.Character;
 using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
+using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
 using Babinski.Physics.Interaction;
@@ -319,6 +320,218 @@ namespace Babinski.Physics.Tests
             burstSolver.State.TwistCompliances[0] = float.NegativeInfinity;
             Assert.Throws<ArgumentException>(() =>
                 burstSolver.StepSubsteps(1, freePivotConfig.FixedSubstepDt, stationary, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+        }
+
+        [Test]
+        public void BurstJob_RootOrientationComplianceSanitizeAndDirectRejectionContract_MatchManaged()
+        {
+            // Issue #67 / PR #37 §7 旧 m-6 回帰:
+            // 1. SolverConfig.Sanitized() 経由の公開エントリでは NaN / -Infinity が既定値化され、
+            //    負の有限値は MinRootOrientationCompliance へクランプ、+Infinity は自由ヒンジとして保持される。
+            // 2. Sanitized() をバイパスする直接呼び出し層（Managed SolveBendTwistAndRootTridiagonal /
+            //    Burst 事前検証 ValidateCompliancesForBurstJob）では NaN / -Infinity を ArgumentException で拒否する。
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 8;
+
+            TieFrame prevTie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            TieFrame currTie = new TieFrame(new float3(0.02f, 1.5f, -0.01f), quaternion.RotateX(math.radians(25.0f)));
+            TieFramePair tiePair = new TieFramePair(prevTie, currTie);
+            float dt = SolverConfig.Default.FixedSubstepDt;
+
+            float[] badCompliances = { float.NaN, float.NegativeInfinity };
+            using var defaultRefSolver = new PonytailSolver(profile, SolverConfig.Default, prevTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            defaultRefSolver.StepSubsteps(16, dt, tiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+
+            foreach (float badValue in badCompliances)
+            {
+                SolverConfig badConfig = SolverConfig.Default;
+                badConfig.RootOrientationCompliance = badValue;
+
+                using var managedSolver = new PonytailSolver(profile, badConfig, prevTie, Allocator.Persistent, SolverExecutionMode.Managed);
+                using var burstSolver = new PonytailSolver(profile, badConfig, prevTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
+
+                Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, managedSolver.Config.RootOrientationCompliance);
+                Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, burstSolver.Config.RootOrientationCompliance);
+
+                Assert.DoesNotThrow(() => managedSolver.StepSubsteps(16, dt, tiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                Assert.DoesNotThrow(() => burstSolver.StepSubsteps(16, dt, tiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                AssertStatesEquivalent(managedSolver, burstSolver, $"SanitizedRootCompliance_{badValue}");
+                AssertStatesEquivalent(defaultRefSolver, burstSolver, $"SanitizedRootComplianceMatchesDefault_{badValue}");
+
+                // UpdateConfig 経由でも同様に既定値化され等価実行できること
+                managedSolver.UpdateConfig(badConfig);
+                burstSolver.UpdateConfig(badConfig);
+                Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, managedSolver.Config.RootOrientationCompliance);
+                Assert.AreEqual(SolverConfig.Default.RootOrientationCompliance, burstSolver.Config.RootOrientationCompliance);
+                Assert.DoesNotThrow(() => managedSolver.StepSubsteps(4, dt, tiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                Assert.DoesNotThrow(() => burstSolver.StepSubsteps(4, dt, tiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                AssertStatesEquivalent(managedSolver, burstSolver, $"UpdateConfigSanitizedRootCompliance_{badValue}");
+            }
+
+            // 負の有限値は MinRootOrientationCompliance へクランプ、+Infinity は保持される
+            SolverConfig negFiniteConfig = SolverConfig.Default;
+            negFiniteConfig.RootOrientationCompliance = -1.0f;
+            using (var managedNeg = new PonytailSolver(profile, negFiniteConfig, prevTie, Allocator.Persistent, SolverExecutionMode.Managed))
+            using (var burstNeg = new PonytailSolver(profile, negFiniteConfig, prevTie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+            {
+                Assert.AreEqual(SolverConfig.MinRootOrientationCompliance, managedNeg.Config.RootOrientationCompliance);
+                Assert.AreEqual(SolverConfig.MinRootOrientationCompliance, burstNeg.Config.RootOrientationCompliance);
+            }
+
+            SolverConfig posInfConfig = SolverConfig.Default;
+            posInfConfig.RootOrientationCompliance = float.PositiveInfinity;
+            using (var managedInf = new PonytailSolver(profile, posInfConfig, prevTie, Allocator.Persistent, SolverExecutionMode.Managed))
+            using (var burstInf = new PonytailSolver(profile, posInfConfig, prevTie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+            {
+                Assert.IsTrue(float.IsPositiveInfinity(managedInf.Config.RootOrientationCompliance));
+                Assert.IsTrue(float.IsPositiveInfinity(burstInf.Config.RootOrientationCompliance));
+            }
+
+            // Sanitized() バイパス時の直接拒否契約（Managed / Burst 事前検証とも NaN / -Infinity を ArgumentException で拒否）
+            using var directState = new PonytailState(profile, Allocator.Temp);
+            directState.ResetPose(prevTie);
+            foreach (float badValue in badCompliances)
+            {
+                Assert.Throws<ArgumentException>(() =>
+                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(directState, 0, currTie.Rotation, prevTie.Rotation, badValue, 0.0f, dt));
+                Assert.Throws<ArgumentException>(() =>
+                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(directState, 0, currTie.Rotation, prevTie.Rotation, badValue, 0.0f, 0.0f));
+                Assert.Throws<ArgumentException>(() =>
+                    PonytailSolver.ValidateCompliancesForBurstJob(directState, badValue));
+            }
+
+            Assert.DoesNotThrow(() => PonytailSolver.ValidateCompliancesForBurstJob(directState, SolverConfig.Default.RootOrientationCompliance));
+            Assert.DoesNotThrow(() => PonytailSolver.ValidateCompliancesForBurstJob(directState, float.PositiveInfinity));
+        }
+
+        [Test]
+        public void BurstJob_CustomAndShortRodRootOffsets_BoundaryAndActualRootPlacement_MatchManaged()
+        {
+            // Issue #67 / PR #37 §7 旧 m-8 補強:
+            // - 短い RodRootOffsets（Length=0 / Length=2 < RodCount=4）は Managed / BurstJob 双方で ArgumentException を送出
+            // - カスタム RodRootOffsets が Managed / BurstJob 双方の根元位置へ実反映され、既定配置と有意に異なること
+            // - 長すぎる RodRootOffsets（Length=6 > RodCount=4）は先頭 RodCount 要素のみ採用し末尾センチネルを無視すること
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 4;
+            profile.SegmentsPerRod = 8;
+
+            SolverConfig config = SolverConfig.Default;
+            TieFrame prevTie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            TieFrame currTie = new TieFrame(new float3(0.05f, 1.52f, -0.03f), quaternion.RotateY(math.radians(30.0f)));
+            const float frameDt = 1.0f / 60.0f;
+            float dt = config.FixedSubstepDt;
+
+            using var managedSolver = new PonytailSolver(profile, config, prevTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            using var burstSolver = new PonytailSolver(profile, config, prevTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
+            using var defaultSolver = new PonytailSolver(profile, config, prevTie, Allocator.Persistent, SolverExecutionMode.Managed);
+
+            // 1. 短い RodRootOffsets 境界（Length = 0 および Length = 2 < RodCount）
+            int[] shortLengths = { 0, 2 };
+            foreach (int shortLen in shortLengths)
+            {
+                var shortOffsets = new NativeArray<float3>(shortLen, Allocator.Temp);
+                try
+                {
+                    TieFramePair shortPair = new TieFramePair(prevTie, currTie, shortOffsets);
+                    Assert.Throws<ArgumentException>(() => managedSolver.Reset(prevTie, shortOffsets));
+                    Assert.Throws<ArgumentException>(() => burstSolver.Reset(prevTie, shortOffsets));
+                    Assert.Throws<ArgumentException>(() => managedSolver.StepFrame(frameDt, shortPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                    Assert.Throws<ArgumentException>(() => burstSolver.StepFrame(frameDt, shortPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                    Assert.Throws<ArgumentException>(() => managedSolver.StepSubsteps(1, dt, shortPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                    Assert.Throws<ArgumentException>(() => burstSolver.StepSubsteps(1, dt, shortPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                    Assert.Throws<ArgumentException>(() => burstSolver.CreateSubstepBurstJob(1, dt, shortPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                }
+                finally
+                {
+                    if (shortOffsets.IsCreated)
+                    {
+                        shortOffsets.Dispose();
+                    }
+                }
+            }
+
+            // 2. カスタム RodRootOffsets の実反映と等価性（既定配置から >= 0.03 m 変位）
+            var customOffsets = new NativeArray<float3>(profile.RodCount, Allocator.Temp);
+            try
+            {
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    customOffsets[r] = managedSolver.State.DefaultRodRootOffsets[r] + new float3(0.03f, -0.02f * (r % 2 == 0 ? 1.0f : -1.0f), 0.01f * r);
+                }
+
+                managedSolver.Reset(prevTie, customOffsets);
+                burstSolver.Reset(prevTie, customOffsets);
+                defaultSolver.Reset(prevTie);
+
+                TieFramePair customPair = new TieFramePair(prevTie, currTie, customOffsets);
+                TieFramePair defaultPair = new TieFramePair(prevTie, currTie);
+
+                for (int f = 0; f < 10; f++)
+                {
+                    managedSolver.StepFrame(frameDt, customPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                    burstSolver.StepFrame(frameDt, customPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                    defaultSolver.StepFrame(frameDt, defaultPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                }
+
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    int n0 = managedSolver.State.GetNodeIndex(r, 0);
+                    float3 expectedRoot = currTie.TransformPoint(customOffsets[r]);
+                    float3 defaultRoot = currTie.TransformPoint(managedSolver.State.DefaultRodRootOffsets[r]);
+
+                    Assert.Greater(math.distance(expectedRoot, defaultRoot), 0.02f, $"Rod {r} custom offset must meaningfully differ from default.");
+                    Assert.LessOrEqual(math.distance(managedSolver.State.Positions[n0], expectedRoot), 1.0e-6f, $"Rod {r} Managed root did not reflect custom offset.");
+                    Assert.LessOrEqual(math.distance(burstSolver.State.Positions[n0], expectedRoot), 1.0e-6f, $"Rod {r} BurstJob root did not reflect custom offset.");
+                    Assert.Greater(math.distance(burstSolver.State.Positions[n0], defaultSolver.State.Positions[n0]), 0.02f, $"Rod {r} BurstJob root must differ from default-offset run.");
+                }
+
+                AssertStatesEquivalent(managedSolver, burstSolver, "CustomRodRootOffsetsActualReflection");
+            }
+            finally
+            {
+                if (customOffsets.IsCreated)
+                {
+                    customOffsets.Dispose();
+                }
+            }
+
+            // 3. 余長 RodRootOffsets（Length = 6 > RodCount = 4、末尾センチネル無視）
+            var longOffsets = new NativeArray<float3>(profile.RodCount + 2, Allocator.Temp);
+            try
+            {
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    longOffsets[r] = managedSolver.State.DefaultRodRootOffsets[r] + new float3(-0.025f, 0.015f, 0.005f * r);
+                }
+
+                longOffsets[profile.RodCount] = new float3(100.0f, 100.0f, 100.0f);
+                longOffsets[profile.RodCount + 1] = new float3(-100.0f, -100.0f, -100.0f);
+
+                managedSolver.Reset(prevTie, longOffsets);
+                burstSolver.Reset(prevTie, longOffsets);
+                TieFramePair longPair = new TieFramePair(prevTie, currTie, longOffsets);
+
+                Assert.DoesNotThrow(() => managedSolver.StepSubsteps(4, dt, longPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+                Assert.DoesNotThrow(() => burstSolver.StepSubsteps(4, dt, longPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+
+                for (int r = 0; r < profile.RodCount; r++)
+                {
+                    int n0 = managedSolver.State.GetNodeIndex(r, 0);
+                    float3 expectedRoot = currTie.TransformPoint(longOffsets[r]);
+                    Assert.LessOrEqual(math.distance(managedSolver.State.Positions[n0], expectedRoot), 1.0e-6f);
+                    Assert.LessOrEqual(math.distance(burstSolver.State.Positions[n0], expectedRoot), 1.0e-6f);
+                }
+
+                AssertStatesEquivalent(managedSolver, burstSolver, "OverLengthRodRootOffsetsIgnoredSentinels");
+            }
+            finally
+            {
+                if (longOffsets.IsCreated)
+                {
+                    longOffsets.Dispose();
+                }
+            }
         }
 
         private static void AssertStatesEquivalent(PonytailSolver expectedManaged, PonytailSolver actualBurst, string scenario)

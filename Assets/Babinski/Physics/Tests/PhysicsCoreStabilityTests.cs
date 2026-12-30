@@ -1845,17 +1845,23 @@ namespace Babinski.Physics.Tests
 
         private static float ComputeIndependentMaxDynamicSpherePen(PonytailState state, in Stage2Input stage2Input)
         {
-            float maxPen = 0.0f;
+            double maxPen = 0.0;
             int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
             for (int s = 0; s < count; s++)
             {
                 DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
-                if (!sphere.Active || sphere.Radius <= 0.0f)
+                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
                 {
                     continue;
                 }
 
-                float3 center = sphere.EvaluateCenter(1.0f);
+                double3 centerD = (double3)sphere.EvaluateCenter(1.0f);
+                if (!math.all(math.isfinite(centerD)))
+                {
+                    continue;
+                }
+
+                double sphereRadiusD = sphere.Radius;
                 for (int r = 0; r < state.RodCount; r++)
                 {
                     for (int i = 1; i < state.NodesPerRod; i++)
@@ -1866,34 +1872,48 @@ namespace Babinski.Physics.Tests
                             continue;
                         }
 
-                        float dist = math.distance(state.Positions[idx], center);
-                        maxPen = math.max(maxPen, (sphere.Radius + state.CollisionRadii[idx]) - dist);
+                        double dist = math.length((double3)state.Positions[idx] - centerD);
+                        if (!math.isfinite(dist))
+                        {
+                            return float.PositiveInfinity;
+                        }
+
+                        maxPen = math.max(maxPen, (sphereRadiusD + (double)state.CollisionRadii[idx]) - dist);
                     }
 
                     for (int i = 0; i < state.SegmentsPerRod; i++)
                     {
                         int idxA = state.GetNodeIndex(r, i);
                         int idxB = idxA + 1;
-                        if (state.InvMasses[idxA] <= 0.0f || state.InvMasses[idxB] <= 0.0f)
+                        double wA = state.InvMasses[idxA];
+                        double wB = state.InvMasses[idxB];
+                        if (wA + wB <= 0.0)
                         {
                             continue;
                         }
 
-                        float3 xA = state.Positions[idxA];
-                        float3 xB = state.Positions[idxB];
-                        float3 seg = xB - xA;
-                        float segLenSq = math.lengthsq(seg);
-                        float t = segLenSq > 1.0e-12f ? math.saturate(math.dot(center - xA, seg) / segLenSq) : 0.5f;
-                        float b0 = 1.0f - t;
-                        float3 closest = b0 * xA + t * xB;
-                        float segRadius = b0 * state.CollisionRadii[idxA] + t * state.CollisionRadii[idxB];
-                        float dist = math.distance(closest, center);
-                        maxPen = math.max(maxPen, (sphere.Radius + segRadius) - dist);
+                        double3 xA = (double3)state.Positions[idxA];
+                        double3 xB = (double3)state.Positions[idxB];
+                        double3 seg = xB - xA;
+                        double segLenSq = math.lengthsq(seg);
+                        double t = segLenSq > 1.0e-12
+                            ? math.saturate(math.dot(centerD - xA, seg) / segLenSq)
+                            : (wA <= 0.0 ? 1.0 : (wB <= 0.0 ? 0.0 : 0.5));
+                        double b0 = 1.0 - t;
+                        double3 closest = b0 * xA + t * xB;
+                        double segRadius = b0 * (double)state.CollisionRadii[idxA] + t * (double)state.CollisionRadii[idxB];
+                        double dist = math.length(closest - centerD);
+                        if (!math.isfinite(dist))
+                        {
+                            return float.PositiveInfinity;
+                        }
+
+                        maxPen = math.max(maxPen, (sphereRadiusD + segRadius) - dist);
                     }
                 }
             }
 
-            return maxPen;
+            return (float)maxPen;
         }
 
         private static float ComputeTotalPairwiseOverlap(PonytailState state)
@@ -1918,6 +1938,440 @@ namespace Babinski.Physics.Tests
             }
 
             return totalOverlap;
+        }
+
+        [Test]
+        public void MeasureFinalViolations_DynamicSphereSinglePinnedSegment0_MatchesIndependentInManagedAndBurst()
+        {
+            // Issue #67 / PR #51 §7 Minor 回帰:
+            // 片側固定区間（seg 0: wA == 0, wB > 0）にのみ動的球が接触する場合でも、
+            // MeasureFinalViolations（Managed / BurstJob）が Stage2Constraints.ProjectDynamicSpheres と同一スコープ（wA + wB > 0）で計測すること。
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 1;
+            profile.SegmentsPerRod = 4;
+            profile.LengthMeters = 0.20f; // l = 0.05 m
+            profile.RootRadiusMeters = 0.005f;
+            profile.MidRadiusMeters = 0.005f;
+            profile.TipRadiusMeters = 0.005f;
+
+            SolverConfig config = SolverConfig.Default;
+            float dt = config.FixedSubstepDt;
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            TieFramePair stationary = TieFramePair.Stationary(tie);
+
+            // Sub-case A: 解消可能な seg 0 中央付近接触（全自由節点は球外）
+            float3 centerA = new float3(0.008f, 1.5f, 0.025f);
+            float radiusA = 0.012f;
+            Stage2Input stage2A = Stage2Input.Empty;
+            stage2A.SetDynamicSphere(0, new DynamicSphereInput
+            {
+                PrevCenter = centerA,
+                CurrCenter = centerA,
+                Radius = radiusA,
+                Friction = 0.0f,
+                Active = true
+            });
+
+            using (var managedA = new PonytailSolver(profile, config, tie, Allocator.Persistent, SolverExecutionMode.Managed))
+            using (var burstA = new PonytailSolver(profile, config, tie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+            {
+                for (int i = 1; i < managedA.State.NodesPerRod; i++)
+                {
+                    float minDist = radiusA + managedA.State.CollisionRadii[i];
+                    Assert.Greater(math.distance(managedA.State.Positions[i], centerA), minDist, $"Sub-case A pre-step node {i} must be outside dynamic sphere.");
+                }
+
+                float prePenA = ComputeIndependentMaxDynamicSpherePen(managedA.State, stage2A);
+                Assert.Greater(prePenA, 5.0e-3f, "Sub-case A must start with real seg 0 dynamic sphere penetration.");
+
+                managedA.StepSubsteps(2, dt, stationary, BodySdfRigPair.Empty, WindField.Calm, stage2A);
+                burstA.StepSubsteps(2, dt, stationary, BodySdfRigPair.Empty, WindField.Calm, stage2A);
+
+                Assert.IsTrue(managedA.LastFinalViolations.AllSatisfied, "Sub-case A Managed must satisfy all final constraints.");
+                Assert.IsTrue(burstA.LastFinalViolations.AllSatisfied, "Sub-case A BurstJob must satisfy all final constraints.");
+                Assert.AreEqual(
+                    ComputeIndependentMaxDynamicSpherePen(managedA.State, stage2A),
+                    managedA.LastFinalViolations.MaxDynamicSpherePenetration,
+                    1.0e-5f);
+                Assert.AreEqual(
+                    ComputeIndependentMaxDynamicSpherePen(burstA.State, stage2A),
+                    burstA.LastFinalViolations.MaxDynamicSpherePenetration,
+                    1.0e-5f);
+                Assert.AreEqual(
+                    managedA.LastFinalViolations.MaxDynamicSpherePenetration,
+                    burstA.LastFinalViolations.MaxDynamicSpherePenetration,
+                    1.0e-5f);
+            }
+
+            // Sub-case B: 解消不能な固定根元近傍 seg 0 接触（全自由節点は球外のまま貫通が残留）
+            float3 centerB = new float3(0.0f, 1.5f, 0.002f);
+            float radiusB = 0.015f;
+            Stage2Input stage2B = Stage2Input.Empty;
+            stage2B.SetDynamicSphere(0, new DynamicSphereInput
+            {
+                PrevCenter = centerB,
+                CurrCenter = centerB,
+                Radius = radiusB,
+                Friction = 0.0f,
+                Active = true
+            });
+
+            using (var managedB = new PonytailSolver(profile, config, tie, Allocator.Persistent, SolverExecutionMode.Managed))
+            using (var burstB = new PonytailSolver(profile, config, tie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+            {
+                managedB.StepSubsteps(1, dt, stationary, BodySdfRigPair.Empty, WindField.Calm, stage2B);
+                burstB.StepSubsteps(1, dt, stationary, BodySdfRigPair.Empty, WindField.Calm, stage2B);
+
+                for (int i = 1; i < managedB.State.NodesPerRod; i++)
+                {
+                    float minDist = radiusB + managedB.State.CollisionRadii[i];
+                    Assert.Greater(math.distance(managedB.State.Positions[i], centerB), minDist, $"Sub-case B Managed free node {i} must stay outside dynamic sphere.");
+                    Assert.Greater(math.distance(burstB.State.Positions[i], centerB), minDist, $"Sub-case B BurstJob free node {i} must stay outside dynamic sphere.");
+                }
+
+                float directPenM = ComputeIndependentMaxDynamicSpherePen(managedB.State, stage2B);
+                float directPenB = ComputeIndependentMaxDynamicSpherePen(burstB.State, stage2B);
+
+                Assert.IsFalse(managedB.LastFinalViolations.AllSatisfied, "Sub-case B Managed must detect unresolvable seg 0 dynamic sphere penetration.");
+                Assert.IsTrue(managedB.LastFinalViolations.HasDynamicSphereViolation);
+                Assert.Greater(managedB.LastFinalViolations.MaxDynamicSpherePenetration, 0.015f);
+                Assert.AreEqual(directPenM, managedB.LastFinalViolations.MaxDynamicSpherePenetration, 1.0e-5f);
+
+                Assert.IsFalse(burstB.LastFinalViolations.AllSatisfied, "Sub-case B BurstJob must detect unresolvable seg 0 dynamic sphere penetration.");
+                Assert.IsTrue(burstB.LastFinalViolations.HasDynamicSphereViolation);
+                Assert.Greater(burstB.LastFinalViolations.MaxDynamicSpherePenetration, 0.015f);
+                Assert.AreEqual(directPenB, burstB.LastFinalViolations.MaxDynamicSpherePenetration, 1.0e-5f);
+
+                Assert.AreEqual(
+                    managedB.LastFinalViolations.MaxDynamicSpherePenetration,
+                    burstB.LastFinalViolations.MaxDynamicSpherePenetration,
+                    1.0e-5f);
+                Assert.AreEqual(managedB.LastFinalViolations.HasDynamicSphereViolation, burstB.LastFinalViolations.HasDynamicSphereViolation);
+            }
+        }
+
+        [Test]
+        public void MeasureFinalViolations_EarlyOutNeverTruncatesLastFinalViolationsMaximum_InManagedAndBurst()
+        {
+            // Issue #67 / PR #51 §7 Minor 回帰:
+            // Step 4.5 途中判定を early-out 経路へ分離しても、最終確定の LastFinalViolations には
+            // 常に全要素走査の厳密最大値が書き込まれ、rod 0 の違反で打ち切られないことを Managed / BurstJob 双方で検証。
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 2;
+            profile.SegmentsPerRod = 4;
+            profile.LengthMeters = 0.20f; // l = 0.05 m
+            profile.RootRadiusMeters = 0.005f;
+            profile.MidRadiusMeters = 0.005f;
+            profile.TipRadiusMeters = 0.005f;
+
+            SolverConfig config = SolverConfig.Default;
+            config.EnableSegmentMidpointSdfProjection = true;
+            float dt = config.FixedSubstepDt;
+
+            // Sub-case A: 長さ違反（rod 0 = 20% > 5% 閾値で early-out 発火、rod 1 = 80% の最大値が LastFinalViolations へ記録されること）
+            TieFrame tieLen = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+            TieFramePair tieLenPair = TieFramePair.Stationary(tieLen);
+            using (var managedLen = new PonytailSolver(profile, config, tieLen, Allocator.Persistent, SolverExecutionMode.Managed))
+            using (var burstLen = new PonytailSolver(profile, config, tieLen, Allocator.Persistent, SolverExecutionMode.BurstJob))
+            {
+                PonytailSolver[] solvers = { managedLen, burstLen };
+                foreach (PonytailSolver solver in solvers)
+                {
+                    int r0n1 = solver.State.GetNodeIndex(0, 1);
+                    int r1n1 = solver.State.GetNodeIndex(1, 1);
+                    solver.State.InvMasses[r0n1] = 0.0f;
+                    solver.State.InvMasses[r1n1] = 0.0f;
+
+                    float3 p0 = solver.State.Positions[solver.State.GetNodeIndex(0, 0)] + new float3(0.0f, 0.0f, 0.06f); // 20% error
+                    float3 p1 = solver.State.Positions[solver.State.GetNodeIndex(1, 0)] + new float3(0.0f, 0.0f, 0.09f); // 80% error
+                    solver.State.Positions[r0n1] = p0;
+                    solver.State.PrevPositions[r0n1] = p0;
+                    solver.State.Positions[r1n1] = p1;
+                    solver.State.PrevPositions[r1n1] = p1;
+
+                    solver.StepSubsteps(1, dt, tieLenPair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty);
+                }
+
+                float directErrM = ComputeIndependentMaxSegmentRelError(managedLen.State);
+                float directErrB = ComputeIndependentMaxSegmentRelError(burstLen.State);
+
+                Assert.IsTrue(managedLen.LastFinalViolations.HasLengthViolation);
+                Assert.Greater(managedLen.LastFinalViolations.MaxSegmentLengthRelError, 0.75f, "Managed must record rod 1 max length error (80%), not rod 0 early-out (20%).");
+                Assert.AreEqual(directErrM, managedLen.LastFinalViolations.MaxSegmentLengthRelError, 1.0e-5f);
+
+                Assert.IsTrue(burstLen.LastFinalViolations.HasLengthViolation);
+                Assert.Greater(burstLen.LastFinalViolations.MaxSegmentLengthRelError, 0.75f, "BurstJob must record rod 1 max length error (80%), not rod 0 early-out (20%).");
+                Assert.AreEqual(directErrB, burstLen.LastFinalViolations.MaxSegmentLengthRelError, 1.0e-5f);
+
+                Assert.AreEqual(
+                    managedLen.LastFinalViolations.MaxSegmentLengthRelError,
+                    burstLen.LastFinalViolations.MaxSegmentLengthRelError,
+                    1.0e-5f);
+                Assert.AreEqual(
+                    managedLen.LastFinalViolations.MaxRodTotalLengthRelError,
+                    burstLen.LastFinalViolations.MaxRodTotalLengthRelError,
+                    1.0e-5f);
+            }
+
+            // Sub-case B: Body SDF 節点/中点＋動的球（rod 0 が閾値超過の浅い埋没、rod 1 がより深い埋没）
+            BodySdfRigPair bodyRig = BodySdfRigPair.Empty;
+            bodyRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose bodyPose = new SdfPrimitivePose(new float3(0.0f, 1.0f, 0.0f), quaternion.identity, new float3(0.10f, 0.10f, 0.10f));
+            bodyRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = bodyPose, Curr = bodyPose });
+
+            Stage2Input stage2 = Stage2Input.Empty;
+            stage2.SetDynamicSphere(0, new DynamicSphereInput
+            {
+                PrevCenter = new float3(0.0f, 1.0f, 0.0f),
+                CurrCenter = new float3(0.0f, 1.0f, 0.0f),
+                Radius = 0.095f,
+                Friction = 0.0f,
+                Active = true
+            });
+
+            TieFrame centerTie = new TieFrame(new float3(0.0f, 1.0f, 0.0f), quaternion.identity);
+            var offsets = new NativeArray<float3>(2, Allocator.Temp);
+            try
+            {
+                // l = 0.05 m のため、rod 0 (root +0.045) は最遠到達でも球内・動的球内に残留しつつ rod 1 (root +0.015) より常に浅い
+                offsets[0] = new float3(0.0f, 0.045f, 0.0f);
+                offsets[1] = new float3(0.0f, 0.015f, 0.0f);
+                TieFramePair tiePair = TieFramePair.Stationary(centerTie, offsets);
+
+                using (var managedDeep = new PonytailSolver(profile, config, centerTie, Allocator.Persistent, SolverExecutionMode.Managed))
+                using (var burstDeep = new PonytailSolver(profile, config, centerTie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+                {
+                    managedDeep.Reset(centerTie, offsets);
+                    burstDeep.Reset(centerTie, offsets);
+
+                    managedDeep.StepSubsteps(2, dt, tiePair, bodyRig, WindField.Calm, stage2);
+                    burstDeep.StepSubsteps(2, dt, tiePair, bodyRig, WindField.Calm, stage2);
+
+                    // rod 0 単独でも各閾値を超過し early-out 停止条件を満たすことを確認
+                    float rod0NodePen = ComputeMaxRodBodyNodePen(managedDeep.State, 0, bodyRig, config);
+                    float rod0MidPen = ComputeMaxRodBodyMidpointPen(managedDeep.State, 0, bodyRig, config);
+                    float rod0DynPen = ComputeMaxRodDynamicSpherePen(managedDeep.State, 0, stage2);
+                    Assert.Greater(rod0NodePen, 5.0e-4f, "Rod 0 body node penetration must trigger early-out.");
+                    Assert.Greater(rod0MidPen, 1.0e-3f, "Rod 0 body midpoint penetration must trigger early-out.");
+                    Assert.Greater(rod0DynPen, 5.0e-4f, "Rod 0 dynamic sphere penetration must trigger early-out.");
+
+                    FinalConstraintViolations vm = managedDeep.LastFinalViolations;
+                    FinalConstraintViolations vb = burstDeep.LastFinalViolations;
+
+                    // rod 0 で打ち切られず、より深い rod 1 の最大値が厳密に記録されること
+                    Assert.Greater(vm.MaxBodySdfNodePenetration, rod0NodePen + 1.0e-3f);
+                    Assert.Greater(vm.MaxBodySdfMidpointPenetration, rod0MidPen + 1.0e-3f);
+                    Assert.Greater(vm.MaxDynamicSpherePenetration, rod0DynPen + 1.0e-3f);
+
+                    Assert.AreEqual(ComputeIndependentMaxBodyNodePen(managedDeep.State, bodyRig, config), vm.MaxBodySdfNodePenetration, 1.0e-5f);
+                    Assert.AreEqual(ComputeIndependentMaxBodyMidpointPen(managedDeep.State, bodyRig, config), vm.MaxBodySdfMidpointPenetration, 1.0e-5f);
+                    Assert.AreEqual(ComputeIndependentMaxDynamicSpherePen(managedDeep.State, stage2), vm.MaxDynamicSpherePenetration, 1.0e-5f);
+                    Assert.AreEqual(RodRepulsionConstraints.ComputeMaxPairwiseOverlapRatio(managedDeep.State, 2), vm.MaxRepulsionOverlapRatio, 1.0e-5f);
+
+                    // Managed / BurstJob 完全一致（全 6 float 値＋4 bool フラグ）
+                    Assert.AreEqual(vm.MaxRodTotalLengthRelError, vb.MaxRodTotalLengthRelError, 1.0e-5f);
+                    Assert.AreEqual(vm.MaxSegmentLengthRelError, vb.MaxSegmentLengthRelError, 1.0e-5f);
+                    Assert.AreEqual(vm.MaxBodySdfNodePenetration, vb.MaxBodySdfNodePenetration, 1.0e-5f);
+                    Assert.AreEqual(vm.MaxBodySdfMidpointPenetration, vb.MaxBodySdfMidpointPenetration, 1.0e-5f);
+                    Assert.AreEqual(vm.MaxDynamicSpherePenetration, vb.MaxDynamicSpherePenetration, 1.0e-5f);
+                    Assert.AreEqual(vm.MaxRepulsionOverlapRatio, vb.MaxRepulsionOverlapRatio, 1.0e-5f);
+                    Assert.AreEqual(vm.HasLengthViolation, vb.HasLengthViolation);
+                    Assert.AreEqual(vm.HasBodySdfViolation, vb.HasBodySdfViolation);
+                    Assert.AreEqual(vm.HasDynamicSphereViolation, vb.HasDynamicSphereViolation);
+                    Assert.AreEqual(vm.HasRepulsionViolation, vb.HasRepulsionViolation);
+                }
+            }
+            finally
+            {
+                if (offsets.IsCreated)
+                {
+                    offsets.Dispose();
+                }
+            }
+        }
+
+        [Test]
+        public void ProjectEndpointOntoSphereWithSdfGuard_SurfaceClearEpsilonBoundary_AsymmetricRigidLiftBehavior()
+        {
+            // Issue #67 / PR #37 §7 Minor 回帰:
+            // SurfaceClearEpsilon (1e-6) の意図的非対称性を完全合成フィクスチャで境界検証する。
+            // - 0 < pen < 1e-6: Phase 1/2 許容により不要な rigidLift が発火しない
+            // - pen > 1e-6: 最終救済ブロック突入後、SurfaceClearEpsilon を差し引かずに厳密な contactMarginD まで rigidLift される
+            BodySdfRigPair sphereRig = BodySdfRigPair.Empty;
+            sphereRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose pose = new SdfPrimitivePose(float3.zero, quaternion.identity, new float3(0.10f, 0.10f, 0.10f));
+            sphereRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = pose, Curr = pose });
+
+            const float segLen = 0.05f;
+            const float contactMargin = 0.01f;
+            const float tol = 1.0e-6f * segLen;
+            float3 fallbackDir = new float3(0.0f, 1.0f, 0.0f);
+
+            // Case 1a: 極点上で 0 < pen < 1e-6 -> rigidLift 非発火
+            {
+                const float penTarget = 4.0e-7f;
+                float3 anchorPos = new float3(0.0f, 0.06f - penTarget, 0.0f);
+                float3 currentPos = anchorPos + new float3(0.0f, segLen, 0.0f);
+                float penBefore = contactMargin - BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, currentPos);
+                Assert.Greater(penBefore, 0.0f, "Case 1a must start with positive penetration.");
+                Assert.Less(penBefore, 1.0e-6f, "Case 1a must start below SurfaceClearEpsilon (1e-6).");
+
+                bool moved = CosseratRodConstraints.ProjectEndpointOntoSphereWithSdfGuard(
+                    anchorPos, currentPos, fallbackDir, segLen, tol, hasSdf: true, sphereRig, 0.0f, 1.0f, contactMargin,
+                    out float3 newPos, out float3 rigidLift);
+
+                Assert.IsTrue(moved);
+                Assert.AreEqual(0.0f, math.length(rigidLift), 0.0f, "Case 1a must not trigger rigidLift when 0 < pen < 1e-6.");
+                Assert.LessOrEqual(math.abs(math.distance(newPos, anchorPos) - segLen), 1.0e-6f);
+                float penAfter = contactMargin - BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, newPos);
+                Assert.Greater(penAfter, 0.0f);
+                Assert.Less(penAfter, 1.0e-6f);
+            }
+
+            // Case 1b: 極点外から 0 < pen < 1e-6 へ収束 -> rigidLift 非発火
+            {
+                const float penTarget = 4.0e-7f;
+                float3 anchorPos = new float3(0.0f, 0.06f - penTarget, 0.0f);
+                float dx = 0.015f;
+                float dy = math.sqrt(segLen * segLen - dx * dx);
+                float3 currentPos = anchorPos + new float3(dx, dy, 0.0f);
+                float penBefore = contactMargin - BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, currentPos);
+                Assert.Greater(penBefore, 1.0e-3f, "Case 1b must start substantially penetrating off-pole.");
+
+                bool moved = CosseratRodConstraints.ProjectEndpointOntoSphereWithSdfGuard(
+                    anchorPos, currentPos, fallbackDir, segLen, tol, hasSdf: true, sphereRig, 0.0f, 1.0f, contactMargin,
+                    out float3 newPos, out float3 rigidLift);
+
+                Assert.IsTrue(moved);
+                Assert.AreEqual(0.0f, math.length(rigidLift), 0.0f, "Case 1b must not trigger rigidLift once pole clears to < 1e-6.");
+                Assert.LessOrEqual(math.abs(math.distance(newPos, anchorPos) - segLen), 1.0e-6f);
+                float penAfter = contactMargin - BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, newPos);
+                Assert.Less(penAfter, 1.0e-6f);
+            }
+
+            // Case 2: pen > 1e-6 -> 最終検証ブロック突入＋1 um を残さない厳密な全量 rigidLift 発火
+            float[] overTargets = { 1.5e-6f, 2.5e-6f };
+            foreach (float penTarget in overTargets)
+            {
+                float3 anchorPos = new float3(0.0f, 0.06f - penTarget, 0.0f);
+                float3 currentPos = anchorPos + new float3(0.0f, segLen, 0.0f);
+                float penBefore = contactMargin - BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, currentPos);
+                Assert.Greater(penBefore, 1.0e-6f, $"Case 2 (penTarget={penTarget:E2}) must start strictly above SurfaceClearEpsilon.");
+
+                bool moved = CosseratRodConstraints.ProjectEndpointOntoSphereWithSdfGuard(
+                    anchorPos, currentPos, fallbackDir, segLen, tol, hasSdf: true, sphereRig, 0.0f, 1.0f, contactMargin,
+                    out float3 newPos, out float3 rigidLift);
+
+                float liftLen = math.length(rigidLift);
+                Assert.IsTrue(moved);
+                Assert.Greater(liftLen, penTarget - 2.0e-7f, $"Case 2 (penTarget={penTarget:E2}) must push full residualPen without subtracting 1 um.");
+                Assert.LessOrEqual(math.abs(liftLen - penBefore), 2.0e-7f, $"Case 2 (penTarget={penTarget:E2}) rigidLift must match full pre-lift penetration.");
+                float dAfterLift = BodySdfEvaluator.EvaluateDistance(sphereRig, 1.0f, newPos + rigidLift);
+                Assert.GreaterOrEqual(dAfterLift, contactMargin - 1.0e-7f, $"Case 2 (penTarget={penTarget:E2}) lifted endpoint must be non-penetrating.");
+                Assert.LessOrEqual(math.abs(math.distance(newPos + rigidLift, anchorPos + rigidLift) - segLen), 1.0e-6f);
+            }
+        }
+
+        private static float ComputeMaxRodBodyNodePen(PonytailState state, int rodIndex, in BodySdfRigPair rig, in SolverConfig config)
+        {
+            double clearanceD = math.max(0.0, (double)config.BodySurfaceClearanceMeters);
+            double maxPen = 0.0;
+            for (int i = 1; i < state.NodesPerRod; i++)
+            {
+                int idx = state.GetNodeIndex(rodIndex, i);
+                if (state.InvMasses[idx] <= 0.0f)
+                {
+                    continue;
+                }
+
+                double contactMargin = (double)state.CollisionRadii[idx] + clearanceD;
+                double d = BodySdfEvaluator.EvaluateDistance(rig, 1.0f, state.Positions[idx]);
+                maxPen = math.max(maxPen, contactMargin - d);
+            }
+
+            return (float)maxPen;
+        }
+
+        private static float ComputeMaxRodBodyMidpointPen(PonytailState state, int rodIndex, in BodySdfRigPair rig, in SolverConfig config)
+        {
+            double clearanceD = math.max(0.0, (double)config.BodySurfaceClearanceMeters);
+            double maxPen = 0.0;
+            for (int i = 0; i < state.SegmentsPerRod; i++)
+            {
+                int idxA = state.GetNodeIndex(rodIndex, i);
+                int idxB = idxA + 1;
+                if ((double)state.InvMasses[idxA] + (double)state.InvMasses[idxB] <= 0.0)
+                {
+                    continue;
+                }
+
+                float3 mid = (float3)(0.5 * ((double3)state.Positions[idxA] + (double3)state.Positions[idxB]));
+                double midMargin = 0.5 * ((double)state.CollisionRadii[idxA] + (double)state.CollisionRadii[idxB]) + clearanceD;
+                double dMid = BodySdfEvaluator.EvaluateDistance(rig, 1.0f, mid);
+                maxPen = math.max(maxPen, midMargin - dMid);
+            }
+
+            return (float)maxPen;
+        }
+
+        private static float ComputeMaxRodDynamicSpherePen(PonytailState state, int rodIndex, in Stage2Input stage2Input)
+        {
+            double maxPen = 0.0;
+            int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
+            for (int s = 0; s < count; s++)
+            {
+                DynamicSphereInput sphere = stage2Input.GetDynamicSphere(s);
+                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
+                {
+                    continue;
+                }
+
+                double3 centerD = (double3)sphere.EvaluateCenter(1.0f);
+                if (!math.all(math.isfinite(centerD)))
+                {
+                    continue;
+                }
+
+                double sphereRadiusD = sphere.Radius;
+                for (int i = 1; i < state.NodesPerRod; i++)
+                {
+                    int idx = state.GetNodeIndex(rodIndex, i);
+                    if (state.InvMasses[idx] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    double dist = math.length((double3)state.Positions[idx] - centerD);
+                    maxPen = math.max(maxPen, (sphereRadiusD + (double)state.CollisionRadii[idx]) - dist);
+                }
+
+                for (int i = 0; i < state.SegmentsPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(rodIndex, i);
+                    int idxB = idxA + 1;
+                    double wA = state.InvMasses[idxA];
+                    double wB = state.InvMasses[idxB];
+                    if (wA + wB <= 0.0)
+                    {
+                        continue;
+                    }
+
+                    double3 xA = (double3)state.Positions[idxA];
+                    double3 xB = (double3)state.Positions[idxB];
+                    double3 seg = xB - xA;
+                    double segLenSq = math.lengthsq(seg);
+                    double t = segLenSq > 1.0e-12
+                        ? math.saturate(math.dot(centerD - xA, seg) / segLenSq)
+                        : (wA <= 0.0 ? 1.0 : (wB <= 0.0 ? 0.0 : 0.5));
+                    double b0 = 1.0 - t;
+                    double3 closest = b0 * xA + t * xB;
+                    double segRadius = b0 * (double)state.CollisionRadii[idxA] + t * (double)state.CollisionRadii[idxB];
+                    double dist = math.length(closest - centerD);
+                    maxPen = math.max(maxPen, (sphereRadiusD + segRadius) - dist);
+                }
+            }
+
+            return (float)maxPen;
         }
     }
 }
