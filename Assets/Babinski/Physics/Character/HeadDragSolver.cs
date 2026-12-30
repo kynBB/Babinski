@@ -26,7 +26,12 @@ namespace Babinski.Physics.Character
         public float LinearDampingRatio;
         public float ReleaseLinearReturnStiffness;
 
-        /// <summary>急ドラッグ時の数値発散を防ぐ角速度・角加速度ハードクランプ [deg/s], [deg/s^2]。</summary>
+        /// <summary>
+        /// 急ドラッグ時の数値発散を防ぐ角速度・駆動角加速度ハードクランプ [deg/s], [deg/s^2]。
+        /// MaxAngularAccelDegPerSecSq はバネ・ダンパ駆動角加速度へ適用され、非境界停止ステップ
+        /// （<see cref="HeadDragOutput.WasAngularBoundVelocityZeroed"/> == false）の実効角加速度を厳密に上界づける。
+        /// 解剖学的可動域境界での外向き角速度ゼロ化（非弾性停止）は駆動加速度クランプ対象外とする。
+        /// </summary>
         public float MaxAngularSpeedDegPerSec;
         public float MaxAngularAccelDegPerSecSq;
 
@@ -138,6 +143,12 @@ namespace Babinski.Physics.Character
 
     /// <summary>
     /// 頭ドラッグドライバの 1 フレーム確定出力（Humanoid リグ・ダミー上半身双方で利用可能）。
+    /// クランプ順序: (1) 駆動角加速度を MaxAngularAccelDegPerSecSq でクランプ →
+    /// (2) 角速度を MaxAngularSpeedDegPerSec でクランプ →
+    /// (3) 角度積分 → (4) 可動域境界で外向き速度をゼロ化 →
+    /// (5) 境界クランプ後の実速度変化から AngularAccelDegPerSecSq を算出（並進側と対称）。
+    /// そのため <see cref="WasAngularBoundVelocityZeroed"/> が true のフレームでは、
+    /// 非弾性停止の減速度により AngularAccelDegPerSecSq が MaxAngularAccelDegPerSecSq を超え得る。
     /// </summary>
     public struct HeadDragOutput
     {
@@ -151,6 +162,8 @@ namespace Babinski.Physics.Character
         public float LinearSpeedMetersPerSec;
         public bool WasAngularSpeedClamped;
         public bool WasAngularAccelClamped;
+        /// <summary>可動域境界で外向き角速度を 0 へ非弾性停止させたサブステップが存在したか。</summary>
+        public bool WasAngularBoundVelocityZeroed;
     }
 
     /// <summary>
@@ -161,7 +174,9 @@ namespace Babinski.Physics.Character
         private const float MaxInternalStepSeconds = 1.0f / 240.0f;
 
         /// <summary>
-        /// 目標角度・並進オフセットへ向かって 2 次系を時間積分し、角速度・角加速度・可動域を厳格クランプした出力を返す。
+        /// 目標角度・並進オフセットへ向かって 2 次系を時間積分し、角速度・駆動角加速度・可動域を厳格クランプした出力を返す。
+        /// 境界での外向き角速度ゼロ化は駆動角加速度クランプ対象外とし、
+        /// テレメトリは並進側と対称に境界クランプ後の実速度変化から算出する（<see cref="HeadDragOutput.WasAngularBoundVelocityZeroed"/> で識別可能）。
         /// </summary>
         public static HeadDragOutput Step(
             ref HeadDragState state,
@@ -196,6 +211,7 @@ namespace Babinski.Physics.Character
             float totalDt = math.isfinite(deltaTime) ? math.clamp(deltaTime, 0.0f, 0.05f) : 0.0f;
             bool speedClamped = false;
             bool accelClamped = false;
+            bool boundVelocityZeroed = false;
 
             if (totalDt > 1e-6f)
             {
@@ -227,15 +243,15 @@ namespace Babinski.Physics.Character
                     }
 
                     float3 nextAngVel = CosseratMath.ClampMagnitude(nextAngVelRaw, cfg.MaxAngularSpeedDegPerSec);
-                    float3 effectiveAngAccel = (nextAngVel - state.AngularVelocityDegPerSec) / subDt;
                     float3 nextAngles = state.AnglesDeg + nextAngVel * subDt;
 
-                    // 可動域境界で外向き速度をゼロ化して張り付き・振動を防止
-                    ClampAnglesAndVelocityAtBounds(ref nextAngles, ref nextAngVel, cfg);
+                    // 可動域境界で外向き速度をゼロ化して張り付き・振動を防止し、
+                    // 並進側と対称に境界クランプ後の実速度変化から実効角加速度を確定する
+                    boundVelocityZeroed |= ClampAnglesAndVelocityAtBounds(ref nextAngles, ref nextAngVel, cfg);
 
+                    state.LastAngularAccelDegPerSecSq = (nextAngVel - state.AngularVelocityDegPerSec) / subDt;
                     state.AnglesDeg = nextAngles;
                     state.AngularVelocityDegPerSec = nextAngVel;
-                    state.LastAngularAccelDegPerSecSq = effectiveAngAccel;
 
                     // 2. 並進スウェイ（加速度・速度・最大変位クランプ）
                     float3 rawLinAccel = kLin * (targetLinear - state.LinearOffsetMeters) - cLin * state.LinearVelocityMetersPerSec;
@@ -274,17 +290,27 @@ namespace Babinski.Physics.Character
                 state.LastLinearAccelMetersPerSecSq = float3.zero;
             }
 
-            return BuildOutput(state, cfg, speedClamped, accelClamped);
+            return BuildOutputSanitized(state, cfg, speedClamped, accelClamped, boundVelocityZeroed);
         }
 
         public static HeadDragOutput BuildOutput(
             in HeadDragState state,
             in HeadDragConfig rawConfig,
             bool speedClamped = false,
-            bool accelClamped = false)
+            bool accelClamped = false,
+            bool boundVelocityZeroed = false)
         {
             HeadDragConfig cfg = rawConfig.Sanitized();
+            return BuildOutputSanitized(state, cfg, speedClamped, accelClamped, boundVelocityZeroed);
+        }
 
+        private static HeadDragOutput BuildOutputSanitized(
+            in HeadDragState state,
+            in HeadDragConfig cfg,
+            bool speedClamped,
+            bool accelClamped,
+            bool boundVelocityZeroed)
+        {
             float pitchDeg = state.AnglesDeg.x;
             float yawDeg = state.AnglesDeg.y;
             float rollDeg = math.clamp(
@@ -315,7 +341,8 @@ namespace Babinski.Physics.Character
                 AngularAccelDegPerSecSq = math.length(state.LastAngularAccelDegPerSecSq),
                 LinearSpeedMetersPerSec = math.length(state.LinearVelocityMetersPerSec),
                 WasAngularSpeedClamped = speedClamped,
-                WasAngularAccelClamped = accelClamped
+                WasAngularAccelClamped = accelClamped,
+                WasAngularBoundVelocityZeroed = boundVelocityZeroed
             };
         }
 
@@ -327,43 +354,71 @@ namespace Babinski.Physics.Character
                 math.clamp(anglesDeg.z, -cfg.MaxRollDegrees, cfg.MaxRollDegrees));
         }
 
-        private static void ClampAnglesAndVelocityAtBounds(
+        private static bool ClampAnglesAndVelocityAtBounds(
             ref float3 anglesDeg,
             ref float3 velDegPerSec,
             in HeadDragConfig cfg)
         {
+            bool velocityZeroed = false;
+
             if (anglesDeg.x < -cfg.MaxPitchUpDegrees)
             {
                 anglesDeg.x = -cfg.MaxPitchUpDegrees;
-                if (velDegPerSec.x < 0.0f) velDegPerSec.x = 0.0f;
+                if (velDegPerSec.x < 0.0f)
+                {
+                    velDegPerSec.x = 0.0f;
+                    velocityZeroed = true;
+                }
             }
             else if (anglesDeg.x > cfg.MaxPitchDownDegrees)
             {
                 anglesDeg.x = cfg.MaxPitchDownDegrees;
-                if (velDegPerSec.x > 0.0f) velDegPerSec.x = 0.0f;
+                if (velDegPerSec.x > 0.0f)
+                {
+                    velDegPerSec.x = 0.0f;
+                    velocityZeroed = true;
+                }
             }
 
             if (anglesDeg.y < -cfg.MaxYawDegrees)
             {
                 anglesDeg.y = -cfg.MaxYawDegrees;
-                if (velDegPerSec.y < 0.0f) velDegPerSec.y = 0.0f;
+                if (velDegPerSec.y < 0.0f)
+                {
+                    velDegPerSec.y = 0.0f;
+                    velocityZeroed = true;
+                }
             }
             else if (anglesDeg.y > cfg.MaxYawDegrees)
             {
                 anglesDeg.y = cfg.MaxYawDegrees;
-                if (velDegPerSec.y > 0.0f) velDegPerSec.y = 0.0f;
+                if (velDegPerSec.y > 0.0f)
+                {
+                    velDegPerSec.y = 0.0f;
+                    velocityZeroed = true;
+                }
             }
 
             if (anglesDeg.z < -cfg.MaxRollDegrees)
             {
                 anglesDeg.z = -cfg.MaxRollDegrees;
-                if (velDegPerSec.z < 0.0f) velDegPerSec.z = 0.0f;
+                if (velDegPerSec.z < 0.0f)
+                {
+                    velDegPerSec.z = 0.0f;
+                    velocityZeroed = true;
+                }
             }
             else if (anglesDeg.z > cfg.MaxRollDegrees)
             {
                 anglesDeg.z = cfg.MaxRollDegrees;
-                if (velDegPerSec.z > 0.0f) velDegPerSec.z = 0.0f;
+                if (velDegPerSec.z > 0.0f)
+                {
+                    velDegPerSec.z = 0.0f;
+                    velocityZeroed = true;
+                }
             }
+
+            return velocityZeroed;
         }
 
         private static quaternion ComposeYawPitchRoll(float yawDeg, float pitchDeg, float rollDeg)

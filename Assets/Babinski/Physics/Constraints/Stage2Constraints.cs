@@ -48,6 +48,9 @@ namespace Babinski.Physics.Constraints
         /// <summary>
         /// アクティブな掴みピン制約を XPBD で射影し、累積張力 F = |lambda| / dt^2 が
         /// MaxTensionNewtons を超えた場合は指から自然にすり抜け（解除）させる。
+        /// 後方互換・単体テスト専用オーバーロード（currTau = 1.0f 固定でサブステップ間ターゲット補間をバイパスする）。
+        /// 通常ソルバ経路でサブステップ境界補間を適用する場合は 4 引数版
+        /// <see cref="ProjectGrabPins(PonytailState, in Stage2Input, float, float)"/> を使用すること。
         /// </summary>
         public static void ProjectGrabPins(PonytailState state, in Stage2Input stage2Input, float dt)
         {
@@ -161,6 +164,9 @@ namespace Babinski.Physics.Constraints
         /// <summary>
         /// 動的インタラクション球（指・手のひら）との衝突押し出しおよび相対クーロン摩擦を射影する。
         /// 細い指球でもセグメント間をすり抜けないよう線分上の最近点による capsule-segment 射影＋自由粒子射影を実行する。
+        /// なお、片側固定端点（wA &lt;= 0 または wB &lt;= 0）に極めて近い接触点（可動端の重心重み &lt; 0.25）では、
+        /// てこ比 1/b の特異増大による数値発散を防ぐため押し出し量を maxSinglePinnedLeverRatio（4x）へ上限クランプする
+        /// （固定アンカー極近傍に限り、厳密押し出しより安定性を優先して微小な残留貫通を許容する例外仕様）。
         /// </summary>
         public static void ProjectDynamicSpheres(
             PonytailState state,
@@ -206,10 +212,15 @@ namespace Babinski.Physics.Constraints
                 for (int r = 0; r < state.RodCount; r++)
                 {
                     // 1. 線分最近点を用いた capsule-segment 射影（細い指球の弦すり抜け防止）
+                    //    最近点 q = b0 * xA + b1 * xB (b0 = 1 - t, b1 = t, t in [0, 1]) に対し、
+                    //    XPBD の有効逆質量 wEff = wA * b0^2 + wB * b1^2 を用いて
+                    //      pushA = pen * (wA * b0 / wEff), pushB = pen * (wB * b1 / wEff)
+                    //    を配分する（両端可動または固定端から離れた点では q が厳密に pen だけ動く；
+                    //    片側 pinned かつ可動端重み < 0.25 の極近傍のみ特異発散防止のため 4x 上限クランプを適用する例外あり）。
                     for (int i = 0; i < state.SegmentsPerRod; i++)
                     {
                         int idxA = state.GetNodeIndex(r, i);
-                        int idxB = idxA + 1;
+                        int idxB = state.GetNodeIndex(r, i + 1);
                         double wA = state.InvMasses[idxA];
                         double wB = state.InvMasses[idxB];
                         if (wA + wB <= 0.0)
