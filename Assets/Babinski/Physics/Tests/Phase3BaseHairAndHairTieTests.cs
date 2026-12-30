@@ -200,6 +200,118 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
+        public void ScalpBaseHairGenerator_ZeroEndClearanceTieEntry_PreservesNonZeroBezierEndTangentAndSmoothness()
+        {
+            // Issue #41 回帰:
+            // tiePos が頭楕円球表面直上（endClearance == 0）に配置された場合でも、
+            // 3 次ベジェ終端制御点 b2 が b3 へ潰れて終端接線が零化せず、滑らか・非貫通で収束すること。
+            BodySdfFitProfile fit = BodySdfFitProfile.DefaultHs2;
+            fit.TieSurfaceMarginMeters = 0.0f;
+            TieFrame headLocalTie = BodySdfBoneRigBuilder.ComputeHeadLocalTieFrame(fit, 0.0f);
+
+            ScalpSamplePoint[] samples =
+            {
+                new ScalpSamplePoint
+                {
+                    LocalPosition = fit.HeadLocalCenter + new float3(0.0f, fit.HeadRadii.y, 0.0f),
+                    LocalNormal = new float3(0.0f, 1.0f, 0.0f),
+                    Region = ScalpRegion.Crown
+                }
+            };
+
+            BaseHairGenerationConfig cfg = BaseHairGenerationConfig.Default;
+            cfg.HeadCenterLocal = fit.HeadLocalCenter;
+            cfg.HeadRadiiLocal = fit.HeadRadii;
+            cfg.TieEntryBlendStart = 0.50f;
+            cfg.NodesPerCurve = 64;
+
+            BaseHairGuideNode[] outputNodes = new BaseHairGuideNode[cfg.NodesPerCurve];
+            int count = ScalpBaseHairGenerator.GenerateHeadLocalGuideCurves(samples, headLocalTie, cfg, outputNodes);
+            Assert.AreEqual(1, count);
+
+            for (int k = 0; k < cfg.NodesPerCurve; k++)
+            {
+                BaseHairGuideNode node = outputNodes[k];
+                Assert.IsTrue(math.all(math.isfinite(node.LocalPosition)), $"Non-finite position at node {k}.");
+                Assert.IsTrue(math.all(math.isfinite(node.LocalRotation.value)), $"Non-finite rotation at node {k}.");
+                Assert.AreEqual(1.0f, math.length(node.LocalRotation.value), 1e-4f);
+
+                float sdfDist = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(
+                    node.LocalPosition,
+                    fit.HeadLocalCenter,
+                    fit.HeadRadii);
+                Assert.GreaterOrEqual(sdfDist, -5.0e-4f, $"Skull penetration at node {k}: d={sdfDist:F5} m");
+            }
+
+            for (int k = 1; k < cfg.NodesPerCurve - 1; k++)
+            {
+                float3 prevSeg = outputNodes[k].LocalPosition - outputNodes[k - 1].LocalPosition;
+                float3 currSeg = outputNodes[k + 1].LocalPosition - outputNodes[k].LocalPosition;
+                float prevLen = math.length(prevSeg);
+                float currLen = math.length(currSeg);
+                if (prevLen <= 1e-6f || currLen <= 1e-6f)
+                {
+                    continue;
+                }
+
+                float cosAngle = math.clamp(math.dot(prevSeg / prevLen, currSeg / currLen), -1.0f, 1.0f);
+                float bendAngleDeg = math.degrees(math.acos(cosAngle));
+                float uNode = (float)k / (cfg.NodesPerCurve - 1);
+                float maxAllowedBendDeg = uNode <= cfg.TieEntryBlendStart ? 35.0f : 80.0f;
+                Assert.Less(
+                    bendAngleDeg,
+                    maxAllowedBendDeg,
+                    $"Excessive kink on zero-clearance tie entry at node {k}: angle={bendAngleDeg:F2} deg (limit={maxAllowedBendDeg:F1} deg)");
+            }
+
+            // B'(1) = 3 * (b3 - b2) の有限差分近似が零化していないことを検証
+            float ds = (1.0f / (cfg.NodesPerCurve - 1)) / (1.0f - cfg.TieEntryBlendStart);
+            float endTangentSpeed = math.distance(
+                outputNodes[cfg.NodesPerCurve - 1].LocalPosition,
+                outputNodes[cfg.NodesPerCurve - 2].LocalPosition) / ds;
+            Assert.GreaterOrEqual(
+                endTangentSpeed,
+                0.008f,
+                $"Zero-clearance cubic Bezier terminal tangent collapsed (estimated |B'(1)|={endTangentSpeed:F5} m).");
+
+            float3 endForward = math.mul(outputNodes[cfg.NodesPerCurve - 1].LocalRotation, new float3(0.0f, 0.0f, 1.0f));
+            Assert.Greater(
+                math.dot(endForward, headLocalTie.ForwardAxis),
+                0.95f,
+                "End frame tangent should remain aligned with TieFrame.ForwardAxis.");
+
+            // HeadRadiiLocal == 0 でも統一最小半径クランプにより有限・非貫通で生成されること
+            BaseHairGenerationConfig zeroRadiiCfg = cfg;
+            zeroRadiiCfg.HeadCenterLocal = float3.zero;
+            zeroRadiiCfg.HeadRadiiLocal = float3.zero;
+            TieFrame zeroRadiiTie = new TieFrame(
+                new float3(0.0f, 0.0f, -0.03f),
+                quaternion.LookRotationSafe(new float3(0.0f, 0.0f, -1.0f), new float3(0.0f, 1.0f, 0.0f)));
+            ScalpSamplePoint[] zeroRadiiSamples =
+            {
+                new ScalpSamplePoint
+                {
+                    LocalPosition = new float3(0.0f, 0.03f, 0.0f),
+                    LocalNormal = new float3(0.0f, 1.0f, 0.0f),
+                    Region = ScalpRegion.Crown
+                }
+            };
+            BaseHairGuideNode[] zeroRadiiOutput = new BaseHairGuideNode[zeroRadiiCfg.NodesPerCurve];
+            int zeroCount = ScalpBaseHairGenerator.GenerateHeadLocalGuideCurves(zeroRadiiSamples, zeroRadiiTie, zeroRadiiCfg, zeroRadiiOutput);
+            Assert.AreEqual(1, zeroCount);
+            for (int k = 0; k < zeroRadiiCfg.NodesPerCurve; k++)
+            {
+                Assert.IsTrue(math.all(math.isfinite(zeroRadiiOutput[k].LocalPosition)));
+                Assert.IsTrue(math.all(math.isfinite(zeroRadiiOutput[k].LocalRotation.value)));
+                float d = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(
+                    zeroRadiiOutput[k].LocalPosition,
+                    zeroRadiiCfg.HeadCenterLocal,
+                    zeroRadiiCfg.HeadRadiiLocal);
+                Assert.GreaterOrEqual(d, -5.0e-4f, $"Zero-radii clamped SDF distance penetrated at node {k}: d={d:F5} m");
+            }
+        }
+
+        [Test]
         public void HairTieGeometry_ScalesMonotonicallyWithVolumeAndGeneratesValidTorusMesh()
         {
             float rLow = HairTieGeometry.ComputeInnerRadiusMeters(2000);

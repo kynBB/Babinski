@@ -313,6 +313,7 @@ namespace Babinski.Physics.Tests
 
             bool observedSpeedClamp = false;
             bool observedAccelClamp = false;
+            int nonBoundStopFrames = 0;
             float maxMeasuredFrameAngSpeed = 0.0f;
             float3 prevOutputAngles = float3.zero;
 
@@ -344,9 +345,10 @@ namespace Babinski.Physics.Tests
                 Assert.LessOrEqual(math.abs(output.AnglesDeg.z), cfg.MaxRollDegrees + 1e-3f);
                 Assert.LessOrEqual(math.length(output.RootPositionOffset), cfg.MaxLinearOffsetMeters + 1e-4f);
 
-                // 角速度・角加速度ハードクランプ（出力メトリクス）
+                // 角速度・駆動角加速度ハードクランプ（出力メトリクス）
+                // 契約: MaxAngularAccelDegPerSecSq は駆動加速度へ適用され、非境界停止フレーム（!WasAngularBoundVelocityZeroed）
+                // での実効角加速度を厳密に上界づける。可動域境界での外向き角速度ゼロ化（非弾性停止）は対象外。
                 Assert.LessOrEqual(output.AngularSpeedDegPerSec, cfg.MaxAngularSpeedDegPerSec + 1e-2f);
-                Assert.LessOrEqual(output.AngularAccelDegPerSecSq, cfg.MaxAngularAccelDegPerSecSq + 1.0f);
                 Assert.LessOrEqual(output.LinearSpeedMetersPerSec, cfg.MaxLinearSpeedMetersPerSec + 1e-3f);
 
                 // Issue #41 回帰: 出力メトリクス任せにせず、前フレーム実角度・実角速度差分との整合を独立検証する
@@ -359,10 +361,15 @@ namespace Babinski.Physics.Tests
                     measuredStateAngSpeed,
                     cfg.MaxAngularSpeedDegPerSec + 1e-2f,
                     $"Actual frame angle delta speed ({measuredStateAngSpeed:F2} deg/s) exceeded clamp at frame {f}.");
-                Assert.LessOrEqual(
-                    measuredStateAngAccel,
-                    cfg.MaxAngularAccelDegPerSecSq + 1.0f,
-                    $"Actual frame angular velocity delta accel ({measuredStateAngAccel:F2} deg/s^2) exceeded clamp at frame {f}.");
+                if (!output.WasAngularBoundVelocityZeroed)
+                {
+                    nonBoundStopFrames++;
+                    Assert.LessOrEqual(output.AngularAccelDegPerSecSq, cfg.MaxAngularAccelDegPerSecSq + 1.0f);
+                    Assert.LessOrEqual(
+                        measuredStateAngAccel,
+                        cfg.MaxAngularAccelDegPerSecSq + 1.0f,
+                        $"Actual frame angular velocity delta accel ({measuredStateAngAccel:F2} deg/s^2) exceeded clamp at frame {f}.");
+                }
                 Assert.LessOrEqual(
                     measuredOutputPitchYawSpeed,
                     cfg.MaxAngularSpeedDegPerSec + 1e-2f,
@@ -373,6 +380,7 @@ namespace Babinski.Physics.Tests
                 observedAccelClamp |= output.WasAngularAccelClamped;
             }
 
+            Assert.GreaterOrEqual(nonBoundStopFrames, 50, "Majority of violent swing frames must be non-bound-stop frames subject to angular accel clamp.");
             Assert.IsTrue(observedAccelClamp, "Violent reversals must engage angular acceleration clamp.");
             Assert.IsTrue(observedSpeedClamp, "Sustained full-range violent swings must engage angular speed clamp.");
             Assert.Greater(
@@ -466,6 +474,11 @@ namespace Babinski.Physics.Tests
                 clampStep.AngularAccelDegPerSecSq,
                 1e-2f,
                 "HeadDragOutput.AngularAccelDegPerSecSq must match LastAngularAccelDegPerSecSq magnitude.");
+            Assert.IsTrue(clampStep.WasAngularBoundVelocityZeroed, "Bound-stop step must set WasAngularBoundVelocityZeroed.");
+            Assert.Greater(
+                clampStep.AngularAccelDegPerSecSq,
+                cfg.MaxAngularAccelDegPerSecSq,
+                "Inelastic bound-stop deceleration is exempt from MaxAngularAccelDegPerSecSq so telemetry matches post-clamp velocity change.");
             Assert.AreEqual(
                 expectedLinAccel,
                 state.LastLinearAccelMetersPerSecSq.x,
@@ -473,6 +486,7 @@ namespace Babinski.Physics.Tests
 
             // 境界に張り付き続ける次サブステップでは角・並進ともに速度変化ゼロ -> 実効加速度ゼロとなること
             HeadDragOutput heldStep = HeadDragSolver.Step(ref state, pushIntoBound, singleSubstepDt, cfg);
+            Assert.IsFalse(heldStep.WasAngularBoundVelocityZeroed, "Held bound state already has 0 outward velocity.");
             Assert.AreEqual(0.0f, math.length(state.LastAngularAccelDegPerSecSq), 1e-5f, "Held bound state must report 0 angular acceleration.");
             Assert.AreEqual(0.0f, heldStep.AngularAccelDegPerSecSq, 1e-5f, "Held bound output must report 0 angular acceleration.");
             Assert.AreEqual(0.0f, math.length(state.LastLinearAccelMetersPerSecSq), 1e-5f, "Held bound state must report 0 linear acceleration.");

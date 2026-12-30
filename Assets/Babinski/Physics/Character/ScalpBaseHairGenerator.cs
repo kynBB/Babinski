@@ -201,10 +201,20 @@ namespace Babinski.Physics.Character
 
                 float endClearance = math.max(0.0f, EvaluateHeadEllipsoidDistance(tieEntryPos, headCenter, headRadii) - minClearance);
                 float h0 = math.min(chordLen * 0.40f, cfg.TieEntryTangentScaleMeters);
-                float h1 = math.min(math.min(chordLen * 0.40f, cfg.TieEntryTangentScaleMeters * 0.5f), endClearance * 0.85f);
 
                 float3 b1 = ProjectOutsideHeadEllipsoid(b0 + entryTangentDir * h0, headCenter, headRadii, minClearance);
-                float3 b2 = ProjectOutsideHeadEllipsoid(tieEntryPos - tieForward * h1, headCenter, headRadii, minClearance);
+                float3 b2 = ComputeTieEntryBezierControlPoint(
+                    b0,
+                    tieEntryPos,
+                    tieEntryDirEllipsoid,
+                    entryTangentDir,
+                    tieForward,
+                    chordLen,
+                    endClearance,
+                    headCenter,
+                    headRadii,
+                    cfg.TieEntryTangentScaleMeters,
+                    minClearance);
                 float3 b3 = tieEntryPos;
 
                 // 1. 頭部楕円球 SDF 表面沿いの測地線曲線＋結び目直前の3次ベジェ立ち上がり遷移
@@ -306,6 +316,78 @@ namespace Babinski.Physics.Character
             return k0 * (k0 - 1.0f) / k1;
         }
 
+        private static float3 ComputeTieEntryBezierControlPoint(
+            float3 b0,
+            float3 tieEntryPos,
+            float3 tieEntryDirEllipsoid,
+            float3 entryTangentDir,
+            float3 tieForward,
+            float chordLen,
+            float endClearance,
+            float3 headCenter,
+            float3 headRadii,
+            float tieEntryTangentScaleMeters,
+            float minClearance)
+        {
+            float3 clampedRadii = math.max(headRadii, new float3(MinHeadEllipsoidRadiusMeters));
+            float h1Max = math.min(chordLen * 0.40f, tieEntryTangentScaleMeters * 0.5f);
+            float h1Floor = math.min(h1Max, 0.004f);
+            float h1Normal = math.min(h1Max, endClearance * 0.85f);
+
+            if (h1Floor <= 1e-5f)
+            {
+                return tieEntryPos;
+            }
+
+            if (h1Normal >= h1Floor)
+            {
+                float3 normalB2 = ProjectOutsideHeadEllipsoid(
+                    tieEntryPos - tieForward * h1Normal,
+                    headCenter,
+                    clampedRadii,
+                    minClearance);
+                if (math.distance(normalB2, tieEntryPos) >= h1Floor * 0.5f)
+                {
+                    return normalB2;
+                }
+            }
+
+            // 終端クリアランス不足または外側射影で b2 が b3 へ潰れる場合、
+            // 楕円球接平面方向へ制御点を逃がして 3 次ベジェ終端接線の零化を防ぐ。
+            float3 endOutwardNormal = math.normalizesafe(
+                (tieEntryPos - headCenter) / (clampedRadii * clampedRadii),
+                tieEntryDirEllipsoid);
+
+            float3 backChord = b0 - tieEntryPos;
+            float3 tangentFromChord = backChord - endOutwardNormal * math.dot(backChord, endOutwardNormal);
+            float3 tangentFromEntry = -entryTangentDir - endOutwardNormal * math.dot(-entryTangentDir, endOutwardNormal);
+            float3 fallbackAxis = math.abs(endOutwardNormal.y) < 0.9f
+                ? new float3(0.0f, 1.0f, 0.0f)
+                : new float3(1.0f, 0.0f, 0.0f);
+            float3 fallbackTangent = math.normalizesafe(math.cross(endOutwardNormal, fallbackAxis), new float3(1.0f, 0.0f, 0.0f));
+            float3 tangentBackDir = math.normalizesafe(
+                tangentFromChord,
+                math.normalizesafe(tangentFromEntry, fallbackTangent));
+
+            float h1Tangent = math.sqrt(math.max(0.0f, h1Floor * h1Floor - h1Normal * h1Normal));
+            float3 b2 = ProjectOutsideHeadEllipsoid(
+                tieEntryPos - tieForward * h1Normal + tangentBackDir * h1Tangent,
+                headCenter,
+                clampedRadii,
+                minClearance);
+
+            if (math.distance(b2, tieEntryPos) < h1Floor * 0.5f)
+            {
+                b2 = ProjectOutsideHeadEllipsoid(
+                    tieEntryPos + tangentBackDir * h1Floor,
+                    headCenter,
+                    clampedRadii,
+                    minClearance);
+            }
+
+            return b2;
+        }
+
         private static float3 EvaluateScalpPathPoint(
             float u,
             float3 startPos,
@@ -318,13 +400,15 @@ namespace Babinski.Physics.Character
             float loftScale,
             float minClearance)
         {
+            float3 clampedRadii = math.max(headRadii, new float3(MinHeadEllipsoidRadiusMeters));
+
             // 2次球面ベジェ（SLERP ネスティング）で滑らかな頭表経路を生成
             float3 dirA = SlerpUnit(startDirEllipsoid, midDirEllipsoid, u);
             float3 dirB = SlerpUnit(midDirEllipsoid, targetDirEllipsoid, u);
             float3 dirOnSphere = SlerpUnit(dirA, dirB, u);
 
-            float3 surfacePoint = headCenter + dirOnSphere * headRadii;
-            float3 surfaceNormal = math.normalizesafe(dirOnSphere / headRadii, dirOnSphere);
+            float3 surfacePoint = headCenter + dirOnSphere * clampedRadii;
+            float3 surfaceNormal = math.normalizesafe(dirOnSphere / clampedRadii, dirOnSphere);
 
             // 生え際起点は実メッシュ位置へ滑らかに接続し、短距離カーブでの急峻なロフト段差を抑える
             float rootSnap = 1.0f - math.smoothstep(0.0f, 0.14f, u);
@@ -338,7 +422,7 @@ namespace Babinski.Physics.Character
                 rootSnap);
 
             // 頭部楕円球 SDF の内側へ貫通しないことを厳格保証
-            return ProjectOutsideHeadEllipsoid(pathPos, headCenter, headRadii, minClearance);
+            return ProjectOutsideHeadEllipsoid(pathPos, headCenter, clampedRadii, minClearance);
         }
 
         private static float3 ComputeSafeMidpointDirection(float3 startDir, float3 tieDir, ScalpRegion region)
