@@ -2273,7 +2273,7 @@ namespace Babinski.Physics.Solver
 
                     if (BodyContactSlotCounts[nodeIdx] > 0)
                     {
-                        ReleaseInactiveContactsForNode(nodeIdx, prevTau, currTau, contactMargin);
+                        ReleaseInactiveContactsForNode(nodeIdx, prevTau, currTau, contactMargin, muStatic, muDynamic);
                     }
                 }
             }
@@ -2497,12 +2497,20 @@ namespace Babinski.Physics.Solver
                 }
 
                 n = CosseratMath.NormalizeVec3DoubleToFloat(updatedNormal, n);
+                float3 dispQueryPos = contactKind == BodyContactKind.Node ? Positions[nodeIdx] : queryPos;
+                float3 bodyDisp = BodySdfCollision.EvaluateStickyBodyDisplacement(
+                    BodySdfRigPair,
+                    slot.PrimitiveIndex,
+                    primPose,
+                    prevTau,
+                    dispQueryPos,
+                    slot.BodyDisplacement);
 
                 float3 frictionApplied = slot.AccumulatedFrictionApplied;
                 float3 xFinal = BodySdfCollision.ApplyCoulombFrictionIncremental(
                     Positions[nodeIdx],
                     PrevPositions[nodeIdx],
-                    slot.BodyDisplacement,
+                    bodyDisp,
                     n,
                     slot.AccumulatedPushout,
                     ref frictionApplied,
@@ -2510,6 +2518,7 @@ namespace Babinski.Physics.Solver
                     muDynamic);
 
                 slot.Normal = n;
+                slot.BodyDisplacement = bodyDisp;
                 slot.AccumulatedFrictionApplied = frictionApplied;
                 slot.ActiveInCurrentPass = 1;
                 BodyContactSlots[baseIdx + s] = slot;
@@ -2517,7 +2526,13 @@ namespace Babinski.Physics.Solver
             }
         }
 
-        private void ReleaseInactiveContactsForNode(int nodeIdx, float prevTau, float currTau, float contactMargin)
+        private void ReleaseInactiveContactsForNode(
+            int nodeIdx,
+            float prevTau,
+            float currTau,
+            float contactMargin,
+            float muStatic,
+            float muDynamic)
         {
             int slotCount = BodyContactSlotCounts[nodeIdx];
             if (slotCount <= 0)
@@ -2596,6 +2611,57 @@ namespace Babinski.Physics.Solver
                 {
                     double3 safeN = CosseratMath.NormalizeVec3D((double3)candSample.Normal, double3.zero);
                     xCandidate = (float3)((double3)xCandidate + safeN * candPen);
+                }
+            }
+
+            // 残存アクティブ接触の摩擦コーンを同パス内で即時再検証し、Managed 版と完全同期させる
+            if (writeIdx > 0)
+            {
+                bool anyActiveReapplied = false;
+                for (int a = 0; a < writeIdx; a++)
+                {
+                    BodyContactFrictionSlot activeSlot = BodyContactSlots[baseIdx + a];
+                    if (activeSlot.AccumulatedPushout <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
+                    if (!math.all(math.isfinite(activeN)) || math.lengthsq(activeN) <= 0.5f)
+                    {
+                        continue;
+                    }
+
+                    float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
+                    xCandidate = BodySdfCollision.ApplyCoulombFrictionIncremental(
+                        xCandidate,
+                        PrevPositions[nodeIdx],
+                        activeSlot.BodyDisplacement,
+                        activeN,
+                        activeSlot.AccumulatedPushout,
+                        ref activeFriction,
+                        muStatic,
+                        muDynamic);
+
+                    activeSlot.Normal = activeN;
+                    activeSlot.AccumulatedFrictionApplied = activeFriction;
+                    BodyContactSlots[baseIdx + a] = activeSlot;
+                    anyActiveReapplied = true;
+                }
+
+                if (anyActiveReapplied)
+                {
+                    float dAfterReapply = BodySdfEvaluator.EvaluateDistance(BodySdfRigPair, currTau, xCandidate);
+                    if (math.isfinite(dAfterReapply) && dAfterReapply < contactMargin)
+                    {
+                        SdfSample afterSample = BodySdfEvaluator.Evaluate(BodySdfRigPair, prevTau, currTau, xCandidate);
+                        double afterPen = (double)contactMargin - (double)afterSample.Distance;
+                        if (afterPen > 0.0 && math.isfinite(afterPen))
+                        {
+                            double3 safeAfterN = CosseratMath.NormalizeVec3D((double3)afterSample.Normal, double3.zero);
+                            xCandidate = (float3)((double3)xCandidate + safeAfterN * afterPen);
+                        }
+                    }
                 }
             }
 
