@@ -46,7 +46,9 @@ namespace Babinski.Physics.Collision
         /// サブステップ内の累積垂直押し出し量 totalPushout と既適用摩擦補正ベクトル accumulatedFrictionApplied を用いて、
         /// 複数反復（iter = 0..N）を跨いでも二重減算なく静止／動クーロン摩擦を厳密維持する。
         /// 静止摩擦から動摩擦へ遷移した際も累積接線補正を動摩擦上限 μ_d * P へ再クランプし、必要なら解放方向へ補正する。
-        /// 不正な法線（ゼロ長・NaN・Inf）が渡された場合も、既適用摩擦履歴を解放してゼロクリアする。
+        /// 不正な法線（ゼロ長・NaN・Inf）または totalPushout <= 0・非有限・muStatic <= 0 が渡された場合は、
+        /// 法線変化に伴う法線成分の取りこぼしを防ぐため既適用摩擦ベクトルを全成分そのまま解放してゼロクリアする
+        /// （接触面非貫通ガードが必要な経路では <see cref="ReleaseFrictionNonPenetrating"/> または合成 SDF 再検証で保護する）。
         /// </summary>
         public static float3 ApplyCoulombFrictionIncremental(
             float3 xNew,
@@ -73,9 +75,6 @@ namespace Babinski.Physics.Collision
             double3 n = rawN / math.sqrt(rawNLenSq);
             double3 xNewD = (double3)xNew;
 
-            // 既適用の累積摩擦補正ベクトルを現在の接触接平面へ射影する
-            double3 prevTang = safePrevApplied - math.dot(safePrevApplied, n) * n;
-
             double effectiveStatic = math.max(0.0, (double)muStatic);
             double effectiveDynamic = math.clamp((double)muDynamic, 0.0, effectiveStatic);
             double totalPushD = totalPushout;
@@ -83,8 +82,12 @@ namespace Babinski.Physics.Collision
             if (totalPushD <= 0.0 || !math.isfinite(totalPushD) || effectiveStatic <= 0.0)
             {
                 accumulatedFrictionApplied = float3.zero;
-                return (float3)(xNewD + prevTang);
+                // 法線変化時に既適用摩擦ベクトルの法線成分を落とさないよう、不正法線時と同一の全成分解放契約で戻す
+                return (float3)(xNewD + safePrevApplied);
             }
+
+            // 既適用の累積摩擦補正ベクトルを現在の接触接平面へ射影する
+            double3 prevTang = safePrevApplied - math.dot(safePrevApplied, n) * n;
 
             // 前サブステップのボディ表面移動を差し引いた接触面上の相対変位
             double3 dxRel = xNewD - ((double3)xPrev + (double3)bodyDisplacement);
@@ -356,10 +359,10 @@ namespace Babinski.Physics.Collision
                         }
                     }
 
-                    // 3. 今パスで消滅した接触スロットの摩擦寄与を解放しスロットを圧縮削除する
+                    // 3. 今パスで消滅した接触スロットの摩擦寄与を解放し、残存アクティブ接触の摩擦コーン整合を同パス内で再検証する
                     if (state.BodyContactSlotCounts[nodeIdx] > 0)
                     {
-                        ReleaseInactiveContactsForNode(state, nodeIdx, rigPair, prevTau, currTau, contactMargin);
+                        ReleaseInactiveContactsForNode(state, nodeIdx, rigPair, prevTau, currTau, contactMargin, muStatic, muDynamic);
                     }
                 }
             }
@@ -590,12 +593,20 @@ namespace Babinski.Physics.Collision
                 }
 
                 n = CosseratMath.NormalizeVec3DoubleToFloat(updatedNormal, n);
+                float3 dispQueryPos = contactKind == BodyContactKind.Node ? state.Positions[nodeIdx] : queryPos;
+                float3 bodyDisp = EvaluateStickyBodyDisplacement(
+                    rigPair,
+                    slot.PrimitiveIndex,
+                    primPose,
+                    prevTau,
+                    dispQueryPos,
+                    slot.BodyDisplacement);
 
                 float3 frictionApplied = slot.AccumulatedFrictionApplied;
                 float3 xFinal = ApplyCoulombFrictionIncremental(
                     state.Positions[nodeIdx],
                     state.PrevPositions[nodeIdx],
-                    slot.BodyDisplacement,
+                    bodyDisp,
                     n,
                     slot.AccumulatedPushout,
                     ref frictionApplied,
@@ -603,11 +614,52 @@ namespace Babinski.Physics.Collision
                     muDynamic);
 
                 slot.Normal = n;
+                slot.BodyDisplacement = bodyDisp;
                 slot.AccumulatedFrictionApplied = frictionApplied;
                 slot.ActiveInCurrentPass = 1;
                 state.BodyContactSlots[baseIdx + s] = slot;
                 state.Positions[nodeIdx] = xFinal;
             }
+        }
+
+        /// <summary>
+        /// sticky 再適用時のボディ表面変位を評価する（Burst 互換）。
+        /// 静止または純粋並進プリミティブでは剛体変位が位置非依存のためスロットのキャッシュ値を再利用し、
+        /// 回転プリミティブでは現在位置 <paramref name="queryPos"/> に対する剛体追従変位を倍精度で再評価して
+        /// 摩擦適用後の位置移動による変位ドリフト誤差を防ぐ。
+        /// </summary>
+        internal static float3 EvaluateStickyBodyDisplacement(
+            in BodySdfRigPair rigPair,
+            int primitiveIndex,
+            in SdfPrimitivePose currPose,
+            float prevTau,
+            float3 queryPos,
+            float3 cachedDisplacement)
+        {
+            BodySdfPrimitivePair prim = rigPair.GetPrimitiveOrDefault(primitiveIndex);
+            if (prim.Type == SdfPrimitiveType.None)
+            {
+                return cachedDisplacement;
+            }
+
+            SdfPrimitivePose prevPose = prim.Evaluate(prevTau);
+            if (math.all(prevPose.Rotation.value == currPose.Rotation.value))
+            {
+                return cachedDisplacement;
+            }
+
+            double3 wp = (double3)queryPos;
+            double3 relCurr = wp - (double3)currPose.Position;
+            double4 qPrevN = CosseratMath.NormalizeQuatD((double4)prevPose.Rotation.value);
+            double4 qCurrN = CosseratMath.NormalizeQuatD((double4)currPose.Rotation.value);
+            double4 deltaRot = CosseratMath.MulQuatD(qPrevN, CosseratMath.ConjQuatD(qCurrN));
+            double3 qXyz = deltaRot.xyz;
+            double qW = deltaRot.w;
+            double3 t = 2.0 * math.cross(qXyz, relCurr);
+            double3 rotatedRel = relCurr + qW * t + math.cross(qXyz, t);
+            double3 primDisp = ((double3)currPose.Position - (double3)prevPose.Position) + (relCurr - rotatedRel);
+            float3 result = (float3)primDisp;
+            return math.all(math.isfinite(result)) ? result : cachedDisplacement;
         }
 
         internal static bool TryGetNearPrimitivePose(
@@ -645,13 +697,20 @@ namespace Babinski.Physics.Collision
             return true;
         }
 
+        /// <summary>
+        /// 今パスで非アクティブとなった接触スロットの既適用摩擦を解放・圧縮削除する。
+        /// 解放ベクトルの接線成分によって残存アクティブ接触の摩擦コーン整合が次パスまで遅延しないよう、
+        /// 解放後に残存アクティブスロットへ即時クーロン摩擦再検証を行い、最終的な非貫通を合成 SDF 再検証で担保する。
+        /// </summary>
         private static void ReleaseInactiveContactsForNode(
             PonytailState state,
             int nodeIdx,
             in BodySdfRigPair rigPair,
             float prevTau,
             float currTau,
-            float contactMargin)
+            float contactMargin,
+            float muStatic,
+            float muDynamic)
         {
             int slotCount = state.BodyContactSlotCounts[nodeIdx];
             if (slotCount <= 0)
@@ -722,7 +781,7 @@ namespace Babinski.Physics.Collision
 
             float3 xCandidate = (float3)((double3)state.Positions[nodeIdx] + totalRelease);
 
-            // 解放移動で合成 SDF へ再貫通しないことを最終検証（凹継ぎ目等の安全ガード）
+            // 解放移動で合成 SDF へ再貫通しないことを検証（凹継ぎ目等の安全ガード）
             float dCand = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
             if (math.isfinite(dCand) && dCand < contactMargin)
             {
@@ -732,6 +791,58 @@ namespace Babinski.Physics.Collision
                 {
                     double3 safeN = CosseratMath.NormalizeVec3D((double3)candSample.Normal, double3.zero);
                     xCandidate = (float3)((double3)xCandidate + safeN * candPen);
+                }
+            }
+
+            // 残存アクティブ接触の摩擦コーンを同パス内で即時再検証し、非アクティブ解放の接線成分によるスリップ漏れを防ぐ
+            if (writeIdx > 0)
+            {
+                bool anyActiveReapplied = false;
+                for (int a = 0; a < writeIdx; a++)
+                {
+                    BodyContactFrictionSlot activeSlot = state.BodyContactSlots[baseIdx + a];
+                    if (activeSlot.AccumulatedPushout <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 activeN = CosseratMath.NormalizeVec3DoubleToFloat(activeSlot.Normal, float3.zero);
+                    if (!math.all(math.isfinite(activeN)) || math.lengthsq(activeN) <= 0.5f)
+                    {
+                        continue;
+                    }
+
+                    float3 activeFriction = activeSlot.AccumulatedFrictionApplied;
+                    xCandidate = ApplyCoulombFrictionIncremental(
+                        xCandidate,
+                        state.PrevPositions[nodeIdx],
+                        activeSlot.BodyDisplacement,
+                        activeN,
+                        activeSlot.AccumulatedPushout,
+                        ref activeFriction,
+                        muStatic,
+                        muDynamic);
+
+                    activeSlot.Normal = activeN;
+                    activeSlot.AccumulatedFrictionApplied = activeFriction;
+                    state.BodyContactSlots[baseIdx + a] = activeSlot;
+                    anyActiveReapplied = true;
+                }
+
+                // 曲面 SDF 上での接線摩擦再適用に伴う微小貫通も最終ガードで確実に除去する
+                if (anyActiveReapplied)
+                {
+                    float dAfterReapply = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
+                    if (math.isfinite(dAfterReapply) && dAfterReapply < contactMargin)
+                    {
+                        SdfSample afterSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, xCandidate);
+                        double afterPen = (double)contactMargin - (double)afterSample.Distance;
+                        if (afterPen > 0.0 && math.isfinite(afterPen))
+                        {
+                            double3 safeAfterN = CosseratMath.NormalizeVec3D((double3)afterSample.Normal, double3.zero);
+                            xCandidate = (float3)((double3)xCandidate + safeAfterN * afterPen);
+                        }
+                    }
                 }
             }
 
