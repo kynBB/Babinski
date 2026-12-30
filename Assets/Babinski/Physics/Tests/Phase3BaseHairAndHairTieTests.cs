@@ -14,6 +14,35 @@ namespace Babinski.Physics.Tests
     /// </summary>
     public sealed class Phase3BaseHairAndHairTieTests
     {
+        // 以下はいずれも design_spec_v2.md / BaseHairGenerationConfig 由来ではなく、テスト専用の回帰ガード定数。
+        // 内部節点の縮退（零長セグメント）を黙殺せずに検出する下限長 1 µm [m]。
+        private const float MinNonDegenerateSegmentLengthMeters = 1.0e-6f;
+
+        // 頭皮 SLERP 測地線区間（u <= TieEntryBlendStart）の隣接折れ角上限 [deg]（仕様外の回帰ガード値）。
+        // NodesPerCurve=21 での滑らかな離散曲率（約 9〜12 deg/step）に領域別中間点曲率・生え際スナップ遷移の
+        // マージンを加味し、正常な曲線を通しつつ急峻なキンクや中間点反転を検知できる 35 deg を採用している。
+        private const float MaxAllowedScalpSectionBendDeg = 35.0f;
+
+        // 結び目進入ベジェ区間（u > TieEntryBlendStart）の隣接折れ角上限 [deg]（仕様外の回帰ガード値）。
+        // 残り約 24% の区間長で頭皮接線方向から TieFrame.ForwardAxis へほぼ直角に立ち上げる構造のため、
+        // 急カーブ立ち上がりを許容しつつ 90 deg 以上のヘアピン折り返しを弾く 80 deg を採用している。
+        private const float MaxAllowedTieEntryBendDeg = 80.0f;
+
+        // 終端クリアランス零時の 3 次ベジェ終端接線速度 |B'(1)| 下限 [m]（仕様外の回帰ガード値）。
+        // ComputeTieEntryBezierControlPoint の最小ハンドル下限 h1Floor = 0.004 m における |B'(1)| = 3*|b3-b2| >= 0.012 m を
+        // 基準に、有限差分近似（ds）および楕円球外側射影による目減りを吸収する約 2/3 マージンとして 0.008 m を採用
+        // （b2 == b3 へ潰れた零化ケースは確実に不合格となる）。
+        private const float MinNonCollapsedBezierEndTangentSpeedMeters = 0.008f;
+
+        // 退化フォールバック検証の最小リング半径 [m]（仕様外の非崩壊ガード値）。
+        // TieBundleDiskRadiusMeters（既定 10.5 mm、最小クランプ 3 mm）に対し、内部リング比率へ依存させずに
+        // 零ベクトル崩壊（~0 mm）と正規化単位方向フォールバックを分離する 1 mm 下限。
+        private const float MinDegenerateFallbackRingRadiusMeters = 1.0e-3f;
+
+        // 退化／非退化フォールバック間のリング半径一致許容誤差 [m]（仕様外の比較マージン）。
+        // float32 丸めおよび曲率のある楕円球外側射影の微差を吸収しつつ、非単位スケーリング回帰を検知する 0.5 mm。
+        private const float DegenerateFallbackRingRadiusToleranceMeters = 5.0e-4f;
+
         [Test]
         public void ScalpBaseHairGenerator_ConvergesSmoothlyOutsideSkullAcrossHighMidLowTieElevations()
         {
@@ -85,15 +114,21 @@ namespace Babinski.Physics.Tests
                         float3 currSeg = outputNodes[baseIdx + k + 1].LocalPosition - outputNodes[baseIdx + k].LocalPosition;
                         float prevLen = math.length(prevSeg);
                         float currLen = math.length(currSeg);
-                        if (prevLen <= 1e-6f || currLen <= 1e-6f)
-                        {
-                            continue;
-                        }
+                        Assert.Greater(
+                            prevLen,
+                            MinNonDegenerateSegmentLengthMeters,
+                            $"Degenerate (near-zero) previous segment at elev={elevDeg}, curve={c}, node={k}: prevLen={prevLen:E3} m");
+                        Assert.Greater(
+                            currLen,
+                            MinNonDegenerateSegmentLengthMeters,
+                            $"Degenerate (near-zero) next segment at elev={elevDeg}, curve={c}, node={k}: currLen={currLen:E3} m");
 
                         float cosAngle = math.clamp(math.dot(prevSeg / prevLen, currSeg / currLen), -1.0f, 1.0f);
                         float bendAngleDeg = math.degrees(math.acos(cosAngle));
                         float uNode = (float)k / (nodesPerCurve - 1);
-                        float maxAllowedBendDeg = uNode <= cfg.TieEntryBlendStart ? 35.0f : 80.0f;
+                        float maxAllowedBendDeg = uNode <= cfg.TieEntryBlendStart
+                            ? MaxAllowedScalpSectionBendDeg
+                            : MaxAllowedTieEntryBendDeg;
                         Assert.Less(
                             bendAngleDeg,
                             maxAllowedBendDeg,
@@ -175,7 +210,7 @@ namespace Babinski.Physics.Tests
             float endPlaneRadius = math.length(endPlaneOffset);
             Assert.Greater(
                 endPlaneRadius,
-                1.0e-3f,
+                MinDegenerateFallbackRingRadiusMeters,
                 "Degenerate tiePlaneDir fallback must not collapse to the tiePos center.");
             Assert.LessOrEqual(
                 endPlaneRadius,
@@ -215,7 +250,7 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(
                 refPlaneRadius,
                 endPlaneRadius,
-                5.0e-4f,
+                DegenerateFallbackRingRadiusToleranceMeters,
                 "Degenerate fallback ring radius must match the unit-normalized non-degenerate branch for the same direction and region.");
 
             // 極小頭半径（0.005 m < 0.03 m）でも距離評価・外側射影が 0.03 m 基準で整合して有限・非貫通であること
@@ -318,15 +353,21 @@ namespace Babinski.Physics.Tests
                 float3 currSeg = outputNodes[k + 1].LocalPosition - outputNodes[k].LocalPosition;
                 float prevLen = math.length(prevSeg);
                 float currLen = math.length(currSeg);
-                if (prevLen <= 1e-6f || currLen <= 1e-6f)
-                {
-                    continue;
-                }
+                Assert.Greater(
+                    prevLen,
+                    MinNonDegenerateSegmentLengthMeters,
+                    $"Degenerate (near-zero) previous segment on zero-clearance tie entry at node {k}: prevLen={prevLen:E3} m");
+                Assert.Greater(
+                    currLen,
+                    MinNonDegenerateSegmentLengthMeters,
+                    $"Degenerate (near-zero) next segment on zero-clearance tie entry at node {k}: currLen={currLen:E3} m");
 
                 float cosAngle = math.clamp(math.dot(prevSeg / prevLen, currSeg / currLen), -1.0f, 1.0f);
                 float bendAngleDeg = math.degrees(math.acos(cosAngle));
                 float uNode = (float)k / (cfg.NodesPerCurve - 1);
-                float maxAllowedBendDeg = uNode <= cfg.TieEntryBlendStart ? 35.0f : 80.0f;
+                float maxAllowedBendDeg = uNode <= cfg.TieEntryBlendStart
+                    ? MaxAllowedScalpSectionBendDeg
+                    : MaxAllowedTieEntryBendDeg;
                 Assert.Less(
                     bendAngleDeg,
                     maxAllowedBendDeg,
@@ -340,7 +381,7 @@ namespace Babinski.Physics.Tests
                 outputNodes[cfg.NodesPerCurve - 2].LocalPosition) / ds;
             Assert.GreaterOrEqual(
                 endTangentSpeed,
-                0.008f,
+                MinNonCollapsedBezierEndTangentSpeedMeters,
                 $"Zero-clearance cubic Bezier terminal tangent collapsed (estimated |B'(1)|={endTangentSpeed:F5} m).");
 
             float3 endForward = math.mul(outputNodes[cfg.NodesPerCurve - 1].LocalRotation, new float3(0.0f, 0.0f, 1.0f));
@@ -710,6 +751,9 @@ namespace Babinski.Physics.Tests
 
             // Issue #41 回帰: ウォームアップ済み配列への毛量スイープ更新が完全 Zero-GC であることを実測検証
             // （計測区間内には Assert・文字列補間を一切置かない）
+            // 注意: GC.GetAllocatedBytesForCurrentThread() が未対応または常に 0 を返すプラットフォーム／ランタイムでは、
+            // 本アサートはマネージド割当を検知できず空振り（常時 PASS）となり得る。
+            // Unity Editor / 対応 .NET 環境での回帰ガードとして扱い、0 を返す環境では Unity Profiler（GC.Alloc）で補完検証すること。
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
             for (int k = 0; k < volumeSweep.Length; k++)
             {
