@@ -350,6 +350,335 @@ namespace Babinski.Physics.Tests
         }
 
         [Test]
+        public void BodySdfCollision_ReleasePathWithChangedNormalReleasesFullPriorFrictionVector()
+        {
+            // Issue #53 (PR #51 サイクル3 Part 1 Minor 1) 回帰:
+            // totalPushout <= 0 または muStatic <= 0 の解放路で法線が前回接触面から変化していても、
+            // safePrevApplied の法線成分を取りこぼさず全成分解放してゼロクリアすることを検証する
+            float3 xNew = new float3(0.010f, 0.005f, 0.020f);
+            float3 tiltedNormal = math.normalize(new float3(0.0f, 1.0f, 1.0f));
+
+            // ケース A: totalPushout == 0（法線方向正成分を持つ既適用摩擦ベクトル）
+            float3 appliedZeroPush = new float3(0.002f, 0.003f, -0.001f);
+            float3 expectedZeroPush = xNew + appliedZeroPush;
+            float3 resultZeroPush = BodySdfCollision.ApplyCoulombFrictionIncremental(
+                xNew,
+                float3.zero,
+                float3.zero,
+                tiltedNormal,
+                totalPushout: 0.0f,
+                ref appliedZeroPush,
+                muStatic: 0.45f,
+                muDynamic: 0.30f);
+
+            Assert.AreEqual(0.0f, math.length(appliedZeroPush), 1.0e-7f, "totalPushout <= 0 must zero-clear accumulated friction.");
+            Assert.Less(
+                math.distance(expectedZeroPush, resultZeroPush),
+                1.0e-6f,
+                $"totalPushout <= 0 must release full prior friction including normal component (got={resultZeroPush}, expected={expectedZeroPush}).");
+
+            // ケース B: muStatic == 0（法線方向負成分を持つ既適用摩擦ベクトル）
+            float3 appliedZeroMu = new float3(0.002f, -0.003f, -0.001f);
+            float3 expectedZeroMu = xNew + appliedZeroMu;
+            float3 resultZeroMu = BodySdfCollision.ApplyCoulombFrictionIncremental(
+                xNew,
+                float3.zero,
+                float3.zero,
+                tiltedNormal,
+                totalPushout: 0.005f,
+                ref appliedZeroMu,
+                muStatic: 0.0f,
+                muDynamic: 0.0f);
+
+            Assert.AreEqual(0.0f, math.length(appliedZeroMu), 1.0e-7f, "muStatic <= 0 must zero-clear accumulated friction.");
+            Assert.Less(
+                math.distance(expectedZeroMu, resultZeroMu),
+                1.0e-6f,
+                $"muStatic <= 0 must release full prior friction including normal component (got={resultZeroMu}, expected={expectedZeroMu}).");
+        }
+
+        [Test]
+        public void BodySdfCollision_StickyReapplicationOnRotatingPrimitiveRefreshesBodyDisplacement()
+        {
+            // Issue #53 (PR #51 サイクル3 Part 1 Minor 2) 回帰:
+            // 回転プリミティブ上の sticky 再適用時に古いキャッシュ変位を使わず、現在位置の剛体回転変位へ更新されることを検証する
+            HairProfile singleRod = HairProfile.Default;
+            singleRod.RodCount = 1;
+            singleRod.SegmentsPerRod = 2;
+            singleRod.RootRadiusMeters = 0.005f;
+            singleRod.MidRadiusMeters = 0.005f;
+            singleRod.TipRadiusMeters = 0.005f;
+
+            SolverConfig cfg = SolverConfig.Default;
+            cfg.BodySurfaceClearanceMeters = 0.0f;
+            cfg.BodyStaticFriction = 0.45f;
+            cfg.BodyDynamicFriction = 0.30f;
+
+            BodySdfRigPair rotRig = BodySdfRigPair.Empty;
+            rotRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose prevPose = new SdfPrimitivePose(float3.zero, quaternion.identity, new float3(1.0f, 1.0f, 1.0f));
+            SdfPrimitivePose currPose = new SdfPrimitivePose(float3.zero, quaternion.RotateY(0.1f), new float3(1.0f, 1.0f, 1.0f));
+            rotRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = prevPose, Curr = currPose });
+
+            using var state = new PonytailState(singleRod, Allocator.Temp);
+            int n1 = state.GetNodeIndex(0, 1);
+            int n2 = state.GetNodeIndex(0, 2);
+            state.Positions[n2] = new float3(5.0f, 5.0f, 5.0f);
+            state.PrevPositions[n2] = state.Positions[n2];
+
+            // Pass 1: 球面 +Z 側 (0, 0, 1.003) で 2 mm 貫通させ初期スロットを生成
+            float3 p1 = new float3(0.0f, 0.0f, 1.003f);
+            state.PrevPositions[n1] = p1;
+            state.Positions[n1] = p1;
+            BodySdfCollision.Project(state, rotRig, cfg, 0.0f, 1.0f);
+
+            Assert.AreEqual(1, state.BodyContactSlotCounts[n1], "Rotating sphere contact must create 1 contact slot.");
+            float3 cachedDispAfterPass1 = state.BodyContactSlots[state.GetBodyContactSlotIndex(n1, 0)].BodyDisplacement;
+
+            // Pass 2: 球面直上 +0.05 mm かつ方位角 0.2 rad (cos 0.2 ≈ 0.980 >= 0.95) へ移動し sticky 再適用を発生させる
+            float theta = 0.2f;
+            float3 p2 = new float3(math.sin(theta), 0.0f, math.cos(theta)) * 1.00505f;
+            float3 expectedDispAtP2 = BodySdfEvaluator.Evaluate(rotRig, 0.0f, 1.0f, p2).BodyDisplacement;
+            Assert.Greater(
+                math.distance(cachedDispAfterPass1, expectedDispAtP2),
+                1.0e-2f,
+                "Test geometry must create a clear difference between cached and updated rotating-surface displacements.");
+
+            state.Positions[n1] = p2;
+            BodySdfCollision.Project(state, rotRig, cfg, 0.0f, 1.0f);
+
+            Assert.AreEqual(1, state.BodyContactSlotCounts[n1], "Sticky contact slot must remain active on rotating sphere.");
+            float3 refreshedDispAfterPass2 = state.BodyContactSlots[state.GetBodyContactSlotIndex(n1, 0)].BodyDisplacement;
+            Assert.Less(
+                math.distance(refreshedDispAfterPass2, expectedDispAtP2),
+                1.0e-5f,
+                $"Sticky reapplication on rotating primitive must refresh BodyDisplacement at queryPos (got={refreshedDispAfterPass2}, expected={expectedDispAtP2}).");
+        }
+
+        [Test]
+        public void BodySdfCollision_InactiveContactReleaseReverifiesRemainingActiveFrictionCone()
+        {
+            // Issue #53 (PR #51 サイクル3 Part 1 Minor 3) 回帰:
+            // 床＋壁の2接触共存後に壁だけ消滅して床接線方向へ摩擦が解放されたとき、
+            // 残存アクティブ床接触のクーロン摩擦コーンが同パス内で即時再検証されることを検証する
+            HairProfile singleRod = HairProfile.Default;
+            singleRod.RodCount = 1;
+            singleRod.SegmentsPerRod = 2;
+            singleRod.RootRadiusMeters = 0.005f;
+            singleRod.MidRadiusMeters = 0.005f;
+            singleRod.TipRadiusMeters = 0.005f;
+
+            SolverConfig cfg = SolverConfig.Default;
+            cfg.BodySurfaceClearanceMeters = 0.0f;
+            cfg.BodyStaticFriction = 0.45f;
+            cfg.BodyDynamicFriction = 0.30f;
+
+            // prim 0: 床（x = 1.005 上で表面 y = 1.000, margin 込み y = 1.005）
+            // prim 1: 壁（y = 1.00508 上で表面 x = 0.998, margin 込み x = 1.003）
+            BodySdfRigPair twoPrimRig = BodySdfRigPair.Empty;
+            twoPrimRig.SmoothMinK = 0.0f;
+            SdfPrimitivePose floorPose = new SdfPrimitivePose(new float3(1.005f, 0.0f, 0.0f), quaternion.identity, new float3(1.0f, 1.0f, 1.0f));
+            SdfPrimitivePose wallPose = new SdfPrimitivePose(new float3(-0.002f, 1.00508f, 0.0f), quaternion.identity, new float3(1.0f, 1.0f, 1.0f));
+            twoPrimRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = floorPose, Curr = floorPose });
+            twoPrimRig.SetPrimitive(1, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = wallPose, Curr = wallPose });
+
+            using var state = new PonytailState(singleRod, Allocator.Temp);
+            int n1 = state.GetNodeIndex(0, 1);
+            int n2 = state.GetNodeIndex(0, 2);
+            state.Positions[n2] = new float3(5.0f, 5.0f, 5.0f);
+            state.PrevPositions[n2] = state.Positions[n2];
+
+            // Pass 1: 床 prim 0 のみへ大きな垂直押し出し pushY = 0.010 m（床の静止摩擦コーン半径 = 0.0045 m）
+            state.PrevPositions[n1] = new float3(1.005f, 1.005f, 0.0f);
+            state.Positions[n1] = new float3(1.005f, 0.995f, 0.0f);
+            BodySdfCollision.Project(state, twoPrimRig, cfg, 0.0f, 1.0f);
+            Assert.AreEqual(1, state.BodyContactSlotCounts[n1]);
+
+            // Pass 2: 床 sticky 帯を維持しつつ壁 prim 1 へ貫通 (pushX = 0.002) ＋ Z 滑り +0.0008（壁スロットが Z 摩擦を保持）
+            state.Positions[n1] = new float3(1.001f, 1.00508f, 0.0008f);
+            BodySdfCollision.Project(state, twoPrimRig, cfg, 0.0f, 1.0f);
+            Assert.AreEqual(2, state.BodyContactSlotCounts[n1], "Floor and wall contacts must coexist before wall release.");
+
+            float wallFrictionZ = 0.0f;
+            float floorFrictionZBefore = 0.0f;
+            for (int s = 0; s < state.BodyContactSlotCounts[n1]; s++)
+            {
+                BodyContactFrictionSlot slot = state.BodyContactSlots[state.GetBodyContactSlotIndex(n1, s)];
+                if (slot.PrimitiveIndex == 1)
+                {
+                    wallFrictionZ = slot.AccumulatedFrictionApplied.z;
+                }
+                else if (slot.PrimitiveIndex == 0)
+                {
+                    floorFrictionZBefore = slot.AccumulatedFrictionApplied.z;
+                }
+            }
+
+            Assert.Greater(wallFrictionZ, 0.0005f, "Wall slot must hold the Z friction prior to disappearance.");
+            Assert.Less(math.abs(floorFrictionZBefore), 1.0e-4f, "Floor slot should not yet carry Z friction while wall holds it.");
+
+            // Pass 3: 壁から離脱しつつ床 sticky 帯を維持 -> 壁の Z 摩擦解放が同パス内で床の静止摩擦コーンに即時捕捉されること
+            state.Positions[n1] = new float3(1.005f, 1.00508f, 0.0f);
+            BodySdfCollision.Project(state, twoPrimRig, cfg, 0.0f, 1.0f);
+
+            Assert.AreEqual(1, state.BodyContactSlotCounts[n1], "Only the active floor slot must remain after wall disappears.");
+            BodyContactFrictionSlot remainingFloorSlot = state.BodyContactSlots[state.GetBodyContactSlotIndex(n1, 0)];
+            Assert.AreEqual(0, remainingFloorSlot.PrimitiveIndex, "Remaining active slot must be floor primitive 0.");
+            Assert.AreEqual(
+                0.0f,
+                state.Positions[n1].z,
+                1.0e-4f,
+                $"Immediate active-cone re-verification must prevent Z slip after inactive wall friction release (z={state.Positions[n1].z:F6}).");
+            Assert.Greater(
+                remainingFloorSlot.AccumulatedFrictionApplied.z,
+                0.0006f,
+                $"Remaining active floor slot must absorb the released tangential Z slip within its static cone (floorFrictionZ={remainingFloorSlot.AccumulatedFrictionApplied.z:F6}).");
+        }
+
+        [Test]
+        public void BodySdfCollision_InactiveContactReleaseConvergesTwoNonOrthogonalActiveSlotsAndReleasesDegenerateSlot()
+        {
+            // Issue #53 §7 Round 2 回帰:
+            // Case A: 非直交（60°）の2アクティブ接触残存中に第3接触が消滅したとき、
+            //         正規化法線の有界反復クランプ＆摩擦コーン再検証により再貫通ゼロかつ両アクティブコーンが同パス内で収束すること。
+            // Case B: AccumulatedPushout <= 0 または不正法線＋非ゼロ摩擦の退化スロットが存在しても、
+            //         残留摩擦を解放・ゼロクリアしスロットが確実に解消されること。
+            HairProfile singleRod = HairProfile.Default;
+            singleRod.RodCount = 1;
+            singleRod.SegmentsPerRod = 2;
+            singleRod.RootRadiusMeters = 0.005f;
+            singleRod.MidRadiusMeters = 0.005f;
+            singleRod.TipRadiusMeters = 0.005f;
+
+            SolverConfig cfg = SolverConfig.Default;
+            cfg.BodySurfaceClearanceMeters = 0.0f;
+            cfg.BodyStaticFriction = 0.45f;
+            cfg.BodyDynamicFriction = 0.30f;
+            float contactMargin = 0.005f;
+
+            // Case A: 3つの単位球プリミティブ（SmoothMinK = 0）
+            // prim 0: 床（原点で法線 (0, 1, 0)）
+            // prim 1: 60°傾斜面（原点で法線 (sin 60°, cos 60°, 0) ≈ (0.8660, 0.5, 0)）
+            // prim 2: +Z 壁（z = +0.0005 で表面）
+            BodySdfRigPair triRig = BodySdfRigPair.Empty;
+            triRig.SmoothMinK = 0.0f;
+            float s60 = 0.8660254f;
+            float c60 = 0.5f;
+            SdfPrimitivePose pose0 = new SdfPrimitivePose(new float3(0.0f, -1.005f, 0.0f), quaternion.identity, new float3(1.0f, 1.0f, 1.0f));
+            SdfPrimitivePose pose1 = new SdfPrimitivePose(new float3(-1.005f * s60, -1.005f * c60, 0.0f), quaternion.identity, new float3(1.0f, 1.0f, 1.0f));
+            SdfPrimitivePose pose2 = new SdfPrimitivePose(new float3(0.0f, 0.0f, -1.0055f), quaternion.identity, new float3(1.0f, 1.0f, 1.0f));
+            triRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = pose0, Curr = pose0 });
+            triRig.SetPrimitive(1, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = pose1, Curr = pose1 });
+            triRig.SetPrimitive(2, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = pose2, Curr = pose2 });
+
+            using (var state = new PonytailState(singleRod, Allocator.Temp))
+            {
+                int n1 = state.GetNodeIndex(0, 1);
+                int n2 = state.GetNodeIndex(0, 2);
+                state.Positions[n2] = new float3(5.0f, 5.0f, 5.0f);
+                state.PrevPositions[n2] = state.Positions[n2];
+
+                // Pass 1: prim 0 のみ貫通（prim 1・2 は外側）
+                state.PrevPositions[n1] = new float3(0.0001f, 0.0f, 0.0f);
+                state.Positions[n1] = new float3(0.004f, -0.004f, 0.0f);
+                BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
+                Assert.AreEqual(1, state.BodyContactSlotCounts[n1], "Pass 1 must create prim 0 slot.");
+
+                // Pass 2: prim 1 押し出し後がコーナー (0.00008, 0.00008, 0) へ着地し prim 0 sticky 帯を維持（非直交 2 スロット共存）
+                state.Positions[n1] = new float3(-0.002518f, -0.00142f, 0.0f);
+                BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
+                Assert.AreEqual(2, state.BodyContactSlotCounts[n1], "Pass 2 must keep prim 0 and prim 1 coexisting.");
+
+                // Pass 3: prim 0・1 を sticky 帯に保ったまま prim 2（+Z 壁）へ貫通し非ゼロ X 摩擦（-0.0005 m 級）を蓄積させる
+                state.Positions[n1] = new float3(-0.00040f, 0.00008f, -0.002f);
+                BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
+                Assert.AreEqual(3, state.BodyContactSlotCounts[n1], "Pass 3 must have 3 coexisting slots before prim 2 disappears.");
+
+                float prim2FrictionLen = 0.0f;
+                for (int s = 0; s < state.BodyContactSlotCounts[n1]; s++)
+                {
+                    BodyContactFrictionSlot slot = state.BodyContactSlots[state.GetBodyContactSlotIndex(n1, s)];
+                    if (slot.PrimitiveIndex == 2)
+                    {
+                        prim2FrictionLen = math.length(slot.AccumulatedFrictionApplied);
+                    }
+                }
+
+                Assert.Greater(prim2FrictionLen, 1.0e-4f, "Disappearing prim 2 must hold nonzero friction before release.");
+
+                // Pass 4: prim 2 から離脱（prim 0・1 は sticky 帯維持）-> 非直交 2 スロットが同パス内で収束・非貫通維持
+                state.Positions[n1] = new float3(0.00008f, 0.00008f, 0.003f);
+                BodySdfCollision.Project(state, triRig, cfg, 0.0f, 1.0f);
+
+                Assert.AreEqual(2, state.BodyContactSlotCounts[n1], "Only the 2 non-orthogonal active slots must survive after prim 2 releases.");
+                float finalDist = BodySdfEvaluator.EvaluateDistance(triRig, 1.0f, state.Positions[n1]);
+                Assert.GreaterOrEqual(
+                    finalDist,
+                    contactMargin - 1.0e-5f,
+                    $"Converged release with 2 non-orthogonal active slots must not re-penetrate composite SDF (d={finalDist:F6}, margin={contactMargin:F6}).");
+
+                // 残存する両アクティブスロットに対して摩擦再評価してもほぼ不動であることを確認
+                for (int s = 0; s < state.BodyContactSlotCounts[n1]; s++)
+                {
+                    BodyContactFrictionSlot activeSlot = state.BodyContactSlots[state.GetBodyContactSlotIndex(n1, s)];
+                    Assert.IsTrue(activeSlot.PrimitiveIndex == 0 || activeSlot.PrimitiveIndex == 1);
+                    float3 probeFriction = activeSlot.AccumulatedFrictionApplied;
+                    float3 xReeval = BodySdfCollision.ApplyCoulombFrictionIncremental(
+                        state.Positions[n1],
+                        state.PrevPositions[n1],
+                        activeSlot.BodyDisplacement,
+                        activeSlot.Normal,
+                        activeSlot.AccumulatedPushout,
+                        ref probeFriction,
+                        cfg.BodyStaticFriction,
+                        cfg.BodyDynamicFriction);
+                    Assert.Less(
+                        math.distance(state.Positions[n1], xReeval),
+                        1.0e-4f,
+                        $"Surviving non-orthogonal slot {activeSlot.PrimitiveIndex} cone must already be converged (delta={math.distance(state.Positions[n1], xReeval):F6}).");
+                }
+            }
+
+            // Case B: 退化スロット（AccumulatedPushout == 0 / 不正法線 float3.zero ＋ 非ゼロ摩擦）が確実に解放・消去されること
+            BodySdfRigPair singleFloor = BodySdfRigPair.Empty;
+            singleFloor.SmoothMinK = 0.0f;
+            singleFloor.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = pose0, Curr = pose0 });
+
+            using (var degState = new PonytailState(singleRod, Allocator.Temp))
+            {
+                int n1 = degState.GetNodeIndex(0, 1);
+                int n2 = degState.GetNodeIndex(0, 2);
+                degState.Positions[n2] = new float3(5.0f, 5.0f, 5.0f);
+                degState.PrevPositions[n2] = degState.Positions[n2];
+
+                float3 startPos = new float3(0.0f, 0.02f, 0.0f);
+                float3 staleFriction = new float3(0.0005f, 0.0002f, -0.0001f);
+                degState.PrevPositions[n1] = startPos;
+                degState.Positions[n1] = startPos;
+                degState.BodyContactSlotCounts[n1] = 1;
+                degState.BodyContactSlots[degState.GetBodyContactSlotIndex(n1, 0)] = new BodyContactFrictionSlot
+                {
+                    PrimitiveIndex = 0,
+                    SubKey = -1,
+                    ContactKind = BodyContactKind.Node,
+                    ActiveInCurrentPass = 1,
+                    AccumulatedPushout = 0.0f,
+                    AccumulatedFrictionApplied = staleFriction,
+                    Normal = float3.zero,
+                    BodyDisplacement = float3.zero
+                };
+
+                BodySdfCollision.Project(degState, singleFloor, cfg, 0.0f, 1.0f);
+
+                Assert.AreEqual(0, degState.BodyContactSlotCounts[n1], "Degenerate slot must be cleared.");
+                Assert.Less(
+                    math.distance(degState.Positions[n1], startPos + staleFriction),
+                    1.0e-6f,
+                    $"Degenerate slot must release its full stale friction vector (got={degState.Positions[n1]}, expected={startPos + staleFriction}).");
+            }
+        }
+
+        [Test]
         public void PonytailSolver_16RodBundleAndSudden90TurnStayUnderHalfPercentLengthError()
         {
             HairProfile profile = HairProfile.Default; // 16 rods x 20 segs, L=0.40 m
@@ -793,7 +1122,9 @@ namespace Babinski.Physics.Tests
         [Test]
         public void PonytailSolver_FinalGuardReevaluatesAllFourViolationsAfterLastProjection()
         {
-            // §7 Major C-2 回帰: 最終ガード後に4違反量が最終状態から再計測され、LastFinalViolations と独立計測が一致すること
+            // §7 Major C-2 / Issue #53 回帰:
+            // 最終ガード後に4違反量（長さ・Body 節点＆中点 SDF・動的球・反発）が最終状態から再計測され、
+            // LastFinalViolations と独立ヘルパー計測が一致すること
             HairProfile profile = HairProfile.Default;
             profile.RodCount = 2;
             profile.SegmentsPerRod = 6;
@@ -811,7 +1142,7 @@ namespace Babinski.Physics.Tests
             SdfPrimitivePose spherePose = new SdfPrimitivePose(new float3(0.0f, 1.0f, 0.0f), quaternion.identity, new float3(0.10f, 0.10f, 0.10f));
             sphereRig.SetPrimitive(0, new BodySdfPrimitivePair { Type = SdfPrimitiveType.Ellipsoid, Prev = spherePose, Curr = spherePose });
 
-            // Sub-case A: 解消可能（2本 + Body SDF + 動的球）
+            // Sub-case A: 解消可能（2本 + Body SDF + 中点射影 + 動的球）
             TieFrame tieOk = new TieFrame(new float3(0.0f, 1.12f, 0.0f), quaternion.identity);
             Stage2Input stage2 = Stage2Input.Empty;
             stage2.SetDynamicSphere(0, new DynamicSphereInput
@@ -838,6 +1169,10 @@ namespace Babinski.Physics.Tests
                     v.MaxBodySdfNodePenetration,
                     1.0e-5f);
                 Assert.AreEqual(
+                    ComputeIndependentMaxBodyMidpointPen(solver.State, sphereRig, config),
+                    v.MaxBodySdfMidpointPenetration,
+                    1.0e-5f);
+                Assert.AreEqual(
                     ComputeIndependentMaxDynamicSpherePen(solver.State, stage2),
                     v.MaxDynamicSpherePenetration,
                     1.0e-5f);
@@ -847,7 +1182,7 @@ namespace Babinski.Physics.Tests
                     1.0e-5f);
             }
 
-            // Sub-case B: 解消不能（固定根元を球内部深くへ埋没）
+            // Sub-case B: 解消不能（固定根元を球内部深くへ埋没、節点＋中点 SDF とも独立比較）
             TieFrame tieBuried = new TieFrame(new float3(0.0f, 1.05f, 0.0f), quaternion.identity);
             using (var buriedSolver = new PonytailSolver(profile, config, tieBuried, Allocator.Temp))
             {
@@ -855,11 +1190,13 @@ namespace Babinski.Physics.Tests
 
                 FinalConstraintViolations v = buriedSolver.LastFinalViolations;
                 float directNodePen = ComputeIndependentMaxBodyNodePen(buriedSolver.State, sphereRig, config);
+                float directMidPen = ComputeIndependentMaxBodyMidpointPen(buriedSolver.State, sphereRig, config);
                 float directSegErr = ComputeIndependentMaxSegmentRelError(buriedSolver.State);
 
                 Assert.IsFalse(v.AllSatisfied, "Deeply buried fixed root cannot satisfy both SDF and length simultaneously.");
                 Assert.IsTrue(v.HasBodySdfViolation || v.HasLengthViolation);
                 Assert.AreEqual(directNodePen, v.MaxBodySdfNodePenetration, 1.0e-5f);
+                Assert.AreEqual(directMidPen, v.MaxBodySdfMidpointPenetration, 1.0e-5f);
                 Assert.AreEqual(directSegErr, v.MaxSegmentLengthRelError, 1.0e-5f);
             }
         }
@@ -1475,6 +1812,31 @@ namespace Babinski.Physics.Tests
 
                     float d = BodySdfEvaluator.EvaluateDistance(rig, 1.0f, state.Positions[idx]);
                     maxPen = math.max(maxPen, (state.CollisionRadii[idx] + clearance) - d);
+                }
+            }
+
+            return maxPen;
+        }
+
+        private static float ComputeIndependentMaxBodyMidpointPen(PonytailState state, in BodySdfRigPair rig, in SolverConfig config)
+        {
+            float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
+            float maxPen = 0.0f;
+            for (int r = 0; r < state.RodCount; r++)
+            {
+                for (int i = 0; i < state.SegmentsPerRod; i++)
+                {
+                    int idxA = state.GetNodeIndex(r, i);
+                    int idxB = idxA + 1;
+                    if (state.InvMasses[idxA] + state.InvMasses[idxB] <= 0.0f)
+                    {
+                        continue;
+                    }
+
+                    float3 mid = 0.5f * (state.Positions[idxA] + state.Positions[idxB]);
+                    float midMargin = 0.5f * (state.CollisionRadii[idxA] + state.CollisionRadii[idxB]) + clearance;
+                    float dMid = BodySdfEvaluator.EvaluateDistance(rig, 1.0f, mid);
+                    maxPen = math.max(maxPen, midMargin - dMid);
                 }
             }
 
