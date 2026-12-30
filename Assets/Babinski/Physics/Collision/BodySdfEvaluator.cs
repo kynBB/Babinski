@@ -18,6 +18,14 @@ namespace Babinski.Physics.Collision
     /// 楕円球・カプセル・テーパーカプセルを Polynomial Smooth-Min で合成する解析ボディ SDF 評価器。
     /// UnityEngine 非依存・Zero-GC・Burst 互換。
     /// </summary>
+    /// <remarks>
+    /// 防御的注記（倍精度中間演算）: プリミティブ距離・Polynomial Smooth-Min・四面体中心差分法線およびクォータニオン変換に
+    /// 倍精度（<c>double</c> / <c>double3</c> / <c>double4</c>）中間演算を用いるのは、float32 の差分桁落ちと
+    /// Mono JIT / Burst（<c>FloatMode.Strict</c>）間の法線・距離 1-ULP 乖離を抑止するためである。
+    /// 将来の性能最適化で <c>float32</c> 化を検討する場合は、四面体勾配の桁落ちや衝突判定分岐の乖離リスクを踏まえ、
+    /// <c>PonytailSubstepBurstJob</c> 側と対称にプロファイル実測を行い、<c>BurstSolverEquivalenceTests</c>・
+    /// <c>CollisionAndFrictionTests</c>・<c>PhysicsCoreStabilityTests</c> で等価性・非貫通・法線連続性を再確認すること。
+    /// </remarks>
     public static class BodySdfEvaluator
     {
         private const float MinDimension = 1.0e-4f;
@@ -515,73 +523,6 @@ namespace Babinski.Physics.Collision
             }
 
             return math.dot(q, new double2(a, b)) - rA;
-        }
-
-        private static float EvaluateEllipsoidLocal(float3 p, float3 radii)
-        {
-            float3 r = math.max(radii, new float3(MinDimension));
-            float k0 = math.length(p / r);
-            if (k0 < 1.0e-6f)
-            {
-                return -math.cmin(r);
-            }
-
-            float k1 = math.length(p / (r * r));
-            if (k1 <= 1.0e-12f)
-            {
-                return -math.cmin(r);
-            }
-
-            return k0 * (k0 - 1.0f) / k1;
-        }
-
-        private static float EvaluateCapsuleLocal(float3 p, float radius, float halfLength)
-        {
-            float r = math.max(radius, MinDimension);
-            float h = math.max(halfLength, 0.0f);
-            float3 q = p;
-            q.y -= math.clamp(q.y, -h, h);
-            return math.length(q) - r;
-        }
-
-        private static float EvaluateTaperedCapsuleLocal(float3 pLocal, float radiusA, float radiusB, float halfLength)
-        {
-            float rA = math.max(radiusA, MinDimension);
-            float rB = math.max(radiusB, MinDimension);
-            float h = 2.0f * math.max(halfLength, 0.0f);
-
-            if (h <= 1.0e-6f)
-            {
-                return math.length(pLocal) - math.max(rA, rB);
-            }
-
-            // 端点 A を (0, 0, 0)、端点 B を (0, h, 0) へ平行移動
-            float3 p = new float3(pLocal.x, pLocal.y + halfLength, pLocal.z);
-            float b = (rA - rB) / h;
-
-            // 一方の球が他方を完全に内包する退化ケースを安全処理
-            if (math.abs(b) >= 0.9999f)
-            {
-                float dA = math.length(p) - rA;
-                float dB = math.length(p - new float3(0.0f, h, 0.0f)) - rB;
-                return math.min(dA, dB);
-            }
-
-            float a = math.sqrt(math.max(1.0e-8f, 1.0f - b * b));
-            float2 q = new float2(math.length(p.xz), p.y);
-            float k = math.dot(q, new float2(-b, a));
-
-            if (k < 0.0f)
-            {
-                return math.length(q) - rA;
-            }
-
-            if (k > a * h)
-            {
-                return math.length(q - new float2(0.0f, h)) - rB;
-            }
-
-            return math.dot(q, new float2(a, b)) - rA;
         }
     }
 }

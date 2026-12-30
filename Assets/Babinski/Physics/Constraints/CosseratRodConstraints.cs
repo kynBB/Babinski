@@ -40,6 +40,14 @@ namespace Babinski.Physics.Constraints
     ///   根元固定端姿勢拘束（スロット 0、+Infinity 時は単位行へ分離）と全 Bend-Twist 関節（スロット 1..N-1）を完全 3x3 ブロック対称 SPD 三重対角直接法で一括結合収束
     /// - Strict Distance Polish: 大せん断・急旋回・衝突押し出し後に全セグメント長を厳密に自然長 l へ収束（SDF 非貫通ガード付き）
     /// </summary>
+    /// <remarks>
+    /// 防御的注記（倍精度中間演算）: Stretch-Shear・Axial Stretch Thomas 法・3x3 ブロック Thomas 法および GS フォールバックで
+    /// 倍精度（<c>double</c> / <c>double3</c> / <c>double3x3</c>）中間演算を用いるのは、高質量比における隣接力積相殺の桁落ちや
+    /// ピボット誤棄却を防ぎ、Mono / Burst（<c>FloatMode.Strict</c>）間の数値等価性を維持するためである。
+    /// 将来の性能最適化では <c>PonytailSubstepBurstJob</c> 側と対称に検討し、特に Thomas 法ピボットおよび高質量比ネット力積合算は
+    /// <c>float32</c> 化しないこと。変更時は <c>TridiagonalElasticSolverTests</c>・<c>CosseratRodTests</c>・
+    /// <c>BurstSolverEquivalenceTests</c> および物理回帰 4 テストでの回帰確認を必須とする。
+    /// </remarks>
     public static class CosseratRodConstraints
     {
         private const float DenomEpsilon = 1.0e-20f;
@@ -515,6 +523,14 @@ namespace Babinski.Physics.Constraints
         ///   ブロック反転・回転更新量に非有限／特異が生じた場合はラグランジュ乗数・姿勢を一切部分更新せず既存の GS 制約射影へ安全フォールバックする。
         /// - NaN / -Infinity コンプライアンスの検証は <paramref name="dt"/> やスクラッチ検査より前に必ず実行する。
         /// </summary>
+        /// <remarks>
+        /// GS フォールバック不変条件: 冒頭ガード <c>if (segCount &lt;= 0 || dt &lt;= 0.0f || !math.isfinite(dt)) return;</c> により、
+        /// 本関数内の 2 つの GS フォールバック箇所（<c>!hasValidBendScratch</c> および <c>!solverValid</c>）へ到達する時点では
+        /// 常に <c>dt &gt; 0.0f &amp;&amp; math.isfinite(dt)</c>（したがって <c>dt != 0.0f</c>）が成立する。
+        /// なおブロック Thomas 本線は <c>safeDt = math.max((double)dt, MinSafeDt)</c> を使用する一方、
+        /// GS フォールバックは元の正・有限 <paramref name="dt"/> をそのまま <see cref="ProjectRootOrientation"/> /
+        /// <see cref="ProjectBendTwistRootToTip"/> へ渡す。
+        /// </remarks>
         public static void SolveBendTwistAndRootTridiagonal(
             PonytailState state,
             int rodIndex,
@@ -574,6 +590,7 @@ namespace Babinski.Physics.Constraints
 
             if (!hasValidBendScratch)
             {
+                // 冒頭ガードにより dt > 0 && math.isfinite(dt)（dt != 0）が不変条件のため、GS 側の 1.0 / (double)dt はゼロ除算にならない
                 float safeBetaFloat = (float)safeBeta;
                 ProjectRootOrientation(state, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
                 ProjectBendTwistRootToTip(state, rodIndex, dt, safeBetaFloat);
@@ -867,6 +884,7 @@ namespace Babinski.Physics.Constraints
             if (!solverValid)
             {
                 // 特異・非有限発生時はラグランジュ乗数・姿勢を一切汚染せず、既存 GS 射影へ安全フォールバック
+                // （冒頭ガードにより dt > 0 && math.isfinite(dt)（dt != 0）が不変条件のため GS 側の 1.0 / (double)dt はゼロ除算にならない）
                 float safeBetaFloat = (float)safeBeta;
                 ProjectRootOrientation(state, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
                 ProjectBendTwistRootToTip(state, rodIndex, dt, safeBetaFloat);
@@ -1003,6 +1021,11 @@ namespace Babinski.Physics.Constraints
         /// 制約無効化は <see cref="float.PositiveInfinity"/> のみとし、NaN / -Infinity は無言スキップせず例外で顕在化させる。
         /// 有限の負コンプライアンスは符号反転発散を防ぐため 0 へ安全クランプする。
         /// </summary>
+        /// <remarks>
+        /// 事前条件: 本メソッド内部には <c>dt &lt;= 0</c> ガードがなく <c>1.0 / (double)dt</c> を直接評価するため、
+        /// 呼び出し側が <c>dt &gt; 0.0f &amp;&amp; math.isfinite(dt)</c>（<c>dt != 0.0f</c>）を満たすこと。
+        /// <see cref="SolveBendTwistAndRootTridiagonal"/> からの GS フォールバック経路では冒頭ガードによりこの不変条件が保証される。
+        /// </remarks>
         public static void ProjectBendTwistRootToTip(
             PonytailState state,
             int rodIndex,
@@ -1112,6 +1135,11 @@ namespace Babinski.Physics.Constraints
         /// 拘束無効化は <see cref="float.PositiveInfinity"/> が明示指定された場合のみとし、
         /// NaN / -Infinity は例外を送出、有限の負値は符号反転発散を防ぐため 0 へ安全クランプする。
         /// </summary>
+        /// <remarks>
+        /// 事前条件: 本メソッド内部には <c>dt &lt;= 0</c> ガードがなく <c>1.0 / (double)dt</c> を直接評価するため、
+        /// 呼び出し側が <c>dt &gt; 0.0f &amp;&amp; math.isfinite(dt)</c>（<c>dt != 0.0f</c>）を満たすこと。
+        /// <see cref="SolveBendTwistAndRootTridiagonal"/> からの GS フォールバック経路では冒頭ガードによりこの不変条件が保証される。
+        /// </remarks>
         public static void ProjectRootOrientation(
             PonytailState state,
             int rodIndex,

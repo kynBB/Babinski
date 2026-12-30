@@ -28,6 +28,17 @@ namespace Babinski.Physics.Solver
     /// Step 4.5 厳格非伸縮共存保証ループ（即時 Split-Impulse）を 1 回のネイティブ実行で回す
     /// BurstCompile 対応 IJob（Zero-GC / 例外・ボクシングゼロ / IEEE-754 Strict・High (1 ULP) モード）。
     /// </summary>
+    /// <remarks>
+    /// 防御的注記（倍精度中間演算）: <c>[BurstCompile(FloatPrecision.High, FloatMode.Strict)]</c> とホットパス内の
+    /// 倍精度中間演算（<c>double</c> / <c>double3</c> / <c>double4</c> / <c>double3x3</c>）は、
+    /// Mono JIT と Burst（LLVM/SVML）間の FMA・超越関数 1〜3.5 ULP 差や、四面体 SDF 勾配・三重対角直接法での桁落ちが
+    /// 多段サブステップ・衝突分岐で増幅するのを抑止し、<c>BurstSolverEquivalenceTests</c> の Managed 数値等価性を維持するために採用している。
+    /// 将来の性能最適化で精度変更を行う場合は、必ず Managed 側（<c>BodySdfEvaluator</c>・<c>AnisotropicDrag</c>・<c>TieFramePair</c>・
+    /// <c>CosseratMath</c>・<c>CosseratRodConstraints</c> 等）と対称に変更すること。
+    /// 特に四面体 SDF 勾配・<c>SlerpExact</c>・高質量比 Thomas 法／3x3 ブロック Thomas 法は <c>float32</c> 化による劣化リスクが高いため、
+    /// プロファイル実測でボトルネックを特定した上で切り分けて検討し、<c>BurstSolverEquivalenceTests</c>・物理回帰 4 テスト・
+    /// <c>PhysicsCoreStabilityTests</c>・<c>TridiagonalElasticSolverTests</c> 全件 PASS を必須とする。
+    /// </remarks>
     [BurstCompile(FloatPrecision.High, FloatMode.Strict, CompileSynchronously = true)]
     public struct PonytailSubstepBurstJob : IJob
     {
@@ -141,10 +152,23 @@ namespace Babinski.Physics.Solver
         // 結び目ローカル根元オフセット（常に作成済み NativeArray を渡す）
         [ReadOnly] public NativeArray<float3> RodRootOffsets;
 
+        /// <summary>
+        /// 指定回数 <see cref="SubstepCount"/> だけ固定サブステップをネイティブ連続実行し、最終サブステップ終了時の残存違反量を
+        /// <see cref="LastFinalViolationsBuffer"/> の要素 0 へ記録する。
+        /// </summary>
+        /// <remarks>
+        /// 早期 return 時の振る舞い: <see cref="SubstepCount"/> &lt;= 0、<see cref="Dt"/> &lt;= 0.0f または非有限、
+        /// <see cref="RodCount"/> &lt;= 0、<see cref="SegmentsPerRod"/> &lt;= 0 のいずれかで早期 return したとき、
+        /// <see cref="LastFinalViolationsBuffer"/>[0] は書き換えられずゼロクリアもされない（直前実行結果または構築／<c>ResetPose</c> 時の <c>default</c> が保持される）。
+        /// これは <see cref="PonytailSolver.StepSubsteps"/> の no-op 早期 return と整合する一方、
+        /// <see cref="PonytailSolver.CreateSubstepBurstJob"/> から直接 <c>Run()</c> / <c>Schedule()</c> する呼び出し側は、
+        /// no-op 入力で本メソッドを呼んだ後に <see cref="LastFinalViolationsBuffer"/>[0] が最新計測値やゼロへ更新されている前提を置かないこと。
+        /// </remarks>
         public void Execute()
         {
             if (SubstepCount <= 0 || Dt <= 0.0f || !math.isfinite(Dt) || RodCount <= 0 || SegmentsPerRod <= 0)
             {
+                // no-op 早期 return: LastFinalViolationsBuffer[0] は更新・ゼロクリアせず直前値（未実行なら default）を保持する
                 return;
             }
 
@@ -483,29 +507,6 @@ namespace Babinski.Physics.Solver
                     GrabPinTensionsNewtons[p] = 0.0f;
                 }
             }
-        }
-
-        private float3 ComputePrevNodeTangent(int rodIndex, int localNodeIndex)
-        {
-            int nodeIdx = GetNodeIndex(rodIndex, localNodeIndex);
-
-            float3 rawTangent;
-            if (localNodeIndex <= 0)
-            {
-                rawTangent = PrevPositions[nodeIdx + 1] - PrevPositions[nodeIdx];
-            }
-            else if (localNodeIndex >= SegmentsPerRod)
-            {
-                rawTangent = PrevPositions[nodeIdx] - PrevPositions[nodeIdx - 1];
-            }
-            else
-            {
-                rawTangent = PrevPositions[nodeIdx + 1] - PrevPositions[nodeIdx - 1];
-            }
-
-            int fallbackSeg = math.clamp(localNodeIndex - 1, 0, SegmentsPerRod - 1);
-            float3 fallbackDir = CosseratMath.Director3(PrevOrientations[GetSegmentIndex(rodIndex, fallbackSeg)]);
-            return math.normalizesafe(rawTangent, fallbackDir);
         }
 
         private double3 ComputePrevNodeTangentDouble(int rodIndex, int localNodeIndex)
@@ -1525,6 +1526,7 @@ namespace Babinski.Physics.Solver
 
             if (!hasValidBendScratch)
             {
+                // 冒頭（および Execute()）の Dt <= 0 / 非有限ガードにより Dt > 0 && math.isfinite(Dt)（Dt != 0）が不変条件のため GS 側の 1.0 / (double)Dt はゼロ除算にならない
                 float safeBetaFloat = (float)safeBeta;
                 ProjectRootOrientation(rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat);
                 ProjectBendTwistRootToTip(rodIndex, safeBetaFloat);
@@ -1809,6 +1811,7 @@ namespace Babinski.Physics.Solver
 
             if (!solverValid)
             {
+                // 冒頭（および Execute()）の Dt <= 0 / 非有限ガードにより Dt > 0 && math.isfinite(Dt)（Dt != 0）が不変条件のため GS 側の 1.0 / (double)Dt はゼロ除算にならない
                 float safeBetaFloat = (float)safeBeta;
                 ProjectRootOrientation(rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat);
                 ProjectBendTwistRootToTip(rodIndex, safeBetaFloat);
