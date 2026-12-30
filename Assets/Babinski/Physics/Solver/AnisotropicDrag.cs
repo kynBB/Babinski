@@ -9,6 +9,13 @@ namespace Babinski.Physics.Solver
     /// 異方性二次空気抵抗（接線／法線分解・低速線形＋高速二次項）と重力・風場の予測更新。
     /// 湿り気スライダー連動の EffectiveDragScale を反映する。
     /// </summary>
+    /// <remarks>
+    /// 防御的注記（倍精度中間演算）: <c>ComputePrevNodeTangentDouble</c> および
+    /// <see cref="PredictParticlesAndOrientations"/> 内の重力・半陰的空気抵抗更新で <c>double</c> / <c>double3</c> 中間演算を
+    /// 用いるのは、Mono / Burst（<c>FloatMode.Strict</c>）間の接線ベクトル・減衰係数の丸め差を抑止するためである。
+    /// 将来の性能最適化で精度変更を行う場合は、<c>PonytailSubstepBurstJob.PredictParticlesAndOrientations</c> と必ず対称変更し、
+    /// <c>BurstSolverEquivalenceTests</c> および物理回帰 4 テストを再検証すること。
+    /// </remarks>
     public static class AnisotropicDrag
     {
         /// <summary>

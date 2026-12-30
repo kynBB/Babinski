@@ -287,6 +287,30 @@ namespace Babinski.Physics.Solver
         /// 現在の State・Profile・Config とフレーム入力から、Run() / Schedule() 双方で実行可能な
         /// BurstCompile 対応 <see cref="PonytailSubstepBurstJob"/> を構築する（Zero-GC）。
         /// </summary>
+        /// <remarks>
+        /// <para>
+        /// (a) コンプライアンス事前検証のスキップ意図:
+        /// <paramref name="substepCount"/> &lt;= 0、または <paramref name="dt"/> &lt;= 0.0f / 非有限のとき、
+        /// <see cref="PonytailSubstepBurstJob.Execute"/> はサブステップを実行せず早期 return する no-op となる。
+        /// <see cref="SolverExecutionMode.Managed"/> 側の <see cref="StepSubsteps"/> も同一条件で早期 return するため、
+        /// Managed / Burst 間で例外契約を整合させる目的で、実サブステップを実行する条件
+        /// （<c>substepCount &gt; 0 &amp;&amp; dt &gt; 0.0f &amp;&amp; math.isfinite(dt)</c>）を満たす場合のみ
+        /// <see cref="ValidateCompliancesForBurstJob"/> を実行する。
+        /// （<c>EnsureNotDisposed()</c> および <c>ValidateTieFramePair(tieFramePair)</c> は no-op 条件でも常に先行検証される。）
+        /// </para>
+        /// <para>
+        /// (b) 非同期 <c>job.Schedule()</c> 利用時の寿命契約:
+        /// 返却される Job は <see cref="State"/> 所有の <c>NativeArray</c> 群（粒子・姿勢・ラグランジュ乗数・空間ハッシュ・
+        /// スクラッチ・<c>WorkingRodRootOffsets</c>・<c>LastFinalViolationsBuffer</c> 等）を直接参照する。
+        /// <c>job.Schedule()</c> で非同期実行する場合、返された <see cref="JobHandle"/> に対して <c>handle.Complete()</c> が完了するまで、
+        /// 同一 <see cref="PonytailSolver"/> インスタンスへの以下すべての操作を禁止する:
+        /// 本メソッドの再呼び出し、<see cref="StepFrame"/> / <see cref="StepSubsteps"/>、<see cref="Reset"/>、
+        /// <see cref="UpdateProfile"/>（および <see cref="UpdateConfig"/>・<see cref="State"/> バッファへの直接読み書き）、<see cref="Dispose"/>。
+        /// なお直接 <c>Schedule()</c> → <c>Complete()</c> 経路では <see cref="LastSubstepCount"/>・<see cref="LastEvaluatedTieFrame"/>・
+        /// <see cref="TotalSimulatedTime"/>・<see cref="LastFinalViolations"/> は自動更新されないため、完了後の違反量は
+        /// <c>State.LastFinalViolationsBuffer[0]</c> から参照すること。
+        /// </para>
+        /// </remarks>
         public PonytailSubstepBurstJob CreateSubstepBurstJob(
             int substepCount,
             float dt,

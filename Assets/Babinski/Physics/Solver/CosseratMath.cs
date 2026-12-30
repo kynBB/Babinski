@@ -6,6 +6,13 @@ namespace Babinski.Physics.Solver
     /// Cosserat Rod 力学向けの純粋数値ユーティリティ（UnityEngine 非依存・Burst 互換・Zero-GC）。
     /// クォータニオンは Unity.Mathematics 規約 (x, y, z, w) を使用する。
     /// </summary>
+    /// <remarks>
+    /// 防御的注記（倍精度中間演算）: クォータニオン正規化・回転適用・離散ダルブー誤差・角速度抽出等で
+    /// 倍精度（<c>double</c> / <c>double3</c> / <c>double4</c>）中間演算を用いるのは、
+    /// Mono / Burst（<c>FloatMode.Strict</c>）間の 1-ULP 乖離および微小角・長列積分でのドリフトを抑止するためである。
+    /// 本クラスは Managed / Burst 共通ユーティリティのため、将来の性能最適化で変更する場合は両経路へ同時反映される点に留意し、
+    /// <c>BurstSolverEquivalenceTests</c>・物理回帰 4 テスト・<c>CosseratRodTests</c> で等価性と精度を再検証すること。
+    /// </remarks>
     public static class CosseratMath
     {
         private const float SmallAngleThreshold = 1.0e-6f;
