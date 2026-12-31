@@ -41,7 +41,8 @@ namespace Babinski.Physics.Constraints
     /// - Strict Distance Polish: 大せん断・急旋回・衝突押し出し後に全セグメント長を厳密に自然長 l へ収束（SDF 非貫通ガード付き）
     /// </summary>
     /// <remarks>
-    /// 弾性制約部（Stretch-Shear・Axial Stretch Thomas 法・3x3 ブロック Thomas 法および GS フォールバック 3 本）は
+    /// 弾性制約部（Stretch-Shear・Axial Stretch Thomas 法・3x3 ブロック Thomas 法および GS フォールバック 3 本）および
+    /// 厳格距離射影部（<see cref="ProjectDistanceStrictRootToTip(PonytailState, int, in BodySdfRigPair, in SolverConfig, float, float, out StrictDistanceProjectionResult)"/> およびサブチェーン 5 ヘルパー）は
     /// Managed / BurstJob 間で <c>PonytailStateBuffers</c> 経由の同一 <c>internal static</c> カーネルを共有する
     /// （例外契約検証は Managed 公開ラッパーおよび <c>PonytailSolver.ValidateCompliancesForBurstJob</c> 側で実施）。
     /// 防御的注記（倍精度中間演算）: Stretch-Shear・Axial Stretch Thomas 法・3x3 ブロック Thomas 法および GS フォールバックで
@@ -1326,8 +1327,28 @@ namespace Babinski.Physics.Constraints
             float currTau,
             out StrictDistanceProjectionResult result)
         {
+            PonytailStateBuffers buffers = state.AsBuffers();
+            return ProjectDistanceStrictRootToTip(
+                ref buffers,
+                rodIndex,
+                in bodySdfRigPair,
+                in config,
+                prevTau,
+                currTau,
+                out result);
+        }
+
+        internal static bool ProjectDistanceStrictRootToTip(
+            ref PonytailStateBuffers buffers,
+            int rodIndex,
+            in BodySdfRigPair bodySdfRigPair,
+            in SolverConfig config,
+            float prevTau,
+            float currTau,
+            out StrictDistanceProjectionResult result)
+        {
             result = default;
-            float segmentLength = state.SegmentLength;
+            float segmentLength = buffers.SegmentLength;
             if (segmentLength <= 0.0f || !math.isfinite(segmentLength))
             {
                 result.LengthSatisfied = true;
@@ -1340,23 +1361,23 @@ namespace Babinski.Physics.Constraints
             float tol = StrictDistanceToleranceRatio * segmentLength;
             bool anyMoved = false;
 
-            int firstFixed = FindNextFixedNode(state, rodIndex, 0);
+            int firstFixed = FindNextFixedNode(ref buffers, rodIndex, 0);
 
             if (firstFixed < 0)
             {
                 // Case A: 固定節点なし（全区間可動）
                 bool anyAnchorShifted = false;
-                for (int j = 0; j < state.SegmentsPerRod; j++)
+                for (int j = 0; j < buffers.SegmentsPerRod; j++)
                 {
-                    int nodeA = state.GetNodeIndex(rodIndex, j);
+                    int nodeA = buffers.GetNodeIndex(rodIndex, j);
                     int nodeB = nodeA + 1;
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 fallbackDir = CosseratMath.Director3(state.Orientations[segIdx]);
-                    float contactMargin = state.CollisionRadii[nodeB] + clearance;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 fallbackDir = CosseratMath.Director3(buffers.Orientations[segIdx]);
+                    float contactMargin = buffers.CollisionRadii[nodeB] + clearance;
 
                     if (ProjectEndpointOntoSphereWithSdfGuard(
-                            state.Positions[nodeA],
-                            state.Positions[nodeB],
+                            buffers.Positions[nodeA],
+                            buffers.Positions[nodeB],
                             fallbackDir,
                             segmentLength,
                             tol,
@@ -1370,13 +1391,13 @@ namespace Babinski.Physics.Constraints
                     {
                         if (math.lengthsq(rigidLift) > 0.0f)
                         {
-                            state.Positions[nodeA] = state.Positions[nodeA] + rigidLift;
-                            state.Positions[nodeB] = xBNew + rigidLift;
+                            buffers.Positions[nodeA] = buffers.Positions[nodeA] + rigidLift;
+                            buffers.Positions[nodeB] = xBNew + rigidLift;
                             anyAnchorShifted = true;
                         }
                         else
                         {
-                            state.Positions[nodeB] = xBNew;
+                            buffers.Positions[nodeB] = xBNew;
                         }
 
                         anyMoved = true;
@@ -1386,10 +1407,10 @@ namespace Babinski.Physics.Constraints
                 if (anyAnchorShifted)
                 {
                     ReconcileFreeSubchainAfterRigidLift(
-                        state,
+                        ref buffers,
                         rodIndex,
                         startLocalNode: 0,
-                        endLocalNode: state.SegmentsPerRod,
+                        endLocalNode: buffers.SegmentsPerRod,
                         anchorAtStartFixed: false,
                         segmentLength,
                         tol,
@@ -1410,16 +1431,16 @@ namespace Babinski.Physics.Constraints
                     bool headAnchorShifted = false;
                     for (int j = firstFixed - 1; j >= 0; j--)
                     {
-                        int nodeA = state.GetNodeIndex(rodIndex, j);
+                        int nodeA = buffers.GetNodeIndex(rodIndex, j);
                         int nodeB = nodeA + 1;
-                        int segIdx = state.GetSegmentIndex(rodIndex, j);
-                        float3 fallbackDir = -CosseratMath.Director3(state.Orientations[segIdx]);
-                        float contactMargin = state.CollisionRadii[nodeA] + clearance;
+                        int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                        float3 fallbackDir = -CosseratMath.Director3(buffers.Orientations[segIdx]);
+                        float contactMargin = buffers.CollisionRadii[nodeA] + clearance;
                         bool canShiftB = j < firstFixed - 1;
 
                         if (ProjectEndpointOntoSphereWithSdfGuard(
-                                state.Positions[nodeB],
-                                state.Positions[nodeA],
+                                buffers.Positions[nodeB],
+                                buffers.Positions[nodeA],
                                 fallbackDir,
                                 segmentLength,
                                 tol,
@@ -1433,13 +1454,13 @@ namespace Babinski.Physics.Constraints
                         {
                             if (canShiftB && math.lengthsq(rigidLift) > 0.0f)
                             {
-                                state.Positions[nodeB] = state.Positions[nodeB] + rigidLift;
-                                state.Positions[nodeA] = xANew + rigidLift;
+                                buffers.Positions[nodeB] = buffers.Positions[nodeB] + rigidLift;
+                                buffers.Positions[nodeA] = xANew + rigidLift;
                                 headAnchorShifted = true;
                             }
                             else
                             {
-                                state.Positions[nodeA] = xANew;
+                                buffers.Positions[nodeA] = xANew;
                             }
 
                             anyMoved = true;
@@ -1450,15 +1471,15 @@ namespace Babinski.Physics.Constraints
                     {
                         for (int j = firstFixed - 1; j >= 0; j--)
                         {
-                            int nodeA = state.GetNodeIndex(rodIndex, j);
+                            int nodeA = buffers.GetNodeIndex(rodIndex, j);
                             int nodeB = nodeA + 1;
-                            int segIdx = state.GetSegmentIndex(rodIndex, j);
-                            float3 fallbackDir = -CosseratMath.Director3(state.Orientations[segIdx]);
-                            float contactMargin = state.CollisionRadii[nodeA] + clearance;
+                            int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                            float3 fallbackDir = -CosseratMath.Director3(buffers.Orientations[segIdx]);
+                            float contactMargin = buffers.CollisionRadii[nodeA] + clearance;
 
                             if (ProjectEndpointOntoSphereWithSdfGuard(
-                                    state.Positions[nodeB],
-                                    state.Positions[nodeA],
+                                    buffers.Positions[nodeB],
+                                    buffers.Positions[nodeA],
                                     fallbackDir,
                                     segmentLength,
                                     tol,
@@ -1470,7 +1491,7 @@ namespace Babinski.Physics.Constraints
                                     out float3 xANew,
                                     out _))
                             {
-                                state.Positions[nodeA] = xANew;
+                                buffers.Positions[nodeA] = xANew;
                                 anyMoved = true;
                             }
                         }
@@ -1479,25 +1500,25 @@ namespace Babinski.Physics.Constraints
 
                 // 固定節点以降のサブチェーンを順次解決
                 int segStart = firstFixed;
-                while (segStart < state.SegmentsPerRod)
+                while (segStart < buffers.SegmentsPerRod)
                 {
-                    int nextFixed = FindNextFixedNode(state, rodIndex, segStart + 1);
+                    int nextFixed = FindNextFixedNode(ref buffers, rodIndex, segStart + 1);
                     if (nextFixed < 0)
                     {
                         // 自由末尾サブチェーン [segStart .. SegmentsPerRod]
                         bool tailAnchorShifted = false;
-                        for (int j = segStart; j < state.SegmentsPerRod; j++)
+                        for (int j = segStart; j < buffers.SegmentsPerRod; j++)
                         {
-                            int nodeA = state.GetNodeIndex(rodIndex, j);
+                            int nodeA = buffers.GetNodeIndex(rodIndex, j);
                             int nodeB = nodeA + 1;
-                            float wA = state.InvMasses[nodeA];
-                            int segIdx = state.GetSegmentIndex(rodIndex, j);
-                            float3 fallbackDir = CosseratMath.Director3(state.Orientations[segIdx]);
-                            float contactMargin = state.CollisionRadii[nodeB] + clearance;
+                            float wA = buffers.InvMasses[nodeA];
+                            int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                            float3 fallbackDir = CosseratMath.Director3(buffers.Orientations[segIdx]);
+                            float contactMargin = buffers.CollisionRadii[nodeB] + clearance;
 
                             if (ProjectEndpointOntoSphereWithSdfGuard(
-                                    state.Positions[nodeA],
-                                    state.Positions[nodeB],
+                                    buffers.Positions[nodeA],
+                                    buffers.Positions[nodeB],
                                     fallbackDir,
                                     segmentLength,
                                     tol,
@@ -1511,13 +1532,13 @@ namespace Babinski.Physics.Constraints
                             {
                                 if (wA > 0.0f && math.lengthsq(rigidLift) > 0.0f)
                                 {
-                                    state.Positions[nodeA] = state.Positions[nodeA] + rigidLift;
-                                    state.Positions[nodeB] = xBNew + rigidLift;
+                                    buffers.Positions[nodeA] = buffers.Positions[nodeA] + rigidLift;
+                                    buffers.Positions[nodeB] = xBNew + rigidLift;
                                     tailAnchorShifted = true;
                                 }
                                 else
                                 {
-                                    state.Positions[nodeB] = xBNew;
+                                    buffers.Positions[nodeB] = xBNew;
                                 }
 
                                 anyMoved = true;
@@ -1527,10 +1548,10 @@ namespace Babinski.Physics.Constraints
                         if (tailAnchorShifted)
                         {
                             ReconcileFreeSubchainAfterRigidLift(
-                                state,
+                                ref buffers,
                                 rodIndex,
                                 startLocalNode: segStart,
-                                endLocalNode: state.SegmentsPerRod,
+                                endLocalNode: buffers.SegmentsPerRod,
                                 anchorAtStartFixed: true,
                                 segmentLength,
                                 tol,
@@ -1549,7 +1570,7 @@ namespace Babinski.Physics.Constraints
                     if (span >= 2)
                     {
                         SolveTwoEndFixedSubchain(
-                            state,
+                            ref buffers,
                             rodIndex,
                             segStart,
                             nextFixed,
@@ -1572,11 +1593,11 @@ namespace Babinski.Physics.Constraints
             double totalLenD = 0.0;
             double segLenD = segmentLength;
             bool finiteLen = true;
-            for (int j = 0; j < state.SegmentsPerRod; j++)
+            for (int j = 0; j < buffers.SegmentsPerRod; j++)
             {
-                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeA = buffers.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                double dist = math.length((double3)state.Positions[nodeB] - (double3)state.Positions[nodeA]);
+                double dist = math.length((double3)buffers.Positions[nodeB] - (double3)buffers.Positions[nodeA]);
                 if (!math.isfinite(dist))
                 {
                     finiteLen = false;
@@ -1589,7 +1610,7 @@ namespace Babinski.Physics.Constraints
                 totalLenD += dist;
             }
 
-            double expectedTotalD = segLenD * state.SegmentsPerRod;
+            double expectedTotalD = segLenD * buffers.SegmentsPerRod;
             double totalRelErrD = finiteLen && expectedTotalD > 0.0
                 ? math.abs(totalLenD - expectedTotalD) / expectedTotalD
                 : double.PositiveInfinity;
@@ -1599,16 +1620,16 @@ namespace Babinski.Physics.Constraints
             float maxSdfPen = 0.0f;
             if (hasSdf)
             {
-                for (int i = 0; i < state.NodesPerRod; i++)
+                for (int i = 0; i < buffers.NodesPerRod; i++)
                 {
-                    int nodeIdx = state.GetNodeIndex(rodIndex, i);
-                    if (state.InvMasses[nodeIdx] <= 0.0f)
+                    int nodeIdx = buffers.GetNodeIndex(rodIndex, i);
+                    if (buffers.InvMasses[nodeIdx] <= 0.0f)
                     {
                         continue;
                     }
 
-                    float contactMargin = state.CollisionRadii[nodeIdx] + clearance;
-                    float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, state.Positions[nodeIdx]);
+                    float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
+                    float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, buffers.Positions[nodeIdx]);
                     if (!math.isfinite(d))
                     {
                         maxSdfPen = float.PositiveInfinity;
@@ -1640,11 +1661,11 @@ namespace Babinski.Physics.Constraints
             return anyMoved;
         }
 
-        private static int FindNextFixedNode(PonytailState state, int rodIndex, int startLocalNode)
+        private static int FindNextFixedNode(ref PonytailStateBuffers buffers, int rodIndex, int startLocalNode)
         {
-            for (int i = startLocalNode; i < state.NodesPerRod; i++)
+            for (int i = startLocalNode; i < buffers.NodesPerRod; i++)
             {
-                if (state.InvMasses[state.GetNodeIndex(rodIndex, i)] <= 0.0f)
+                if (buffers.InvMasses[buffers.GetNodeIndex(rodIndex, i)] <= 0.0f)
                 {
                     return i;
                 }
@@ -1654,7 +1675,7 @@ namespace Babinski.Physics.Constraints
         }
 
         private static void ReconcileFreeSubchainAfterRigidLift(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int rodIndex,
             int startLocalNode,
             int endLocalNode,
@@ -1677,15 +1698,15 @@ namespace Babinski.Physics.Constraints
                 // Tip-to-Root（剛体リフトなし）
                 for (int j = endLocalNode - 1; j >= tipToRootStop; j--)
                 {
-                    int nodeA = state.GetNodeIndex(rodIndex, j);
+                    int nodeA = buffers.GetNodeIndex(rodIndex, j);
                     int nodeB = nodeA + 1;
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 fallbackDir = -CosseratMath.Director3(state.Orientations[segIdx]);
-                    float contactMargin = state.CollisionRadii[nodeA] + clearance;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 fallbackDir = -CosseratMath.Director3(buffers.Orientations[segIdx]);
+                    float contactMargin = buffers.CollisionRadii[nodeA] + clearance;
 
                     if (ProjectEndpointOntoSphereWithSdfGuard(
-                            state.Positions[nodeB],
-                            state.Positions[nodeA],
+                            buffers.Positions[nodeB],
+                            buffers.Positions[nodeA],
                             fallbackDir,
                             segmentLength,
                             tol,
@@ -1697,7 +1718,7 @@ namespace Babinski.Physics.Constraints
                             out float3 xANew,
                             out _))
                     {
-                        state.Positions[nodeA] = xANew;
+                        buffers.Positions[nodeA] = xANew;
                         anyMoved = true;
                     }
                 }
@@ -1705,15 +1726,15 @@ namespace Babinski.Physics.Constraints
                 // Root-to-Tip（剛体リフトなし: 固定アンカー startLocalNode を壊さず全区間長を確定）
                 for (int j = startLocalNode; j < endLocalNode; j++)
                 {
-                    int nodeA = state.GetNodeIndex(rodIndex, j);
+                    int nodeA = buffers.GetNodeIndex(rodIndex, j);
                     int nodeB = nodeA + 1;
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 fallbackDir = CosseratMath.Director3(state.Orientations[segIdx]);
-                    float contactMargin = state.CollisionRadii[nodeB] + clearance;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 fallbackDir = CosseratMath.Director3(buffers.Orientations[segIdx]);
+                    float contactMargin = buffers.CollisionRadii[nodeB] + clearance;
 
                     if (ProjectEndpointOntoSphereWithSdfGuard(
-                            state.Positions[nodeA],
-                            state.Positions[nodeB],
+                            buffers.Positions[nodeA],
+                            buffers.Positions[nodeB],
                             fallbackDir,
                             segmentLength,
                             tol,
@@ -1725,14 +1746,14 @@ namespace Babinski.Physics.Constraints
                             out float3 xBNew,
                             out _))
                     {
-                        state.Positions[nodeB] = xBNew;
+                        buffers.Positions[nodeB] = xBNew;
                         anyMoved = true;
                     }
                 }
 
-                float maxSegErr = MeasureSubchainMaxSegmentError(state, rodIndex, startLocalNode, endLocalNode, segmentLength);
+                float maxSegErr = MeasureSubchainMaxSegmentError(ref buffers, rodIndex, startLocalNode, endLocalNode, segmentLength);
                 float maxSdfPen = hasSdf
-                    ? MeasureSubchainMaxMovableSdfPenetration(state, rodIndex, firstMovableNode, endLocalNode, bodySdfRigPair, currTau, clearance)
+                    ? MeasureSubchainMaxMovableSdfPenetration(ref buffers, rodIndex, firstMovableNode, endLocalNode, bodySdfRigPair, currTau, clearance)
                     : 0.0f;
 
                 if (maxSegErr <= convergeSegTol && (!hasSdf || maxSdfPen <= StrictFinalSdfVerifyToleranceMeters))
@@ -1743,7 +1764,7 @@ namespace Babinski.Physics.Constraints
         }
 
         private static void SolveTwoEndFixedSubchain(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int rodIndex,
             int startLocal,
             int endLocal,
@@ -1761,17 +1782,17 @@ namespace Babinski.Physics.Constraints
 
             if (span == 2)
             {
-                int nodeA = state.GetNodeIndex(rodIndex, startLocal);
+                int nodeA = buffers.GetNodeIndex(rodIndex, startLocal);
                 int nodeM = nodeA + 1;
                 int nodeB = nodeM + 1;
-                int segIdx = state.GetSegmentIndex(rodIndex, startLocal);
-                float3 fallbackDir = CosseratMath.Director3(state.Orientations[segIdx]);
-                float contactMargin = state.CollisionRadii[nodeM] + clearance;
+                int segIdx = buffers.GetSegmentIndex(rodIndex, startLocal);
+                float3 fallbackDir = CosseratMath.Director3(buffers.Orientations[segIdx]);
+                float contactMargin = buffers.CollisionRadii[nodeM] + clearance;
 
                 if (ProjectMiddleNodeOntoTwoSphereCircleWithSdfGuard(
-                        state.Positions[nodeA],
-                        state.Positions[nodeB],
-                        state.Positions[nodeM],
+                        buffers.Positions[nodeA],
+                        buffers.Positions[nodeB],
+                        buffers.Positions[nodeM],
                         fallbackDir,
                         segmentLength,
                         tol,
@@ -1782,15 +1803,15 @@ namespace Babinski.Physics.Constraints
                         contactMargin,
                         out float3 midNew))
                 {
-                    state.Positions[nodeM] = midNew;
+                    buffers.Positions[nodeM] = midNew;
                     anyMoved = true;
                 }
 
                 return;
             }
 
-            int startNodeIdx = state.GetNodeIndex(rodIndex, startLocal);
-            int endNodeIdx = state.GetNodeIndex(rodIndex, endLocal);
+            int startNodeIdx = buffers.GetNodeIndex(rodIndex, startLocal);
+            int endNodeIdx = buffers.GetNodeIndex(rodIndex, endLocal);
 
             for (int fabrikIter = 0; fabrikIter < MaxFixedSubchainFabrikIterations; fabrikIter++)
             {
@@ -1799,8 +1820,8 @@ namespace Babinski.Physics.Constraints
                 // 共線停滞脱出（到達可能かつ内部節点が端点直線上に潰れている場合のみ微小摂動）
                 if (fabrikIter > 0)
                 {
-                    double3 startPos = (double3)state.Positions[startNodeIdx];
-                    double3 endPos = (double3)state.Positions[endNodeIdx];
+                    double3 startPos = (double3)buffers.Positions[startNodeIdx];
+                    double3 endPos = (double3)buffers.Positions[endNodeIdx];
                     double3 ab = endPos - startPos;
                     double distAB = math.length(ab);
                     if (distAB < (double)span * (double)segmentLength - (double)tol)
@@ -1809,7 +1830,7 @@ namespace Babinski.Physics.Constraints
                         double maxPerp = 0.0;
                         for (int i = startLocal + 1; i < endLocal; i++)
                         {
-                            double3 rel = (double3)state.Positions[state.GetNodeIndex(rodIndex, i)] - startPos;
+                            double3 rel = (double3)buffers.Positions[buffers.GetNodeIndex(rodIndex, i)] - startPos;
                             double3 perp = rel - math.dot(rel, axis) * axis;
                             maxPerp = math.max(maxPerp, math.length(perp));
                         }
@@ -1817,11 +1838,11 @@ namespace Babinski.Physics.Constraints
                         if (maxPerp < 1.0e-4 * (double)segmentLength)
                         {
                             int midLocal = startLocal + (span / 2);
-                            int midIdx = state.GetNodeIndex(rodIndex, midLocal);
+                            int midIdx = buffers.GetNodeIndex(rodIndex, midLocal);
                             double3 nudgeRef = new double3(0.0, 1.0, 0.0);
                             if (hasSdf)
                             {
-                                SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, state.Positions[midIdx]);
+                                SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, buffers.Positions[midIdx]);
                                 double3 sn = (double3)sample.Normal;
                                 if (math.all(math.isfinite(sn)) && math.lengthsq(sn) > 0.25)
                                 {
@@ -1839,7 +1860,7 @@ namespace Babinski.Physics.Constraints
                             }
 
                             nudgeDir = CosseratMath.NormalizeVec3D(nudgeDir, new double3(0.0, 1.0, 0.0));
-                            state.Positions[midIdx] = (float3)((double3)state.Positions[midIdx] + nudgeDir * (0.05 * (double)segmentLength));
+                            buffers.Positions[midIdx] = (float3)((double3)buffers.Positions[midIdx] + nudgeDir * (0.05 * (double)segmentLength));
                             iterMoved = true;
                             anyMoved = true;
                         }
@@ -1849,15 +1870,15 @@ namespace Babinski.Physics.Constraints
                 // Step 1: Tip-to-Root（固定終端 endLocal をアンカーに可動 nodeA を球面射影）
                 for (int j = endLocal - 1; j >= startLocal + 1; j--)
                 {
-                    int nodeA = state.GetNodeIndex(rodIndex, j);
+                    int nodeA = buffers.GetNodeIndex(rodIndex, j);
                     int nodeB = nodeA + 1;
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 fallbackDir = -CosseratMath.Director3(state.Orientations[segIdx]);
-                    float contactMargin = state.CollisionRadii[nodeA] + clearance;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 fallbackDir = -CosseratMath.Director3(buffers.Orientations[segIdx]);
+                    float contactMargin = buffers.CollisionRadii[nodeA] + clearance;
 
                     if (ProjectEndpointOntoSphereWithSdfGuard(
-                            state.Positions[nodeB],
-                            state.Positions[nodeA],
+                            buffers.Positions[nodeB],
+                            buffers.Positions[nodeA],
                             fallbackDir,
                             segmentLength,
                             tol,
@@ -1869,7 +1890,7 @@ namespace Babinski.Physics.Constraints
                             out float3 xANew,
                             out _))
                     {
-                        state.Positions[nodeA] = xANew;
+                        buffers.Positions[nodeA] = xANew;
                         iterMoved = true;
                         anyMoved = true;
                     }
@@ -1878,15 +1899,15 @@ namespace Babinski.Physics.Constraints
                 // Step 2: Root-to-Tip（終端2区間を除く全区間）
                 for (int j = startLocal; j <= endLocal - 3; j++)
                 {
-                    int nodeA = state.GetNodeIndex(rodIndex, j);
+                    int nodeA = buffers.GetNodeIndex(rodIndex, j);
                     int nodeB = nodeA + 1;
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 fallbackDir = CosseratMath.Director3(state.Orientations[segIdx]);
-                    float contactMargin = state.CollisionRadii[nodeB] + clearance;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 fallbackDir = CosseratMath.Director3(buffers.Orientations[segIdx]);
+                    float contactMargin = buffers.CollisionRadii[nodeB] + clearance;
 
                     if (ProjectEndpointOntoSphereWithSdfGuard(
-                            state.Positions[nodeA],
-                            state.Positions[nodeB],
+                            buffers.Positions[nodeA],
+                            buffers.Positions[nodeB],
                             fallbackDir,
                             segmentLength,
                             tol,
@@ -1898,27 +1919,27 @@ namespace Babinski.Physics.Constraints
                             out float3 xBNew,
                             out _))
                     {
-                        state.Positions[nodeB] = xBNew;
+                        buffers.Positions[nodeB] = xBNew;
                         iterMoved = true;
                         anyMoved = true;
                     }
                 }
 
                 // Step 3: 終端2区間 (endLocal-2, endLocal-1, endLocal) を同時整合（固定 nodeB 区間長を壊さない）
-                int nodeC = state.GetNodeIndex(rodIndex, endLocal - 2);
+                int nodeC = buffers.GetNodeIndex(rodIndex, endLocal - 2);
                 int nodeM = nodeC + 1;
                 int nodeBEnd = nodeM + 1;
-                int segCloseIdx = state.GetSegmentIndex(rodIndex, endLocal - 2);
-                float3 closeFallbackDir = CosseratMath.Director3(state.Orientations[segCloseIdx]);
-                float contactMarginM = state.CollisionRadii[nodeM] + clearance;
-                double dCB = math.length((double3)state.Positions[nodeBEnd] - (double3)state.Positions[nodeC]);
+                int segCloseIdx = buffers.GetSegmentIndex(rodIndex, endLocal - 2);
+                float3 closeFallbackDir = CosseratMath.Director3(buffers.Orientations[segCloseIdx]);
+                float contactMarginM = buffers.CollisionRadii[nodeM] + clearance;
+                double dCB = math.length((double3)buffers.Positions[nodeBEnd] - (double3)buffers.Positions[nodeC]);
 
                 if (dCB <= 2.0 * (double)segmentLength + (double)tol)
                 {
                     if (ProjectMiddleNodeOntoTwoSphereCircleWithSdfGuard(
-                            state.Positions[nodeC],
-                            state.Positions[nodeBEnd],
-                            state.Positions[nodeM],
+                            buffers.Positions[nodeC],
+                            buffers.Positions[nodeBEnd],
+                            buffers.Positions[nodeM],
                             closeFallbackDir,
                             segmentLength,
                             tol,
@@ -1929,7 +1950,7 @@ namespace Babinski.Physics.Constraints
                             contactMarginM,
                             out float3 mNew))
                     {
-                        state.Positions[nodeM] = mNew;
+                        buffers.Positions[nodeM] = mNew;
                         iterMoved = true;
                         anyMoved = true;
                     }
@@ -1937,8 +1958,8 @@ namespace Babinski.Physics.Constraints
                 else
                 {
                     if (ProjectEndpointOntoSphereWithSdfGuard(
-                            state.Positions[nodeC],
-                            state.Positions[nodeM],
+                            buffers.Positions[nodeC],
+                            buffers.Positions[nodeM],
                             closeFallbackDir,
                             segmentLength,
                             tol,
@@ -1950,16 +1971,16 @@ namespace Babinski.Physics.Constraints
                             out float3 xMNew,
                             out _))
                     {
-                        state.Positions[nodeM] = xMNew;
+                        buffers.Positions[nodeM] = xMNew;
                         iterMoved = true;
                         anyMoved = true;
                     }
                 }
 
                 // Step 4: サブチェーン全区間（固定終端区間を含む）の実測残存誤差・SDF 貫通を確認
-                float maxSubSegErr = MeasureSubchainMaxSegmentError(state, rodIndex, startLocal, endLocal, segmentLength);
+                float maxSubSegErr = MeasureSubchainMaxSegmentError(ref buffers, rodIndex, startLocal, endLocal, segmentLength);
                 float maxSubSdfPen = hasSdf
-                    ? MeasureSubchainMaxMovableSdfPenetration(state, rodIndex, startLocal + 1, endLocal - 1, bodySdfRigPair, currTau, clearance)
+                    ? MeasureSubchainMaxMovableSdfPenetration(ref buffers, rodIndex, startLocal + 1, endLocal - 1, bodySdfRigPair, currTau, clearance)
                     : 0.0f;
 
                 if (maxSubSegErr <= convergeSegTol && (!hasSdf || maxSubSdfPen <= StrictFinalSdfVerifyToleranceMeters))
@@ -1975,7 +1996,7 @@ namespace Babinski.Physics.Constraints
         }
 
         private static float MeasureSubchainMaxSegmentError(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int rodIndex,
             int startLocalNode,
             int endLocalNode,
@@ -1985,9 +2006,9 @@ namespace Babinski.Physics.Constraints
             double segLenD = segmentLength;
             for (int j = startLocalNode; j < endLocalNode; j++)
             {
-                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeA = buffers.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                double dist = math.length((double3)state.Positions[nodeB] - (double3)state.Positions[nodeA]);
+                double dist = math.length((double3)buffers.Positions[nodeB] - (double3)buffers.Positions[nodeA]);
                 if (!math.isfinite(dist))
                 {
                     return float.PositiveInfinity;
@@ -2000,7 +2021,7 @@ namespace Babinski.Physics.Constraints
         }
 
         private static float MeasureSubchainMaxMovableSdfPenetration(
-            PonytailState state,
+            ref PonytailStateBuffers buffers,
             int rodIndex,
             int firstLocalNode,
             int lastLocalNode,
@@ -2011,14 +2032,14 @@ namespace Babinski.Physics.Constraints
             float maxPen = 0.0f;
             for (int i = firstLocalNode; i <= lastLocalNode; i++)
             {
-                int nodeIdx = state.GetNodeIndex(rodIndex, i);
-                if (state.InvMasses[nodeIdx] <= 0.0f)
+                int nodeIdx = buffers.GetNodeIndex(rodIndex, i);
+                if (buffers.InvMasses[nodeIdx] <= 0.0f)
                 {
                     continue;
                 }
 
-                float contactMargin = state.CollisionRadii[nodeIdx] + clearance;
-                float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, state.Positions[nodeIdx]);
+                float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
+                float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, buffers.Positions[nodeIdx]);
                 if (!math.isfinite(d))
                 {
                     return float.PositiveInfinity;
