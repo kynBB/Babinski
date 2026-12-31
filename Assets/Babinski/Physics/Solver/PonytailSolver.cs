@@ -496,6 +496,12 @@ namespace Babinski.Physics.Solver
             }
 
             // Step 4: XPBD 制約射影ループ
+            // 同一サブステップ内で不変なボディ SDF プリミティブ姿勢を先頭で 1 回だけ事前補間する（毎点 SlerpExact 再計算の撤廃）
+            bool hasBodySdf = bodySdfRigPair.PrimitiveCount > 0;
+            EvaluatedBodySdfRig evaluatedBodySdf = hasBodySdf
+                ? BodySdfEvaluator.Precompute(in bodySdfRigPair, prevTau, currTau)
+                : default;
+
             // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（Root-to-Tip Stretch-Shear →
             // O(N) 三重対角 Axial Stretch → 完全 3x3 ブロック対称 SPD Bend-Twist/Root）→ 動的インタラクション球 → ボディ SDF 衝突。
             // 臨界減衰比 zeta ~ beta * sqrt(k) を硬さスライダー全域で一定に保つため、実効減衰比を 1 / sqrt(StiffnessScale) で正規化する
@@ -529,20 +535,19 @@ namespace Babinski.Physics.Solver
                 // 動的インタラクション球で毛束を押した直後にボディ SDF を最終確定させることで、
                 // 肩・鎖骨越しに毛束を運ぶ操作でも素体への食い込みを構造的にゼロに保つ。
                 Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
-                BodySdfCollision.Project(ref buffers, in bodySdfRigPair, in config, prevTau, currTau);
+                BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config);
             }
 
             // Step 4.5: 最終状態共存保証ループ（非伸縮・ボディ SDF 非貫通・動的球非貫通・ロッド間反発）
             // 途中判定は各制約カテゴリで最初の閾値超過を発見した時点で打ち切る early-out 経路（FinalConstraintViolationFlags）を使用し、
             // 最終サブステップ終了時の LastFinalViolations 記録時のみ全要素最大値を MeasureFinalViolations で厳密計測する。
-            bool hasBodySdf = bodySdfRigPair.PrimitiveCount > 0;
             bool hasDynamicSpheres = stage2Input.DynamicSphereCount > 0;
             bool hasRodRepulsion = buffers.RodCount >= 2 && buffers.MaxCollisionRadius > 0.0f;
 
             FinalConstraintViolationFlags violationFlags = CheckFinalViolationsEarlyOut(
                 ref buffers,
                 in config,
-                in bodySdfRigPair,
+                in evaluatedBodySdf,
                 in stage2Input,
                 hasBodySdf,
                 hasDynamicSpheres,
@@ -564,10 +569,8 @@ namespace Babinski.Physics.Solver
                             ApplyStrictDistancePolishTracked(
                                 ref buffers,
                                 r,
-                                in bodySdfRigPair,
+                                in evaluatedBodySdf,
                                 in config,
-                                prevTau,
-                                currTau,
                                 out StrictDistanceProjectionResult rodResult);
                             anyMoved |= rodResult.AnyMoved;
                         }
@@ -588,14 +591,14 @@ namespace Babinski.Physics.Solver
 
                 if ((anyMoved || violationFlags.HasBodySdfViolation) && hasBodySdf)
                 {
-                    BodySdfCollision.Project(ref buffers, in bodySdfRigPair, in config, prevTau, currTau);
+                    BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config);
                     anyMoved = true;
                 }
 
                 violationFlags = CheckFinalViolationsEarlyOut(
                     ref buffers,
                     in config,
-                    in bodySdfRigPair,
+                    in evaluatedBodySdf,
                     in stage2Input,
                     hasBodySdf,
                     hasDynamicSpheres,
@@ -629,10 +632,8 @@ namespace Babinski.Physics.Solver
                             ApplyStrictDistancePolishTracked(
                                 ref buffers,
                                 r,
-                                in bodySdfRigPair,
+                                in evaluatedBodySdf,
                                 in config,
-                                prevTau,
-                                currTau,
                                 out StrictDistanceProjectionResult rodResult);
                             guardMoved |= rodResult.AnyMoved;
                         }
@@ -641,7 +642,7 @@ namespace Babinski.Physics.Solver
                     violationFlags = CheckFinalViolationsEarlyOut(
                         ref buffers,
                         in config,
-                        in bodySdfRigPair,
+                        in evaluatedBodySdf,
                         in stage2Input,
                         hasBodySdf,
                         hasDynamicSpheres,
@@ -668,7 +669,7 @@ namespace Babinski.Physics.Solver
 
                 if (violationFlags.HasBodySdfViolation && hasBodySdf)
                 {
-                    BodySdfCollision.Project(ref buffers, in bodySdfRigPair, in config, prevTau, currTau);
+                    BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config);
                     postMoved = true;
                 }
 
@@ -678,7 +679,7 @@ namespace Babinski.Physics.Solver
                     violationFlags = CheckFinalViolationsEarlyOut(
                         ref buffers,
                         in config,
-                        in bodySdfRigPair,
+                        in evaluatedBodySdf,
                         in stage2Input,
                         hasBodySdf,
                         hasDynamicSpheres,
@@ -694,10 +695,8 @@ namespace Babinski.Physics.Solver
                                 ApplyStrictDistancePolishTracked(
                                     ref buffers,
                                     r,
-                                    in bodySdfRigPair,
+                                    in evaluatedBodySdf,
                                     in config,
-                                    prevTau,
-                                    currTau,
                                     out _);
                             }
                         }
@@ -705,7 +704,7 @@ namespace Babinski.Physics.Solver
                         violationFlags = CheckFinalViolationsEarlyOut(
                             ref buffers,
                             in config,
-                            in bodySdfRigPair,
+                            in evaluatedBodySdf,
                             in stage2Input,
                             hasBodySdf,
                             hasDynamicSpheres,
@@ -725,7 +724,7 @@ namespace Babinski.Physics.Solver
                 finalViolations = MeasureFinalViolations(
                     ref buffers,
                     in config,
-                    in bodySdfRigPair,
+                    in evaluatedBodySdf,
                     in stage2Input,
                     hasBodySdf,
                     hasDynamicSpheres,
@@ -833,7 +832,7 @@ namespace Babinski.Physics.Solver
         private static FinalConstraintViolationFlags CheckFinalViolationsEarlyOut(
             ref PonytailStateBuffers buffers,
             in SolverConfig config,
-            in BodySdfRigPair rigPair,
+            in EvaluatedBodySdfRig evaluatedBodySdf,
             in Stage2Input stage2Input,
             bool hasBodySdf,
             bool hasDynamicSpheres,
@@ -843,7 +842,7 @@ namespace Babinski.Physics.Solver
             return new FinalConstraintViolationFlags
             {
                 HasLengthViolation = HasLengthViolationEarlyOut(ref buffers),
-                HasBodySdfViolation = hasBodySdf && HasBodySdfViolationEarlyOut(ref buffers, in config, in rigPair, currTau),
+                HasBodySdfViolation = hasBodySdf && HasBodySdfViolationEarlyOut(ref buffers, in config, in evaluatedBodySdf),
                 HasDynamicSphereViolation = hasDynamicSpheres && HasDynamicSphereViolationEarlyOut(ref buffers, in stage2Input, currTau),
                 HasRepulsionViolation = hasRodRepulsion && RodRepulsionConstraints.HasExcessiveOverlap(ref buffers, FinalRepulsionMaxOverlapRatio, 2)
             };
@@ -894,8 +893,7 @@ namespace Babinski.Physics.Solver
         private static bool HasBodySdfViolationEarlyOut(
             ref PonytailStateBuffers buffers,
             in SolverConfig config,
-            in BodySdfRigPair rigPair,
-            float currTau)
+            in EvaluatedBodySdfRig evaluatedBodySdf)
         {
             double clearanceD = math.max(0.0, (double)config.BodySurfaceClearanceMeters);
             bool checkMidpoints = config.EnableSegmentMidpointSdfProjection;
@@ -911,7 +909,7 @@ namespace Babinski.Physics.Solver
                     }
 
                     float contactMargin = (float)((double)buffers.CollisionRadii[nodeIdx] + clearanceD);
-                    float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, buffers.Positions[nodeIdx]);
+                    float d = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, buffers.Positions[nodeIdx]);
                     if (!math.isfinite(d))
                     {
                         return true;
@@ -937,7 +935,7 @@ namespace Babinski.Physics.Solver
 
                         float3 mid = (float3)(0.5 * ((double3)buffers.Positions[idxA] + (double3)buffers.Positions[idxB]));
                         float midMargin = (float)(0.5 * ((double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB]) + clearanceD);
-                        float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
+                        float dMid = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, mid);
                         if (!math.isfinite(dMid))
                         {
                             return true;
@@ -1044,7 +1042,7 @@ namespace Babinski.Physics.Solver
         private static FinalConstraintViolationsNative MeasureFinalViolations(
             ref PonytailStateBuffers buffers,
             in SolverConfig config,
-            in BodySdfRigPair rigPair,
+            in EvaluatedBodySdfRig evaluatedBodySdf,
             in Stage2Input stage2Input,
             bool hasBodySdf,
             bool hasDynamicSpheres,
@@ -1117,7 +1115,7 @@ namespace Babinski.Physics.Solver
                         }
 
                         float contactMargin = (float)((double)buffers.CollisionRadii[nodeIdx] + clearanceD);
-                        float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, buffers.Positions[nodeIdx]);
+                        float d = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, buffers.Positions[nodeIdx]);
                         if (!math.isfinite(d))
                         {
                             v.MaxBodySdfNodePenetration = float.PositiveInfinity;
@@ -1140,7 +1138,7 @@ namespace Babinski.Physics.Solver
 
                             float3 mid = (float3)(0.5 * ((double3)buffers.Positions[idxA] + (double3)buffers.Positions[idxB]));
                             float midMargin = (float)(0.5 * ((double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB]) + clearanceD);
-                            float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
+                            float dMid = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, mid);
                             if (!math.isfinite(dMid))
                             {
                                 v.MaxBodySdfMidpointPenetration = float.PositiveInfinity;
@@ -1258,10 +1256,8 @@ namespace Babinski.Physics.Solver
         private static bool ApplyStrictDistancePolishTracked(
             ref PonytailStateBuffers buffers,
             int rodIndex,
-            in BodySdfRigPair bodySdfRigPair,
+            in EvaluatedBodySdfRig evaluatedBodySdf,
             in SolverConfig config,
-            float prevTau,
-            float currTau,
             out StrictDistanceProjectionResult rodResult)
         {
             int baseNode = buffers.GetNodeIndex(rodIndex, 0);
@@ -1275,10 +1271,8 @@ namespace Babinski.Physics.Solver
             bool moved = CosseratRodConstraints.ProjectDistanceStrictRootToTip(
                 ref buffers,
                 rodIndex,
-                in bodySdfRigPair,
+                in evaluatedBodySdf,
                 in config,
-                prevTau,
-                currTau,
                 out rodResult);
 
             if (moved)

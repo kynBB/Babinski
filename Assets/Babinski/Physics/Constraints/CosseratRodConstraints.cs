@@ -1328,23 +1328,20 @@ namespace Babinski.Physics.Constraints
             out StrictDistanceProjectionResult result)
         {
             PonytailStateBuffers buffers = state.AsBuffers();
+            EvaluatedBodySdfRig evaluatedRig = BodySdfEvaluator.Precompute(in bodySdfRigPair, prevTau, currTau);
             return ProjectDistanceStrictRootToTip(
                 ref buffers,
                 rodIndex,
-                in bodySdfRigPair,
+                in evaluatedRig,
                 in config,
-                prevTau,
-                currTau,
                 out result);
         }
 
         internal static bool ProjectDistanceStrictRootToTip(
             ref PonytailStateBuffers buffers,
             int rodIndex,
-            in BodySdfRigPair bodySdfRigPair,
+            in EvaluatedBodySdfRig evaluatedSdfRig,
             in SolverConfig config,
-            float prevTau,
-            float currTau,
             out StrictDistanceProjectionResult result)
         {
             result = default;
@@ -1356,7 +1353,7 @@ namespace Babinski.Physics.Constraints
                 return false;
             }
 
-            bool hasSdf = bodySdfRigPair.PrimitiveCount > 0;
+            bool hasSdf = evaluatedSdfRig.PrimitiveCount > 0;
             float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
             float tol = StrictDistanceToleranceRatio * segmentLength;
             bool anyMoved = false;
@@ -1382,9 +1379,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMargin,
                             out float3 xBNew,
                             out float3 rigidLift))
@@ -1415,9 +1410,7 @@ namespace Babinski.Physics.Constraints
                         segmentLength,
                         tol,
                         hasSdf,
-                        bodySdfRigPair,
-                        prevTau,
-                        currTau,
+                        in evaluatedSdfRig,
                         clearance,
                         ref anyMoved);
                 }
@@ -1445,9 +1438,7 @@ namespace Babinski.Physics.Constraints
                                 segmentLength,
                                 tol,
                                 hasSdf,
-                                bodySdfRigPair,
-                                prevTau,
-                                currTau,
+                                in evaluatedSdfRig,
                                 contactMargin,
                                 out float3 xANew,
                                 out float3 rigidLift))
@@ -1484,9 +1475,7 @@ namespace Babinski.Physics.Constraints
                                     segmentLength,
                                     tol,
                                     hasSdf,
-                                    bodySdfRigPair,
-                                    prevTau,
-                                    currTau,
+                                    in evaluatedSdfRig,
                                     contactMargin,
                                     out float3 xANew,
                                     out _))
@@ -1523,9 +1512,7 @@ namespace Babinski.Physics.Constraints
                                     segmentLength,
                                     tol,
                                     hasSdf,
-                                    bodySdfRigPair,
-                                    prevTau,
-                                    currTau,
+                                    in evaluatedSdfRig,
                                     contactMargin,
                                     out float3 xBNew,
                                     out float3 rigidLift))
@@ -1556,9 +1543,7 @@ namespace Babinski.Physics.Constraints
                                 segmentLength,
                                 tol,
                                 hasSdf,
-                                bodySdfRigPair,
-                                prevTau,
-                                currTau,
+                                in evaluatedSdfRig,
                                 clearance,
                                 ref anyMoved);
                         }
@@ -1577,9 +1562,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             clearance,
                             ref anyMoved);
                     }
@@ -1629,7 +1612,7 @@ namespace Babinski.Physics.Constraints
                     }
 
                     float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
-                    float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, buffers.Positions[nodeIdx]);
+                    float d = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, buffers.Positions[nodeIdx]);
                     if (!math.isfinite(d))
                     {
                         maxSdfPen = float.PositiveInfinity;
@@ -1683,9 +1666,7 @@ namespace Babinski.Physics.Constraints
             float segmentLength,
             float tol,
             bool hasSdf,
-            in BodySdfRigPair bodySdfRigPair,
-            float prevTau,
-            float currTau,
+            in EvaluatedBodySdfRig evaluatedSdfRig,
             float clearance,
             ref bool anyMoved)
         {
@@ -1711,9 +1692,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMargin,
                             out float3 xANew,
                             out _))
@@ -1739,9 +1718,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMargin,
                             out float3 xBNew,
                             out _))
@@ -1753,7 +1730,7 @@ namespace Babinski.Physics.Constraints
 
                 float maxSegErr = MeasureSubchainMaxSegmentError(ref buffers, rodIndex, startLocalNode, endLocalNode, segmentLength);
                 float maxSdfPen = hasSdf
-                    ? MeasureSubchainMaxMovableSdfPenetration(ref buffers, rodIndex, firstMovableNode, endLocalNode, bodySdfRigPair, currTau, clearance)
+                    ? MeasureSubchainMaxMovableSdfPenetration(ref buffers, rodIndex, firstMovableNode, endLocalNode, in evaluatedSdfRig, clearance)
                     : 0.0f;
 
                 if (maxSegErr <= convergeSegTol && (!hasSdf || maxSdfPen <= StrictFinalSdfVerifyToleranceMeters))
@@ -1771,9 +1748,7 @@ namespace Babinski.Physics.Constraints
             float segmentLength,
             float tol,
             bool hasSdf,
-            in BodySdfRigPair bodySdfRigPair,
-            float prevTau,
-            float currTau,
+            in EvaluatedBodySdfRig evaluatedSdfRig,
             float clearance,
             ref bool anyMoved)
         {
@@ -1797,9 +1772,7 @@ namespace Babinski.Physics.Constraints
                         segmentLength,
                         tol,
                         hasSdf,
-                        bodySdfRigPair,
-                        prevTau,
-                        currTau,
+                        in evaluatedSdfRig,
                         contactMargin,
                         out float3 midNew))
                 {
@@ -1842,7 +1815,7 @@ namespace Babinski.Physics.Constraints
                             double3 nudgeRef = new double3(0.0, 1.0, 0.0);
                             if (hasSdf)
                             {
-                                SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, buffers.Positions[midIdx]);
+                                SdfSample sample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, buffers.Positions[midIdx]);
                                 double3 sn = (double3)sample.Normal;
                                 if (math.all(math.isfinite(sn)) && math.lengthsq(sn) > 0.25)
                                 {
@@ -1883,9 +1856,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMargin,
                             out float3 xANew,
                             out _))
@@ -1912,9 +1883,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMargin,
                             out float3 xBNew,
                             out _))
@@ -1944,9 +1913,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMarginM,
                             out float3 mNew))
                     {
@@ -1964,9 +1931,7 @@ namespace Babinski.Physics.Constraints
                             segmentLength,
                             tol,
                             hasSdf,
-                            bodySdfRigPair,
-                            prevTau,
-                            currTau,
+                            in evaluatedSdfRig,
                             contactMarginM,
                             out float3 xMNew,
                             out _))
@@ -1980,7 +1945,7 @@ namespace Babinski.Physics.Constraints
                 // Step 4: サブチェーン全区間（固定終端区間を含む）の実測残存誤差・SDF 貫通を確認
                 float maxSubSegErr = MeasureSubchainMaxSegmentError(ref buffers, rodIndex, startLocal, endLocal, segmentLength);
                 float maxSubSdfPen = hasSdf
-                    ? MeasureSubchainMaxMovableSdfPenetration(ref buffers, rodIndex, startLocal + 1, endLocal - 1, bodySdfRigPair, currTau, clearance)
+                    ? MeasureSubchainMaxMovableSdfPenetration(ref buffers, rodIndex, startLocal + 1, endLocal - 1, in evaluatedSdfRig, clearance)
                     : 0.0f;
 
                 if (maxSubSegErr <= convergeSegTol && (!hasSdf || maxSubSdfPen <= StrictFinalSdfVerifyToleranceMeters))
@@ -2025,8 +1990,7 @@ namespace Babinski.Physics.Constraints
             int rodIndex,
             int firstLocalNode,
             int lastLocalNode,
-            in BodySdfRigPair bodySdfRigPair,
-            float currTau,
+            in EvaluatedBodySdfRig evaluatedSdfRig,
             float clearance)
         {
             float maxPen = 0.0f;
@@ -2039,7 +2003,7 @@ namespace Babinski.Physics.Constraints
                 }
 
                 float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
-                float d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, buffers.Positions[nodeIdx]);
+                float d = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, buffers.Positions[nodeIdx]);
                 if (!math.isfinite(d))
                 {
                     return float.PositiveInfinity;
@@ -2059,9 +2023,7 @@ namespace Babinski.Physics.Constraints
             float segmentLength,
             float tol,
             bool hasSdf,
-            in BodySdfRigPair bodySdfRigPair,
-            float prevTau,
-            float currTau,
+            in EvaluatedBodySdfRig evaluatedSdfRig,
             float contactMargin,
             out float3 newMid)
         {
@@ -2085,9 +2047,7 @@ namespace Babinski.Physics.Constraints
                     segmentLength,
                     tol,
                     hasSdf,
-                    bodySdfRigPair,
-                    prevTau,
-                    currTau,
+                    in evaluatedSdfRig,
                     contactMargin,
                     out newMid,
                     out _);
@@ -2111,7 +2071,7 @@ namespace Babinski.Physics.Constraints
                     return false;
                 }
 
-                double dCurrSdf = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, currentMid);
+                double dCurrSdf = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, currentMid);
                 if (!math.isfinite(dCurrSdf) || dCurrSdf >= contactMarginD)
                 {
                     newMid = currentMid;
@@ -2134,7 +2094,7 @@ namespace Babinski.Physics.Constraints
                 double3 refVec = fallbackDirD;
                 if (hasSdf)
                 {
-                    SdfSample midSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)mid);
+                    SdfSample midSample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, (float3)mid);
                     double3 midN = (double3)midSample.Normal;
                     double3 nMidPerp = midN - math.dot(midN, axis) * axis;
                     if (math.all(math.isfinite(nMidPerp)) && math.lengthsq(nMidPerp) > (double)ParallelNormalToleranceSq)
@@ -2162,12 +2122,12 @@ namespace Babinski.Physics.Constraints
 
             if (hasSdf)
             {
-                double dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newMidD);
+                double dCheck = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)newMidD);
                 if (math.isfinite(dCheck) && dCheck < contactMarginD)
                 {
                     for (int guardIter = 0; guardIter < MaxSdfGuardIterations; guardIter++)
                     {
-                        SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newMidD);
+                        SdfSample sample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, (float3)newMidD);
                         double pen = contactMarginD - (double)sample.Distance;
                         if (pen <= 0.0 || !math.isfinite(pen))
                         {
@@ -2206,7 +2166,7 @@ namespace Babinski.Physics.Constraints
                             newMidD = mid + dirNew * circleRadius;
                         }
 
-                        dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newMidD);
+                        dCheck = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)newMidD);
                         if (!math.isfinite(dCheck) || dCheck >= contactMarginD)
                         {
                             break;
@@ -2216,13 +2176,13 @@ namespace Babinski.Physics.Constraints
                     // 円周上の mid 法線極点候補とも比較して SDF 距離が最大の点を採用
                     if (math.isfinite(dCheck) && dCheck < contactMarginD)
                     {
-                        SdfSample midSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)mid);
+                        SdfSample midSample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, (float3)mid);
                         double3 nMid = CosseratMath.NormalizeVec3D((double3)midSample.Normal, double3.zero);
                         double3 nMidPerp = nMid - math.dot(nMid, axis) * axis;
                         if (math.lengthsq(nMidPerp) > (double)ParallelNormalToleranceSq)
                         {
                             double3 poleMid = mid + (nMidPerp / math.length(nMidPerp)) * circleRadius;
-                            double dPoleMid = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)poleMid);
+                            double dPoleMid = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)poleMid);
                             if (math.isfinite(dPoleMid) && dPoleMid > dCheck)
                             {
                                 newMidD = poleMid;
@@ -2246,6 +2206,34 @@ namespace Babinski.Physics.Constraints
             in BodySdfRigPair bodySdfRigPair,
             float prevTau,
             float currTau,
+            float contactMargin,
+            out float3 newPos,
+            out float3 rigidLift)
+        {
+            EvaluatedBodySdfRig evaluatedRig = hasSdf
+                ? BodySdfEvaluator.Precompute(in bodySdfRigPair, prevTau, currTau)
+                : default;
+            return ProjectEndpointOntoSphereWithSdfGuard(
+                anchorPos,
+                currentPos,
+                fallbackDir,
+                segmentLength,
+                tol,
+                hasSdf,
+                in evaluatedRig,
+                contactMargin,
+                out newPos,
+                out rigidLift);
+        }
+
+        internal static bool ProjectEndpointOntoSphereWithSdfGuard(
+            float3 anchorPos,
+            float3 currentPos,
+            float3 fallbackDir,
+            float segmentLength,
+            float tol,
+            bool hasSdf,
+            in EvaluatedBodySdfRig evaluatedSdfRig,
             float contactMargin,
             out float3 newPos,
             out float3 rigidLift)
@@ -2289,7 +2277,7 @@ namespace Babinski.Physics.Constraints
                 return modified;
             }
 
-            double d = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+            double d = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)newPosD);
             if (!math.isfinite(d) || d >= contactMarginD)
             {
                 newPos = (float3)newPosD;
@@ -2306,7 +2294,7 @@ namespace Babinski.Physics.Constraints
             // Phase 1: 球面 |x - anchorPos| = segmentLength 上で SDF 外向き法線成分を pen だけ厳密に増やす閉形式射影
             for (int guardIter = 0; guardIter < MaxSdfGuardIterations; guardIter++)
             {
-                SdfSample sample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newPosD);
+                SdfSample sample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, (float3)newPosD);
                 double pen = contactMarginD - (double)sample.Distance;
                 if (pen <= 0.0 || !math.isfinite(pen))
                 {
@@ -2336,7 +2324,7 @@ namespace Babinski.Physics.Constraints
                     newPosD = anchorPosD + dirNew * segLenD;
                 }
 
-                double dCheck = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+                double dCheck = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)newPosD);
                 if (!math.isfinite(dCheck) || dCheck >= contactMarginD - SurfaceClearEpsilon)
                 {
                     newPos = (float3)newPosD;
@@ -2345,10 +2333,10 @@ namespace Babinski.Physics.Constraints
             }
 
             // Phase 2: 球面拘束を維持するフォールバック（法線リフト後に必ず半径 l 球面へ再射影して反復＋EvaluateDistance 検証）
-            double dFallback = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+            double dFallback = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)newPosD);
             for (int liftIter = 0; liftIter < MaxFallbackLiftIterations && math.isfinite(dFallback) && dFallback < contactMarginD - SurfaceClearEpsilon; liftIter++)
             {
-                SdfSample liftSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newPosD);
+                SdfSample liftSample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, (float3)newPosD);
                 double liftPen = contactMarginD - (double)liftSample.Distance;
                 if (liftPen <= 0.0 || !math.isfinite(liftPen))
                 {
@@ -2364,7 +2352,7 @@ namespace Babinski.Physics.Constraints
                     : n;
 
                 double3 candidate = anchorPosD + liftDir * segLenD;
-                double dCand = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)candidate);
+                double dCand = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)candidate);
 
                 if (math.isfinite(dCand) && dCand >= contactMarginD - SurfaceClearEpsilon)
                 {
@@ -2373,7 +2361,7 @@ namespace Babinski.Physics.Constraints
                 }
 
                 double3 pole = anchorPosD + n * segLenD;
-                double dPole = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)pole);
+                double dPole = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)pole);
 
                 if (math.isfinite(dPole) && (!math.isfinite(dCand) || dPole > dCand))
                 {
@@ -2394,25 +2382,25 @@ namespace Babinski.Physics.Constraints
             }
 
             // 最終 EvaluateDistance 検証
-            double dFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)newPosD);
+            double dFinal = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)newPosD);
             if (math.isfinite(dFinal) && dFinal < contactMarginD - SurfaceClearEpsilon)
             {
-                SdfSample finalSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, (float3)newPosD);
+                SdfSample finalSample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, (float3)newPosD);
                 double3 nBest = CosseratMath.NormalizeVec3D((double3)finalSample.Normal, new double3(0.0, 1.0, 0.0));
                 double3 poleFinal = anchorPosD + nBest * segLenD;
-                double dPoleFinal = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)poleFinal);
+                double dPoleFinal = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)poleFinal);
                 if (math.isfinite(dPoleFinal) && dPoleFinal > dFinal)
                 {
                     newPosD = poleFinal;
                     dFinal = dPoleFinal;
                 }
 
-                SdfSample anchorSample = BodySdfEvaluator.Evaluate(bodySdfRigPair, prevTau, currTau, anchorPos);
+                SdfSample anchorSample = BodySdfEvaluator.Evaluate(in evaluatedSdfRig, anchorPos);
                 double3 nAnchor = CosseratMath.NormalizeVec3D((double3)anchorSample.Normal, double3.zero);
                 if (math.lengthsq(nAnchor) > 0.5)
                 {
                     double3 anchorPole = anchorPosD + nAnchor * segLenD;
-                    double dAnchorPole = BodySdfEvaluator.EvaluateDistance(bodySdfRigPair, currTau, (float3)anchorPole);
+                    double dAnchorPole = BodySdfEvaluator.EvaluateDistance(in evaluatedSdfRig, (float3)anchorPole);
                     if (math.isfinite(dAnchorPole) && dAnchorPole > dFinal)
                     {
                         newPosD = anchorPole;
