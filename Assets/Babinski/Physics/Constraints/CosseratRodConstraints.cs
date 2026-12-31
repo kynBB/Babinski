@@ -41,6 +41,9 @@ namespace Babinski.Physics.Constraints
     /// - Strict Distance Polish: 大せん断・急旋回・衝突押し出し後に全セグメント長を厳密に自然長 l へ収束（SDF 非貫通ガード付き）
     /// </summary>
     /// <remarks>
+    /// 弾性制約部（Stretch-Shear・Axial Stretch Thomas 法・3x3 ブロック Thomas 法および GS フォールバック 3 本）は
+    /// Managed / BurstJob 間で <c>PonytailStateBuffers</c> 経由の同一 <c>internal static</c> カーネルを共有する
+    /// （例外契約検証は Managed 公開ラッパーおよび <c>PonytailSolver.ValidateCompliancesForBurstJob</c> 側で実施）。
     /// 防御的注記（倍精度中間演算）: Stretch-Shear・Axial Stretch Thomas 法・3x3 ブロック Thomas 法および GS フォールバックで
     /// 倍精度（<c>double</c> / <c>double3</c> / <c>double3x3</c>）中間演算を用いるのは、高質量比における隣接力積相殺の桁落ちや
     /// ピボット誤棄却を防ぎ、Mono / Burst（<c>FloatMode.Strict</c>）間の数値等価性を維持するためである。
@@ -81,18 +84,24 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static void ProjectStretchShearRootToTip(PonytailState state, int rodIndex)
         {
-            double segLenD = state.SegmentLength;
+            PonytailStateBuffers buffers = state.AsBuffers();
+            ProjectStretchShearRootToTip(ref buffers, rodIndex);
+        }
+
+        internal static void ProjectStretchShearRootToTip(ref PonytailStateBuffers buffers, int rodIndex)
+        {
+            double segLenD = buffers.SegmentLength;
             double lSq = segLenD * segLenD;
 
-            for (int j = 0; j < state.SegmentsPerRod; j++)
+            for (int j = 0; j < buffers.SegmentsPerRod; j++)
             {
-                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeA = buffers.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                int segIdx = state.GetSegmentIndex(rodIndex, j);
+                int segIdx = buffers.GetSegmentIndex(rodIndex, j);
 
-                double wA = state.InvMasses[nodeA];
-                double wB = state.InvMasses[nodeB];
-                double wQ = state.InvInertias[segIdx];
+                double wA = buffers.InvMasses[nodeA];
+                double wB = buffers.InvMasses[nodeB];
+                double wQ = buffers.InvInertias[segIdx];
 
                 double wPosSum = wA + wB;
                 double wShearSum = wPosSum + wQ * lSq;
@@ -101,9 +110,9 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                double3 xA = (double3)state.Positions[nodeA];
-                double3 xB = (double3)state.Positions[nodeB];
-                quaternion q = state.Orientations[segIdx];
+                double3 xA = (double3)buffers.Positions[nodeA];
+                double3 xB = (double3)buffers.Positions[nodeB];
+                quaternion q = buffers.Orientations[segIdx];
                 double3 d3 = CosseratMath.Director3Double(q);
 
                 // C = (xB - xA) - l * d3  [m]
@@ -117,23 +126,23 @@ namespace Babinski.Physics.Constraints
                 double3 dLambdaPerp = -cPerp / wShearSum;
                 double3 dLambda = dLambdaParallel + dLambdaPerp;
 
-                state.LambdaStretchShear[segIdx] += (float3)dLambda;
+                buffers.LambdaStretchShear[segIdx] += (float3)dLambda;
 
                 if (wA > 0.0)
                 {
-                    state.Positions[nodeA] = (float3)(xA - wA * dLambda);
+                    buffers.Positions[nodeA] = (float3)(xA - wA * dLambda);
                 }
 
                 if (wB > 0.0)
                 {
-                    state.Positions[nodeB] = (float3)(xB + wB * dLambda);
+                    buffers.Positions[nodeB] = (float3)(xB + wB * dLambda);
                 }
 
                 if (wQ > 0.0)
                 {
                     // dTheta = wQ * l * (dLambda x d3)  （軸方向成分は外積で厳密にゼロ）
                     double3 dTheta = (wQ * segLenD) * math.cross(dLambda, d3);
-                    state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(q, (float3)dTheta);
+                    buffers.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(q, (float3)dTheta);
                 }
             }
         }
@@ -148,22 +157,28 @@ namespace Babinski.Physics.Constraints
         /// </summary>
         public static void SolveAxialStretchTridiagonal(PonytailState state, int rodIndex)
         {
-            int segCount = state.SegmentsPerRod;
-            float segmentLength = state.SegmentLength;
+            PonytailStateBuffers buffers = state.AsBuffers();
+            SolveAxialStretchTridiagonal(ref buffers, rodIndex);
+        }
+
+        internal static void SolveAxialStretchTridiagonal(ref PonytailStateBuffers buffers, int rodIndex)
+        {
+            int segCount = buffers.SegmentsPerRod;
+            float segmentLength = buffers.SegmentLength;
             if (segCount <= 0 || segmentLength <= 0.0f || !math.isfinite(segmentLength))
             {
                 return;
             }
 
             bool hasValidStretchScratch =
-                state.StretchScratchDirs.IsCreated && state.StretchScratchDirs.Length >= segCount &&
-                state.StretchScratchDiag.IsCreated && state.StretchScratchDiag.Length >= segCount &&
-                state.StretchScratchUpper.IsCreated && state.StretchScratchUpper.Length >= segCount &&
-                state.StretchScratchRhs.IsCreated && state.StretchScratchRhs.Length >= segCount;
+                buffers.StretchScratchDirs.IsCreated && buffers.StretchScratchDirs.Length >= segCount &&
+                buffers.StretchScratchDiag.IsCreated && buffers.StretchScratchDiag.Length >= segCount &&
+                buffers.StretchScratchUpper.IsCreated && buffers.StretchScratchUpper.Length >= segCount &&
+                buffers.StretchScratchRhs.IsCreated && buffers.StretchScratchRhs.Length >= segCount;
 
             if (!hasValidStretchScratch)
             {
-                ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                ProjectAxialStretchGaussSeidelFallback(ref buffers, rodIndex);
                 return;
             }
 
@@ -171,21 +186,21 @@ namespace Babinski.Physics.Constraints
             double maxActiveDiag = 0.0;
             for (int j = 0; j < segCount; j++)
             {
-                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeA = buffers.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                double wA = state.InvMasses[nodeA];
-                double wB = state.InvMasses[nodeB];
+                double wA = buffers.InvMasses[nodeA];
+                double wB = buffers.InvMasses[nodeB];
                 double wSum = wA + wB;
                 if (!math.isfinite(wA) || !math.isfinite(wB) || wA < 0.0 || wB < 0.0 || !math.isfinite(wSum))
                 {
-                    ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                    ProjectAxialStretchGaussSeidelFallback(ref buffers, rodIndex);
                     return;
                 }
 
-                double3 deltaD = (double3)state.Positions[nodeB] - (double3)state.Positions[nodeA];
+                double3 deltaD = (double3)buffers.Positions[nodeB] - (double3)buffers.Positions[nodeA];
                 if (!math.all(math.isfinite(deltaD)))
                 {
-                    ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                    ProjectAxialStretchGaussSeidelFallback(ref buffers, rodIndex);
                     return;
                 }
 
@@ -209,27 +224,27 @@ namespace Babinski.Physics.Constraints
                 else
                 {
                     dist = 0.0;
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    dir = CosseratMath.NormalizeVec3DoubleToFloat(CosseratMath.Director3(state.Orientations[segIdx]), new float3(0.0f, 0.0f, 1.0f));
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    dir = CosseratMath.NormalizeVec3DoubleToFloat(CosseratMath.Director3(buffers.Orientations[segIdx]), new float3(0.0f, 0.0f, 1.0f));
                 }
 
                 if (!math.isfinite(dist) || !math.all(math.isfinite(dir)))
                 {
-                    ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                    ProjectAxialStretchGaussSeidelFallback(ref buffers, rodIndex);
                     return;
                 }
 
-                state.StretchScratchDirs[j] = dir;
+                buffers.StretchScratchDirs[j] = dir;
                 if (wSum <= DenomEpsilon)
                 {
                     // 両端固定セグメント（wA == 0 && wB == 0）は独立単位行として分離
-                    state.StretchScratchDiag[j] = 1.0;
-                    state.StretchScratchRhs[j] = 0.0;
+                    buffers.StretchScratchDiag[j] = 1.0;
+                    buffers.StretchScratchRhs[j] = 0.0;
                 }
                 else
                 {
-                    state.StretchScratchDiag[j] = wSum;
-                    state.StretchScratchRhs[j] = -(dist - segmentLength);
+                    buffers.StretchScratchDiag[j] = wSum;
+                    buffers.StretchScratchRhs[j] = -(dist - segmentLength);
                     if (wSum > maxActiveDiag)
                     {
                         maxActiveDiag = wSum;
@@ -244,14 +259,14 @@ namespace Babinski.Physics.Constraints
 
             for (int j = 0; j < segCount - 1; j++)
             {
-                int sharedNode = state.GetNodeIndex(rodIndex, j + 1);
-                double wShared = state.InvMasses[sharedNode];
-                state.StretchScratchUpper[j] = wShared > DenomEpsilon
-                    ? -wShared * math.dot((double3)state.StretchScratchDirs[j], (double3)state.StretchScratchDirs[j + 1])
+                int sharedNode = buffers.GetNodeIndex(rodIndex, j + 1);
+                double wShared = buffers.InvMasses[sharedNode];
+                buffers.StretchScratchUpper[j] = wShared > DenomEpsilon
+                    ? -wShared * math.dot((double3)buffers.StretchScratchDirs[j], (double3)buffers.StretchScratchDirs[j + 1])
                     : 0.0;
             }
 
-            state.StretchScratchUpper[segCount - 1] = 0.0;
+            buffers.StretchScratchUpper[segCount - 1] = 0.0;
 
             // Pass 2: 倍精度 Thomas 前進消去（行列全体スケール基準のピボット床を使用し、高質量比の有効ピボットを保持）
             double pivotFloor = math.max(DoublePivotAbsFloor, maxActiveDiag * DoublePivotRelFloor);
@@ -260,15 +275,15 @@ namespace Babinski.Physics.Constraints
 
             for (int j = 0; j < segCount; j++)
             {
-                double rawDiag = state.StretchScratchDiag[j];
-                double rawUpper = state.StretchScratchUpper[j];
-                double rhs = state.StretchScratchRhs[j];
+                double rawDiag = buffers.StretchScratchDiag[j];
+                double rawUpper = buffers.StretchScratchUpper[j];
+                double rhs = buffers.StretchScratchRhs[j];
 
                 double denom = rawDiag;
                 if (j > 0)
                 {
-                    denom -= prevRawUpper * state.StretchScratchUpper[j - 1];
-                    rhs -= prevRawUpper * state.StretchScratchRhs[j - 1];
+                    denom -= prevRawUpper * buffers.StretchScratchUpper[j - 1];
+                    rhs -= prevRawUpper * buffers.StretchScratchRhs[j - 1];
                 }
 
                 if (!math.isfinite(denom) || denom <= pivotFloor)
@@ -278,8 +293,8 @@ namespace Babinski.Physics.Constraints
                 }
 
                 double invDenom = 1.0 / denom;
-                state.StretchScratchUpper[j] = rawUpper * invDenom;
-                state.StretchScratchRhs[j] = rhs * invDenom;
+                buffers.StretchScratchUpper[j] = rawUpper * invDenom;
+                buffers.StretchScratchRhs[j] = rhs * invDenom;
                 prevRawUpper = rawUpper;
             }
 
@@ -288,17 +303,17 @@ namespace Babinski.Physics.Constraints
             {
                 for (int j = segCount - 2; j >= 0; j--)
                 {
-                    double val = state.StretchScratchRhs[j] - state.StretchScratchUpper[j] * state.StretchScratchRhs[j + 1];
+                    double val = buffers.StretchScratchRhs[j] - buffers.StretchScratchUpper[j] * buffers.StretchScratchRhs[j + 1];
                     if (!math.isfinite(val))
                     {
                         solverValid = false;
                         break;
                     }
 
-                    state.StretchScratchRhs[j] = val;
+                    buffers.StretchScratchRhs[j] = val;
                 }
 
-                if (solverValid && !math.isfinite(state.StretchScratchRhs[segCount - 1]))
+                if (solverValid && !math.isfinite(buffers.StretchScratchRhs[segCount - 1]))
                 {
                     solverValid = false;
                 }
@@ -311,7 +326,7 @@ namespace Babinski.Physics.Constraints
             {
                 for (int j = 0; j < segCount; j++)
                 {
-                    float dLambdaCheck = (float)state.StretchScratchRhs[j];
+                    float dLambdaCheck = (float)buffers.StretchScratchRhs[j];
                     if (!math.isfinite(dLambdaCheck))
                     {
                         solverValid = false;
@@ -320,9 +335,9 @@ namespace Babinski.Physics.Constraints
 
                     if (dLambdaCheck != 0.0f)
                     {
-                        int segIdx = state.GetSegmentIndex(rodIndex, j);
-                        float3 deltaLambdaVec = (float3)((double3)state.StretchScratchDirs[j] * (double)dLambdaCheck);
-                        float3 nextLambda = state.LambdaStretchShear[segIdx] + deltaLambdaVec;
+                        int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                        float3 deltaLambdaVec = (float3)((double3)buffers.StretchScratchDirs[j] * (double)dLambdaCheck);
+                        float3 nextLambda = buffers.LambdaStretchShear[segIdx] + deltaLambdaVec;
                         if (!math.all(math.isfinite(deltaLambdaVec)) || !math.all(math.isfinite(nextLambda)))
                         {
                             solverValid = false;
@@ -336,8 +351,8 @@ namespace Babinski.Physics.Constraints
             {
                 for (int i = 0; i <= segCount; i++)
                 {
-                    int nodeIdx = state.GetNodeIndex(rodIndex, i);
-                    double w = state.InvMasses[nodeIdx];
+                    int nodeIdx = buffers.GetNodeIndex(rodIndex, i);
+                    double w = buffers.InvMasses[nodeIdx];
                     if (w <= 0.0)
                     {
                         continue;
@@ -346,17 +361,17 @@ namespace Babinski.Physics.Constraints
                     double3 netImpulse = double3.zero;
                     if (i > 0)
                     {
-                        netImpulse += (double3)state.StretchScratchDirs[i - 1] * state.StretchScratchRhs[i - 1];
+                        netImpulse += (double3)buffers.StretchScratchDirs[i - 1] * buffers.StretchScratchRhs[i - 1];
                     }
 
                     if (i < segCount)
                     {
-                        netImpulse -= (double3)state.StretchScratchDirs[i] * state.StretchScratchRhs[i];
+                        netImpulse -= (double3)buffers.StretchScratchDirs[i] * buffers.StretchScratchRhs[i];
                     }
 
                     double3 deltaPos = w * netImpulse;
                     float3 deltaPosF = (float3)deltaPos;
-                    float3 nextPos = state.Positions[nodeIdx] + deltaPosF;
+                    float3 nextPos = buffers.Positions[nodeIdx] + deltaPosF;
                     if (!math.all(math.isfinite(deltaPos)) ||
                         !math.all(math.isfinite(deltaPosF)) ||
                         !math.all(math.isfinite(nextPos)))
@@ -369,26 +384,26 @@ namespace Babinski.Physics.Constraints
 
             if (!solverValid)
             {
-                ProjectAxialStretchGaussSeidelFallback(state, rodIndex);
+                ProjectAxialStretchGaussSeidelFallback(ref buffers, rodIndex);
                 return;
             }
 
             // Pass 4b: 全検証通過後にのみ LambdaStretchShear とノード位置を原子的にコミット
             for (int j = 0; j < segCount; j++)
             {
-                float dLambda = (float)state.StretchScratchRhs[j];
+                float dLambda = (float)buffers.StretchScratchRhs[j];
                 if (dLambda != 0.0f)
                 {
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 deltaLambdaVec = (float3)((double3)state.StretchScratchDirs[j] * (double)dLambda);
-                    state.LambdaStretchShear[segIdx] = state.LambdaStretchShear[segIdx] + deltaLambdaVec;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 deltaLambdaVec = (float3)((double3)buffers.StretchScratchDirs[j] * (double)dLambda);
+                    buffers.LambdaStretchShear[segIdx] = buffers.LambdaStretchShear[segIdx] + deltaLambdaVec;
                 }
             }
 
             for (int i = 0; i <= segCount; i++)
             {
-                int nodeIdx = state.GetNodeIndex(rodIndex, i);
-                double w = state.InvMasses[nodeIdx];
+                int nodeIdx = buffers.GetNodeIndex(rodIndex, i);
+                double w = buffers.InvMasses[nodeIdx];
                 if (w <= 0.0)
                 {
                     continue;
@@ -397,43 +412,43 @@ namespace Babinski.Physics.Constraints
                 double3 netImpulse = double3.zero;
                 if (i > 0)
                 {
-                    netImpulse += (double3)state.StretchScratchDirs[i - 1] * state.StretchScratchRhs[i - 1];
+                    netImpulse += (double3)buffers.StretchScratchDirs[i - 1] * buffers.StretchScratchRhs[i - 1];
                 }
 
                 if (i < segCount)
                 {
-                    netImpulse -= (double3)state.StretchScratchDirs[i] * state.StretchScratchRhs[i];
+                    netImpulse -= (double3)buffers.StretchScratchDirs[i] * buffers.StretchScratchRhs[i];
                 }
 
                 float3 deltaPosF = (float3)(w * netImpulse);
                 if (deltaPosF.x != 0.0f || deltaPosF.y != 0.0f || deltaPosF.z != 0.0f)
                 {
-                    state.Positions[nodeIdx] += deltaPosF;
+                    buffers.Positions[nodeIdx] += deltaPosF;
                 }
             }
         }
 
-        private static void ProjectAxialStretchGaussSeidelFallback(PonytailState state, int rodIndex)
+        private static void ProjectAxialStretchGaussSeidelFallback(ref PonytailStateBuffers buffers, int rodIndex)
         {
-            float segmentLength = state.SegmentLength;
-            if (state.SegmentsPerRod <= 0 || segmentLength <= 0.0f || !math.isfinite(segmentLength))
+            float segmentLength = buffers.SegmentLength;
+            if (buffers.SegmentsPerRod <= 0 || segmentLength <= 0.0f || !math.isfinite(segmentLength))
             {
                 return;
             }
 
-            for (int j = 0; j < state.SegmentsPerRod; j++)
+            for (int j = 0; j < buffers.SegmentsPerRod; j++)
             {
-                int nodeA = state.GetNodeIndex(rodIndex, j);
+                int nodeA = buffers.GetNodeIndex(rodIndex, j);
                 int nodeB = nodeA + 1;
-                double wA = state.InvMasses[nodeA];
-                double wB = state.InvMasses[nodeB];
+                double wA = buffers.InvMasses[nodeA];
+                double wB = buffers.InvMasses[nodeB];
                 double wSum = wA + wB;
                 if (!math.isfinite(wA) || !math.isfinite(wB) || wA < 0.0 || wB < 0.0 || !math.isfinite(wSum) || wSum <= DenomEpsilon)
                 {
                     continue;
                 }
 
-                double3 deltaD = (double3)state.Positions[nodeB] - (double3)state.Positions[nodeA];
+                double3 deltaD = (double3)buffers.Positions[nodeB] - (double3)buffers.Positions[nodeA];
                 if (!math.all(math.isfinite(deltaD)))
                 {
                     continue;
@@ -458,8 +473,8 @@ namespace Babinski.Physics.Constraints
                 else
                 {
                     dist = 0.0;
-                    int segIdxFallback = state.GetSegmentIndex(rodIndex, j);
-                    dirD = (double3)math.normalizesafe(CosseratMath.Director3(state.Orientations[segIdxFallback]), new float3(0.0f, 0.0f, 1.0f));
+                    int segIdxFallback = buffers.GetSegmentIndex(rodIndex, j);
+                    dirD = (double3)math.normalizesafe(CosseratMath.Director3(buffers.Orientations[segIdxFallback]), new float3(0.0f, 0.0f, 1.0f));
                 }
 
                 if (!math.isfinite(dist) || !math.all(math.isfinite(dirD)))
@@ -478,8 +493,8 @@ namespace Babinski.Physics.Constraints
                 double shareB = wB / wSum;
                 float3 corrA = wA > 0.0 ? (float3)((err * shareA) * dirD) : float3.zero;
                 float3 corrB = wB > 0.0 ? (float3)(-(err * shareB) * dirD) : float3.zero;
-                float3 nextA = state.Positions[nodeA] + corrA;
-                float3 nextB = state.Positions[nodeB] + corrB;
+                float3 nextA = buffers.Positions[nodeA] + corrA;
+                float3 nextB = buffers.Positions[nodeB] + corrB;
 
                 if (!math.all(math.isfinite(corrA)) ||
                     !math.all(math.isfinite(corrB)) ||
@@ -492,22 +507,22 @@ namespace Babinski.Physics.Constraints
                 float3 dLambdaVecF = (float3)((-err / wSum) * dirD);
                 if (math.all(math.isfinite(dLambdaVecF)))
                 {
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
-                    float3 nextLambda = state.LambdaStretchShear[segIdx] + dLambdaVecF;
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
+                    float3 nextLambda = buffers.LambdaStretchShear[segIdx] + dLambdaVecF;
                     if (math.all(math.isfinite(nextLambda)))
                     {
-                        state.LambdaStretchShear[segIdx] = nextLambda;
+                        buffers.LambdaStretchShear[segIdx] = nextLambda;
                     }
                 }
 
                 if (wA > 0.0)
                 {
-                    state.Positions[nodeA] = nextA;
+                    buffers.Positions[nodeA] = nextA;
                 }
 
                 if (wB > 0.0)
                 {
-                    state.Positions[nodeB] = nextB;
+                    buffers.Positions[nodeB] = nextB;
                 }
             }
         }
@@ -531,23 +546,9 @@ namespace Babinski.Physics.Constraints
         /// GS フォールバックは元の正・有限 <paramref name="dt"/> をそのまま <see cref="ProjectRootOrientation"/> /
         /// <see cref="ProjectBendTwistRootToTip"/> へ渡す。
         /// </remarks>
-        public static void SolveBendTwistAndRootTridiagonal(
-            PonytailState state,
-            int rodIndex,
-            quaternion targetRotation,
-            quaternion prevTargetRotation,
-            float rootCompliance,
-            float dampingBeta,
-            float dt)
+        private static void ValidateRodBendTwistCompliances(PonytailState state, int rodIndex)
         {
-            // 1. コンプライアンス契約検証を最優先で実行（dt <= 0 やスクラッチ未確保でも NaN / -Infinity を無言スキップしない）
-            if (math.isnan(rootCompliance) || float.IsNegativeInfinity(rootCompliance))
-            {
-                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(rootCompliance));
-            }
-
-            int segCount = state.SegmentsPerRod;
-            int jointCount = segCount - 1;
+            int jointCount = state.SegmentsPerRod - 1;
             for (int j = 0; j < jointCount; j++)
             {
                 int segA = state.GetSegmentIndex(rodIndex, j);
@@ -563,7 +564,49 @@ namespace Babinski.Physics.Constraints
                     throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.", nameof(state));
                 }
             }
+        }
 
+        public static void SolveBendTwistAndRootTridiagonal(
+            PonytailState state,
+            int rodIndex,
+            quaternion targetRotation,
+            quaternion prevTargetRotation,
+            float rootCompliance,
+            float dampingBeta,
+            float dt)
+        {
+            // 1. コンプライアンス契約検証を最優先で実行（dt <= 0 やスクラッチ未確保でも NaN / -Infinity を無言スキップしない）
+            if (math.isnan(rootCompliance) || float.IsNegativeInfinity(rootCompliance))
+            {
+                throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(rootCompliance));
+            }
+
+            ValidateRodBendTwistCompliances(state, rodIndex);
+
+            PonytailStateBuffers buffers = state.AsBuffers();
+            SolveBendTwistAndRootTridiagonal(
+                ref buffers,
+                rodIndex,
+                targetRotation,
+                prevTargetRotation,
+                rootCompliance,
+                dampingBeta,
+                dt);
+        }
+
+        internal static void SolveBendTwistAndRootTridiagonal(
+            ref PonytailStateBuffers buffers,
+            int rodIndex,
+            quaternion targetRotation,
+            quaternion prevTargetRotation,
+            float rootCompliance,
+            float dampingBeta,
+            float dt)
+        {
+            // NaN / -Infinity コンプライアンスは Managed 公開ラッパーまたは PonytailSolver.ValidateCompliancesForBurstJob で検証済み。
+            // 共通カーネル内部では一切 throw せず非有限値を安全に非アクティブ扱いとする。
+            int segCount = buffers.SegmentsPerRod;
+            int jointCount = segCount - 1;
             if (segCount <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
                 return;
@@ -581,30 +624,30 @@ namespace Babinski.Physics.Constraints
             quaternion qPrevTie = CosseratMath.NormalizeQuaternionDoubleToFloat(prevTargetRotation);
 
             bool hasValidBendScratch =
-                state.BendScratchLower.IsCreated && state.BendScratchLower.Length >= segCount &&
-                state.BendScratchDiag.IsCreated && state.BendScratchDiag.Length >= segCount &&
-                state.BendScratchUpper.IsCreated && state.BendScratchUpper.Length >= segCount &&
-                state.BendScratchRhs.IsCreated && state.BendScratchRhs.Length >= segCount &&
-                state.BendScratchRefRotations.IsCreated && state.BendScratchRefRotations.Length >= segCount &&
-                state.BendScratchDeltaThetas.IsCreated && state.BendScratchDeltaThetas.Length >= segCount;
+                buffers.BendScratchLower.IsCreated && buffers.BendScratchLower.Length >= segCount &&
+                buffers.BendScratchDiag.IsCreated && buffers.BendScratchDiag.Length >= segCount &&
+                buffers.BendScratchUpper.IsCreated && buffers.BendScratchUpper.Length >= segCount &&
+                buffers.BendScratchRhs.IsCreated && buffers.BendScratchRhs.Length >= segCount &&
+                buffers.BendScratchRefRotations.IsCreated && buffers.BendScratchRefRotations.Length >= segCount &&
+                buffers.BendScratchDeltaThetas.IsCreated && buffers.BendScratchDeltaThetas.Length >= segCount;
 
             if (!hasValidBendScratch)
             {
                 // 冒頭ガードにより dt > 0 && math.isfinite(dt)（dt != 0）が不変条件のため、GS 側の 1.0 / (double)dt はゼロ除算にならない
                 float safeBetaFloat = (float)safeBeta;
-                ProjectRootOrientation(state, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
-                ProjectBendTwistRootToTip(state, rodIndex, dt, safeBetaFloat);
+                ProjectRootOrientation(ref buffers, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
+                ProjectBendTwistRootToTip(ref buffers, rodIndex, dt, safeBetaFloat);
                 return;
             }
 
             // Pass 1: 全スロット（0: RootOrientation, 1..N-1: Bend-Twist）の対角 3x3 ブロック・RHS・参照回転を構築
-            int seg0 = state.GetSegmentIndex(rodIndex, 0);
-            double wQ0 = state.InvInertias[seg0];
-            bool rootActive = !float.IsPositiveInfinity(rootCompliance) && wQ0 > DenomEpsilon;
+            int seg0 = buffers.GetSegmentIndex(rodIndex, 0);
+            double wQ0 = buffers.InvInertias[seg0];
+            bool rootActive = math.isfinite(rootCompliance) && wQ0 > DenomEpsilon;
 
-            state.BendScratchRefRotations[0] = qTie;
-            state.BendScratchLower[0] = double3x3.zero;
-            state.BendScratchUpper[0] = double3x3.zero;
+            buffers.BendScratchRefRotations[0] = qTie;
+            buffers.BendScratchLower[0] = double3x3.zero;
+            buffers.BendScratchUpper[0] = double3x3.zero;
 
             if (rootActive)
             {
@@ -613,69 +656,69 @@ namespace Babinski.Physics.Constraints
                 double denomRoot = onePlusGamma * wQ0 + alphaTildeRoot;
                 if (math.isfinite(denomRoot) && denomRoot > DenomEpsilon)
                 {
-                    quaternion q0 = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[seg0]);
-                    quaternion prevQ0 = CosseratMath.NormalizeQuaternionDoubleToFloat(state.PrevOrientations[seg0]);
+                    quaternion q0 = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.Orientations[seg0]);
+                    quaternion prevQ0 = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.PrevOrientations[seg0]);
                     float3 c0 = CosseratMath.ComputeDarbouxError(qTie, q0, 0.0f, float3.zero);
                     float3 c0Prev = gamma > 0.0
                         ? CosseratMath.ComputeDarbouxError(qPrevTie, prevQ0, 0.0f, float3.zero)
                         : c0;
-                    float3 lambda0 = state.LambdaRootOrientation[rodIndex];
+                    float3 lambda0 = buffers.LambdaRootOrientation[rodIndex];
 
                     double3 c0D = (double3)c0;
                     double3 c0PrevD = (double3)c0Prev;
                     double3 lambda0D = (double3)lambda0;
 
-                    state.BendScratchDiag[0] = MakeDiagDouble3x3(denomRoot, denomRoot, denomRoot);
-                    state.BendScratchRhs[0] = -(c0D + alphaTildeRoot * lambda0D + gamma * (c0D - c0PrevD));
+                    buffers.BendScratchDiag[0] = MakeDiagDouble3x3(denomRoot, denomRoot, denomRoot);
+                    buffers.BendScratchRhs[0] = -(c0D + alphaTildeRoot * lambda0D + gamma * (c0D - c0PrevD));
                 }
                 else
                 {
                     rootActive = false;
-                    state.BendScratchDiag[0] = double3x3.identity;
-                    state.BendScratchRhs[0] = double3.zero;
+                    buffers.BendScratchDiag[0] = double3x3.identity;
+                    buffers.BendScratchRhs[0] = double3.zero;
                 }
             }
             else
             {
-                state.BendScratchDiag[0] = double3x3.identity;
-                state.BendScratchRhs[0] = double3.zero;
+                buffers.BendScratchDiag[0] = double3x3.identity;
+                buffers.BendScratchRhs[0] = double3.zero;
             }
 
-            float segmentLength = state.SegmentLength;
+            float segmentLength = buffers.SegmentLength;
             for (int j = 0; j < jointCount; j++)
             {
                 int slot = j + 1;
-                int segA = state.GetSegmentIndex(rodIndex, j);
+                int segA = buffers.GetSegmentIndex(rodIndex, j);
                 int segB = segA + 1;
 
-                quaternion qA = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[segA]);
-                quaternion qB = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[segB]);
-                state.BendScratchRefRotations[slot] = qA;
-                state.BendScratchLower[slot] = double3x3.zero;
-                state.BendScratchUpper[slot] = double3x3.zero;
+                quaternion qA = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.Orientations[segA]);
+                quaternion qB = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.Orientations[segB]);
+                buffers.BendScratchRefRotations[slot] = qA;
+                buffers.BendScratchLower[slot] = double3x3.zero;
+                buffers.BendScratchUpper[slot] = double3x3.zero;
 
-                float alphaBend = state.BendCompliances[segA];
-                float alphaTwist = state.TwistCompliances[segA];
-                bool hasBend = !float.IsPositiveInfinity(alphaBend);
-                bool hasTwist = !float.IsPositiveInfinity(alphaTwist);
-                double wA = state.InvInertias[segA];
-                double wB = state.InvInertias[segB];
+                float alphaBend = buffers.BendCompliances[segA];
+                float alphaTwist = buffers.TwistCompliances[segA];
+                bool hasBend = math.isfinite(alphaBend);
+                bool hasTwist = math.isfinite(alphaTwist);
+                double wA = buffers.InvInertias[segA];
+                double wB = buffers.InvInertias[segB];
                 double wSum = wA + wB;
 
                 if ((!hasBend && !hasTwist) || wSum <= DenomEpsilon)
                 {
-                    state.BendScratchDiag[slot] = double3x3.identity;
-                    state.BendScratchRhs[slot] = double3.zero;
+                    buffers.BendScratchDiag[slot] = double3x3.identity;
+                    buffers.BendScratchRhs[slot] = double3.zero;
                     continue;
                 }
 
-                float3 restDarboux = state.RestDarboux[segA];
+                float3 restDarboux = buffers.RestDarboux[segA];
                 float3 c = CosseratMath.ComputeDarbouxError(qA, qB, segmentLength, restDarboux);
                 float3 cPrev;
                 if (gamma > 0.0)
                 {
-                    quaternion prevA = CosseratMath.NormalizeQuaternionDoubleToFloat(state.PrevOrientations[segA]);
-                    quaternion prevB = CosseratMath.NormalizeQuaternionDoubleToFloat(state.PrevOrientations[segB]);
+                    quaternion prevA = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.PrevOrientations[segA]);
+                    quaternion prevB = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.PrevOrientations[segB]);
                     cPrev = CosseratMath.ComputeDarbouxError(prevA, prevB, segmentLength, restDarboux);
                 }
                 else
@@ -685,7 +728,7 @@ namespace Babinski.Physics.Constraints
 
                 double3 cD = (double3)c;
                 double3 cPrevD = (double3)cPrev;
-                double3 lambdaD = (double3)state.LambdaBendTwist[segA];
+                double3 lambdaD = (double3)buffers.LambdaBendTwist[segA];
                 double effectiveW = onePlusGamma * wSum;
 
                 double dX = 1.0;
@@ -719,15 +762,15 @@ namespace Babinski.Physics.Constraints
                     }
                 }
 
-                state.BendScratchDiag[slot] = MakeDiagDouble3x3(dX, dY, dZ);
-                state.BendScratchRhs[slot] = new double3(rX, rY, rZ);
+                buffers.BendScratchDiag[slot] = MakeDiagDouble3x3(dX, dY, dZ);
+                buffers.BendScratchRhs[slot] = new double3(rX, rY, rZ);
             }
 
             // Pass 2: 隣接スロット間の共有セグメント（slot k-1 と slot k は segment k-1 を共有）に対する完全 3x3 対称結合を構築
             for (int k = 1; k < segCount; k++)
             {
-                int sharedSegIdx = state.GetSegmentIndex(rodIndex, k - 1);
-                double wShared = state.InvInertias[sharedSegIdx];
+                int sharedSegIdx = buffers.GetSegmentIndex(rodIndex, k - 1);
+                double wShared = buffers.InvInertias[sharedSegIdx];
                 if (wShared <= DenomEpsilon)
                 {
                     continue;
@@ -742,15 +785,15 @@ namespace Babinski.Physics.Constraints
                 }
                 else
                 {
-                    int prevSegA = state.GetSegmentIndex(rodIndex, k - 2);
-                    bool prevWSumOk = (state.InvInertias[prevSegA] + wShared) > DenomEpsilon;
-                    prevBendActive = prevWSumOk && !float.IsPositiveInfinity(state.BendCompliances[prevSegA]);
-                    prevTwistActive = prevWSumOk && !float.IsPositiveInfinity(state.TwistCompliances[prevSegA]);
+                    int prevSegA = buffers.GetSegmentIndex(rodIndex, k - 2);
+                    bool prevWSumOk = (buffers.InvInertias[prevSegA] + wShared) > DenomEpsilon;
+                    prevBendActive = prevWSumOk && math.isfinite(buffers.BendCompliances[prevSegA]);
+                    prevTwistActive = prevWSumOk && math.isfinite(buffers.TwistCompliances[prevSegA]);
                 }
 
-                bool currWSumOk = (wShared + state.InvInertias[sharedSegIdx + 1]) > DenomEpsilon;
-                bool currBendActive = currWSumOk && !float.IsPositiveInfinity(state.BendCompliances[sharedSegIdx]);
-                bool currTwistActive = currWSumOk && !float.IsPositiveInfinity(state.TwistCompliances[sharedSegIdx]);
+                bool currWSumOk = (wShared + buffers.InvInertias[sharedSegIdx + 1]) > DenomEpsilon;
+                bool currBendActive = currWSumOk && math.isfinite(buffers.BendCompliances[sharedSegIdx]);
+                bool currTwistActive = currWSumOk && math.isfinite(buffers.TwistCompliances[sharedSegIdx]);
 
                 if ((!prevBendActive && !prevTwistActive) || (!currBendActive && !currTwistActive))
                 {
@@ -759,8 +802,8 @@ namespace Babinski.Physics.Constraints
 
                 // R_rel = R_{k-1}^T * R_k（完全 3x3 回転行列・倍精度クォータニオン乗算経由）
                 double3x3 rRel = ComputeRelativeRotationDouble3x3(
-                    state.BendScratchRefRotations[k - 1],
-                    state.BendScratchRefRotations[k]);
+                    buffers.BendScratchRefRotations[k - 1],
+                    buffers.BendScratchRefRotations[k]);
                 double scale = -onePlusGamma * wShared;
 
                 double3 prevMask = new double3(prevBendActive ? 1.0 : 0.0, prevBendActive ? 1.0 : 0.0, prevTwistActive ? 1.0 : 0.0);
@@ -772,8 +815,8 @@ namespace Babinski.Physics.Constraints
                 double3 col2 = (rRel.c2 * prevMask) * (scale * currMask.z);
                 double3x3 uBlock = new double3x3(col0, col1, col2);
 
-                state.BendScratchUpper[k - 1] = uBlock;
-                state.BendScratchLower[k] = math.transpose(uBlock);
+                buffers.BendScratchUpper[k - 1] = uBlock;
+                buffers.BendScratchLower[k] = math.transpose(uBlock);
             }
 
             // Pass 3: 倍精度 3x3 ブロック Thomas 前進消去（Schur 補行列の反転失敗時は部分コミットせず GS フォールバック）
@@ -781,11 +824,11 @@ namespace Babinski.Physics.Constraints
             for (int k = 0; k < segCount; k++)
             {
                 double3x3 schur = (k == 0)
-                    ? state.BendScratchDiag[0]
-                    : state.BendScratchDiag[k] - math.mul(state.BendScratchLower[k], state.BendScratchUpper[k - 1]);
+                    ? buffers.BendScratchDiag[0]
+                    : buffers.BendScratchDiag[k] - math.mul(buffers.BendScratchLower[k], buffers.BendScratchUpper[k - 1]);
                 double3 rhs = (k == 0)
-                    ? state.BendScratchRhs[0]
-                    : state.BendScratchRhs[k] - math.mul(state.BendScratchLower[k], state.BendScratchRhs[k - 1]);
+                    ? buffers.BendScratchRhs[0]
+                    : buffers.BendScratchRhs[k] - math.mul(buffers.BendScratchLower[k], buffers.BendScratchRhs[k - 1]);
 
                 if (!TryInvertDouble3x3(schur, out double3x3 schurInv))
                 {
@@ -800,21 +843,21 @@ namespace Babinski.Physics.Constraints
                     break;
                 }
 
-                state.BendScratchRhs[k] = rPrime;
+                buffers.BendScratchRhs[k] = rPrime;
                 if (k < segCount - 1)
                 {
-                    double3x3 uPrime = math.mul(schurInv, state.BendScratchUpper[k]);
+                    double3x3 uPrime = math.mul(schurInv, buffers.BendScratchUpper[k]);
                     if (!IsFiniteDouble3x3(uPrime))
                     {
                         solverValid = false;
                         break;
                     }
 
-                    state.BendScratchUpper[k] = uPrime;
+                    buffers.BendScratchUpper[k] = uPrime;
                 }
                 else
                 {
-                    state.BendScratchUpper[k] = double3x3.zero;
+                    buffers.BendScratchUpper[k] = double3x3.zero;
                 }
             }
 
@@ -823,14 +866,14 @@ namespace Babinski.Physics.Constraints
             {
                 for (int k = segCount - 2; k >= 0; k--)
                 {
-                    double3 sol = state.BendScratchRhs[k] - math.mul(state.BendScratchUpper[k], state.BendScratchRhs[k + 1]);
+                    double3 sol = buffers.BendScratchRhs[k] - math.mul(buffers.BendScratchUpper[k], buffers.BendScratchRhs[k + 1]);
                     if (!math.all(math.isfinite(sol)))
                     {
                         solverValid = false;
                         break;
                     }
 
-                    state.BendScratchRhs[k] = sol;
+                    buffers.BendScratchRhs[k] = sol;
                 }
             }
 
@@ -840,35 +883,35 @@ namespace Babinski.Physics.Constraints
                 double3 dLambdaWorldPrev = double3.zero;
                 if (rootActive)
                 {
-                    float3 dLambda0 = (float3)state.BendScratchRhs[0];
+                    float3 dLambda0 = (float3)buffers.BendScratchRhs[0];
                     if (!math.all(math.isfinite(dLambda0)))
                     {
                         solverValid = false;
                     }
                     else
                     {
-                        dLambdaWorldPrev = CosseratMath.RotateVectorDouble(state.BendScratchRefRotations[0], state.BendScratchRhs[0]);
+                        dLambdaWorldPrev = CosseratMath.RotateVectorDouble(buffers.BendScratchRefRotations[0], buffers.BendScratchRhs[0]);
                     }
                 }
 
                 for (int j = 0; j < segCount && solverValid; j++)
                 {
-                    int segIdx = state.GetSegmentIndex(rodIndex, j);
+                    int segIdx = buffers.GetSegmentIndex(rodIndex, j);
                     double3 dLambdaWorldNext = double3.zero;
 
                     if (j < jointCount)
                     {
-                        float3 dLambdaJoint = (float3)state.BendScratchRhs[j + 1];
+                        float3 dLambdaJoint = (float3)buffers.BendScratchRhs[j + 1];
                         if (!math.all(math.isfinite(dLambdaJoint)))
                         {
                             solverValid = false;
                             break;
                         }
 
-                        dLambdaWorldNext = CosseratMath.RotateVectorDouble(state.BendScratchRefRotations[j + 1], state.BendScratchRhs[j + 1]);
+                        dLambdaWorldNext = CosseratMath.RotateVectorDouble(buffers.BendScratchRefRotations[j + 1], buffers.BendScratchRhs[j + 1]);
                     }
 
-                    double wQ = state.InvInertias[segIdx];
+                    double wQ = buffers.InvInertias[segIdx];
                     float3 dThetaWorld = wQ > 0.0 ? (float3)(wQ * (dLambdaWorldPrev - dLambdaWorldNext)) : float3.zero;
                     if (!math.all(math.isfinite(dThetaWorld)))
                     {
@@ -876,7 +919,7 @@ namespace Babinski.Physics.Constraints
                         break;
                     }
 
-                    state.BendScratchDeltaThetas[j] = dThetaWorld;
+                    buffers.BendScratchDeltaThetas[j] = dThetaWorld;
                     dLambdaWorldPrev = dLambdaWorldNext;
                 }
             }
@@ -886,38 +929,38 @@ namespace Babinski.Physics.Constraints
                 // 特異・非有限発生時はラグランジュ乗数・姿勢を一切汚染せず、既存 GS 射影へ安全フォールバック
                 // （冒頭ガードにより dt > 0 && math.isfinite(dt)（dt != 0）が不変条件のため GS 側の 1.0 / (double)dt はゼロ除算にならない）
                 float safeBetaFloat = (float)safeBeta;
-                ProjectRootOrientation(state, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
-                ProjectBendTwistRootToTip(state, rodIndex, dt, safeBetaFloat);
+                ProjectRootOrientation(ref buffers, rodIndex, qTie, qPrevTie, rootCompliance, safeBetaFloat, dt);
+                ProjectBendTwistRootToTip(ref buffers, rodIndex, dt, safeBetaFloat);
                 return;
             }
 
             // Pass 5b: 全検証通過後にのみラグランジュ乗数と各セグメント姿勢を原子的にコミット
             if (rootActive)
             {
-                float3 dLambda0 = (float3)state.BendScratchRhs[0];
+                float3 dLambda0 = (float3)buffers.BendScratchRhs[0];
                 if (math.lengthsq(dLambda0) > 0.0f)
                 {
-                    state.LambdaRootOrientation[rodIndex] += dLambda0;
+                    buffers.LambdaRootOrientation[rodIndex] += dLambda0;
                 }
             }
 
             for (int j = 0; j < segCount; j++)
             {
-                int segIdx = state.GetSegmentIndex(rodIndex, j);
+                int segIdx = buffers.GetSegmentIndex(rodIndex, j);
                 if (j < jointCount)
                 {
-                    float3 dLambdaJoint = (float3)state.BendScratchRhs[j + 1];
+                    float3 dLambdaJoint = (float3)buffers.BendScratchRhs[j + 1];
                     if (math.lengthsq(dLambdaJoint) > 0.0f)
                     {
-                        state.LambdaBendTwist[segIdx] += dLambdaJoint;
+                        buffers.LambdaBendTwist[segIdx] += dLambdaJoint;
                     }
                 }
 
-                float3 dThetaWorld = state.BendScratchDeltaThetas[j];
+                float3 dThetaWorld = buffers.BendScratchDeltaThetas[j];
                 if (math.lengthsq(dThetaWorld) > 0.0f)
                 {
-                    quaternion qCurr = CosseratMath.NormalizeQuaternionDoubleToFloat(state.Orientations[segIdx]);
-                    state.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(qCurr, dThetaWorld);
+                    quaternion qCurr = CosseratMath.NormalizeQuaternionDoubleToFloat(buffers.Orientations[segIdx]);
+                    buffers.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(qCurr, dThetaWorld);
                 }
             }
         }
@@ -1032,58 +1075,58 @@ namespace Babinski.Physics.Constraints
             float dt,
             float dampingBeta)
         {
-            float segmentLength = state.SegmentLength;
+            ValidateRodBendTwistCompliances(state, rodIndex);
+            PonytailStateBuffers buffers = state.AsBuffers();
+            ProjectBendTwistRootToTip(ref buffers, rodIndex, dt, dampingBeta);
+        }
+
+        internal static void ProjectBendTwistRootToTip(
+            ref PonytailStateBuffers buffers,
+            int rodIndex,
+            float dt,
+            float dampingBeta)
+        {
+            float segmentLength = buffers.SegmentLength;
             double invDt = 1.0 / (double)dt;
             double invDtSq = invDt * invDt;
             double gamma = math.max(0.0, (double)dampingBeta) * invDt;
 
-            int jointCount = state.SegmentsPerRod - 1;
+            int jointCount = buffers.SegmentsPerRod - 1;
             for (int j = 0; j < jointCount; j++)
             {
-                int segA = state.GetSegmentIndex(rodIndex, j);
+                int segA = buffers.GetSegmentIndex(rodIndex, j);
                 int segB = segA + 1;
 
-                float alphaBend = state.BendCompliances[segA];
-                float alphaTwist = state.TwistCompliances[segA];
-
-                if (math.isnan(alphaBend) || float.IsNegativeInfinity(alphaBend))
-                {
-                    throw new ArgumentException("Bend compliance must not be NaN or NegativeInfinity.", nameof(state));
-                }
-
-                if (math.isnan(alphaTwist) || float.IsNegativeInfinity(alphaTwist))
-                {
-                    throw new ArgumentException("Twist compliance must not be NaN or NegativeInfinity.", nameof(state));
-                }
-
-                bool hasBend = !float.IsPositiveInfinity(alphaBend);
-                bool hasTwist = !float.IsPositiveInfinity(alphaTwist);
+                float alphaBend = buffers.BendCompliances[segA];
+                float alphaTwist = buffers.TwistCompliances[segA];
+                bool hasBend = math.isfinite(alphaBend);
+                bool hasTwist = math.isfinite(alphaTwist);
 
                 if (!hasBend && !hasTwist)
                 {
                     continue;
                 }
 
-                double wA = state.InvInertias[segA];
-                double wB = state.InvInertias[segB];
+                double wA = buffers.InvInertias[segA];
+                double wB = buffers.InvInertias[segB];
                 double wSum = wA + wB;
                 if (wSum <= DenomEpsilon)
                 {
                     continue;
                 }
 
-                quaternion qA = state.Orientations[segA];
-                quaternion qB = state.Orientations[segB];
-                float3 restDarboux = state.RestDarboux[segA];
+                quaternion qA = buffers.Orientations[segA];
+                quaternion qB = buffers.Orientations[segB];
+                float3 restDarboux = buffers.RestDarboux[segA];
 
                 float3 c = CosseratMath.ComputeDarbouxError(qA, qB, segmentLength, restDarboux);
                 float3 cPrev = gamma > 0.0
-                    ? CosseratMath.ComputeDarbouxError(state.PrevOrientations[segA], state.PrevOrientations[segB], segmentLength, restDarboux)
+                    ? CosseratMath.ComputeDarbouxError(buffers.PrevOrientations[segA], buffers.PrevOrientations[segB], segmentLength, restDarboux)
                     : c;
 
                 double3 cD = (double3)c;
                 double3 cPrevD = (double3)cPrev;
-                double3 lambdaD = (double3)state.LambdaBendTwist[segA];
+                double3 lambdaD = (double3)buffers.LambdaBendTwist[segA];
                 double3 dLambdaLocD = double3.zero;
                 double effectiveW = (1.0 + gamma) * wSum;
 
@@ -1115,17 +1158,17 @@ namespace Babinski.Physics.Constraints
                     continue;
                 }
 
-                state.LambdaBendTwist[segA] = (float3)(lambdaD + dLambdaLocD);
+                buffers.LambdaBendTwist[segA] = (float3)(lambdaD + dLambdaLocD);
 
                 double3 dLambdaWorldD = CosseratMath.RotateVectorDouble(qA, dLambdaLocD);
                 if (wA > 0.0)
                 {
-                    state.Orientations[segA] = CosseratMath.IntegrateWorldRotation(qA, (float3)(-wA * dLambdaWorldD));
+                    buffers.Orientations[segA] = CosseratMath.IntegrateWorldRotation(qA, (float3)(-wA * dLambdaWorldD));
                 }
 
                 if (wB > 0.0)
                 {
-                    state.Orientations[segB] = CosseratMath.IntegrateWorldRotation(qB, (float3)(wB * dLambdaWorldD));
+                    buffers.Orientations[segB] = CosseratMath.IntegrateWorldRotation(qB, (float3)(wB * dLambdaWorldD));
                 }
             }
         }
@@ -1154,13 +1197,26 @@ namespace Babinski.Physics.Constraints
                 throw new ArgumentException("Root orientation compliance must not be NaN or NegativeInfinity.", nameof(compliance));
             }
 
-            if (float.IsPositiveInfinity(compliance))
+            PonytailStateBuffers buffers = state.AsBuffers();
+            ProjectRootOrientation(ref buffers, rodIndex, targetRotation, prevTargetRotation, compliance, dampingBeta, dt);
+        }
+
+        internal static void ProjectRootOrientation(
+            ref PonytailStateBuffers buffers,
+            int rodIndex,
+            quaternion targetRotation,
+            quaternion prevTargetRotation,
+            float compliance,
+            float dampingBeta,
+            float dt)
+        {
+            if (!math.isfinite(compliance))
             {
                 return;
             }
 
-            int seg0 = state.GetSegmentIndex(rodIndex, 0);
-            double wQ = state.InvInertias[seg0];
+            int seg0 = buffers.GetSegmentIndex(rodIndex, 0);
+            double wQ = buffers.InvInertias[seg0];
             if (wQ <= DenomEpsilon)
             {
                 return;
@@ -1177,20 +1233,20 @@ namespace Babinski.Physics.Constraints
             }
 
             quaternion qTie = CosseratMath.NormalizeQuaternionDoubleToFloat(targetRotation);
-            quaternion q0 = state.Orientations[seg0];
+            quaternion q0 = buffers.Orientations[seg0];
             float3 c = CosseratMath.ComputeDarbouxError(qTie, q0, 0.0f, float3.zero);
             float3 cPrev = gamma > 0.0
-                ? CosseratMath.ComputeDarbouxError(prevTargetRotation, state.PrevOrientations[seg0], 0.0f, float3.zero)
+                ? CosseratMath.ComputeDarbouxError(prevTargetRotation, buffers.PrevOrientations[seg0], 0.0f, float3.zero)
                 : c;
 
             double3 cD = (double3)c;
             double3 cPrevD = (double3)cPrev;
-            double3 lambdaD = (double3)state.LambdaRootOrientation[rodIndex];
+            double3 lambdaD = (double3)buffers.LambdaRootOrientation[rodIndex];
             double3 dLambdaLocD = -(cD + alphaTilde * lambdaD + gamma * (cD - cPrevD)) / denom;
-            state.LambdaRootOrientation[rodIndex] = (float3)(lambdaD + dLambdaLocD);
+            buffers.LambdaRootOrientation[rodIndex] = (float3)(lambdaD + dLambdaLocD);
 
             double3 dThetaWorldD = wQ * CosseratMath.RotateVectorDouble(qTie, dLambdaLocD);
-            state.Orientations[seg0] = CosseratMath.IntegrateWorldRotation(q0, (float3)dThetaWorldD);
+            buffers.Orientations[seg0] = CosseratMath.IntegrateWorldRotation(q0, (float3)dThetaWorldD);
         }
 
         /// <summary>
