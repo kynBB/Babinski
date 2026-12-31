@@ -83,6 +83,195 @@ namespace Babinski.Physics.Data
     }
 
     /// <summary>
+    /// Step 4.5 共存保証ループの発火回数・反復分布・終了理由・連鎖空振りを集計する
+    /// 完全 blittable 診断カウンタ構造体（Burst 互換 / Zero-GC / allowUnsafeCode=false 準拠）。
+    /// </summary>
+    public struct Step45DiagnosticsNative
+    {
+        public int TotalSubsteps;
+
+        // 初回 CheckFinalViolationsEarlyOut 内訳
+        public int InitialCleanSubsteps;
+        public int InitialLengthViolations;
+        public int InitialBodySdfViolations;
+        public int InitialDynamicSphereViolations;
+        public int InitialRepulsionViolations;
+        public int InitialLengthOnlySubsteps;
+        public int InitialRepulsionOnlySubsteps;
+        public int InitialBodySdfOnlySubsteps;
+        public int InitialMultiViolationSubsteps;
+
+        // メイン／ガードループ反復回数・ヒストグラム（0..4）
+        public int MainLoopPassesTotal;
+        public int MainLoopPassHist0;
+        public int MainLoopPassHist1;
+        public int MainLoopPassHist2;
+        public int MainLoopPassHist3;
+        public int MainLoopPassHist4;
+        public int GuardLoopPassesTotal;
+        public int GuardLoopSubstepsEntered;
+
+        // 終了理由（相互排他、合計 == TotalSubsteps）
+        public int ExitInitialClean;
+        public int ExitConvergedMain;
+        public int ExitStalledNoMovement;
+        public int ExitConvergedGuard;
+        public int ExitGuardNoMovement;
+        public int ExitExhaustedUnresolved;
+
+        // 実呼び出し回数・移動有無・anyMoved 連鎖カウンタ
+        public int CheckEarlyOutCalls;
+        public int CheckEarlyOutHasExcessiveOverlapCalls;
+        public int MeasureFullCalls;
+        public int StrictPolishRodCalls;
+        public int StrictPolishMovedCalls;
+        public int RepulsionProjectCalls;
+        public int RepulsionTriggeredByAnyMovedOnlyCalls;
+        public int RepulsionMovedCalls;
+        public int RepulsionMovedOnlyRootAdjacentCalls;
+        public int RepulsionMovedZeroDeltaCalls;
+        public int DynamicSphereProjectCalls;
+        public int DynamicSphereTriggeredByAnyMovedOnlyCalls;
+        public int DynamicSphereActuallyMovedCalls;
+        public int DynamicSphereZeroMoveForcedAnyMovedCalls;
+        public int BodySdfProjectCalls;
+        public int BodySdfTriggeredByAnyMovedOnlyCalls;
+        public int BodySdfActuallyMovedCalls;
+        public int BodySdfZeroMoveForcedAnyMovedCalls;
+        public int BodySdfGuardZeroMoveForcedPostMovedCalls;
+
+        public void RecordMainLoopPassCount(int passCount)
+        {
+            switch (passCount)
+            {
+                case 0: MainLoopPassHist0++; break;
+                case 1: MainLoopPassHist1++; break;
+                case 2: MainLoopPassHist2++; break;
+                case 3: MainLoopPassHist3++; break;
+                case 4: MainLoopPassHist4++; break;
+            }
+        }
+
+        public readonly int GetMainLoopPassHist(int passCount)
+        {
+            switch (passCount)
+            {
+                case 0: return MainLoopPassHist0;
+                case 1: return MainLoopPassHist1;
+                case 2: return MainLoopPassHist2;
+                case 3: return MainLoopPassHist3;
+                case 4: return MainLoopPassHist4;
+                default: return 0;
+            }
+        }
+
+        public static Step45DiagnosticsNative Subtract(in Step45DiagnosticsNative current, in Step45DiagnosticsNative previous)
+        {
+            return new Step45DiagnosticsNative
+            {
+                TotalSubsteps = current.TotalSubsteps - previous.TotalSubsteps,
+
+                InitialCleanSubsteps = current.InitialCleanSubsteps - previous.InitialCleanSubsteps,
+                InitialLengthViolations = current.InitialLengthViolations - previous.InitialLengthViolations,
+                InitialBodySdfViolations = current.InitialBodySdfViolations - previous.InitialBodySdfViolations,
+                InitialDynamicSphereViolations = current.InitialDynamicSphereViolations - previous.InitialDynamicSphereViolations,
+                InitialRepulsionViolations = current.InitialRepulsionViolations - previous.InitialRepulsionViolations,
+                InitialLengthOnlySubsteps = current.InitialLengthOnlySubsteps - previous.InitialLengthOnlySubsteps,
+                InitialRepulsionOnlySubsteps = current.InitialRepulsionOnlySubsteps - previous.InitialRepulsionOnlySubsteps,
+                InitialBodySdfOnlySubsteps = current.InitialBodySdfOnlySubsteps - previous.InitialBodySdfOnlySubsteps,
+                InitialMultiViolationSubsteps = current.InitialMultiViolationSubsteps - previous.InitialMultiViolationSubsteps,
+
+                MainLoopPassesTotal = current.MainLoopPassesTotal - previous.MainLoopPassesTotal,
+                MainLoopPassHist0 = current.MainLoopPassHist0 - previous.MainLoopPassHist0,
+                MainLoopPassHist1 = current.MainLoopPassHist1 - previous.MainLoopPassHist1,
+                MainLoopPassHist2 = current.MainLoopPassHist2 - previous.MainLoopPassHist2,
+                MainLoopPassHist3 = current.MainLoopPassHist3 - previous.MainLoopPassHist3,
+                MainLoopPassHist4 = current.MainLoopPassHist4 - previous.MainLoopPassHist4,
+                GuardLoopPassesTotal = current.GuardLoopPassesTotal - previous.GuardLoopPassesTotal,
+                GuardLoopSubstepsEntered = current.GuardLoopSubstepsEntered - previous.GuardLoopSubstepsEntered,
+
+                ExitInitialClean = current.ExitInitialClean - previous.ExitInitialClean,
+                ExitConvergedMain = current.ExitConvergedMain - previous.ExitConvergedMain,
+                ExitStalledNoMovement = current.ExitStalledNoMovement - previous.ExitStalledNoMovement,
+                ExitConvergedGuard = current.ExitConvergedGuard - previous.ExitConvergedGuard,
+                ExitGuardNoMovement = current.ExitGuardNoMovement - previous.ExitGuardNoMovement,
+                ExitExhaustedUnresolved = current.ExitExhaustedUnresolved - previous.ExitExhaustedUnresolved,
+
+                CheckEarlyOutCalls = current.CheckEarlyOutCalls - previous.CheckEarlyOutCalls,
+                CheckEarlyOutHasExcessiveOverlapCalls = current.CheckEarlyOutHasExcessiveOverlapCalls - previous.CheckEarlyOutHasExcessiveOverlapCalls,
+                MeasureFullCalls = current.MeasureFullCalls - previous.MeasureFullCalls,
+                StrictPolishRodCalls = current.StrictPolishRodCalls - previous.StrictPolishRodCalls,
+                StrictPolishMovedCalls = current.StrictPolishMovedCalls - previous.StrictPolishMovedCalls,
+                RepulsionProjectCalls = current.RepulsionProjectCalls - previous.RepulsionProjectCalls,
+                RepulsionTriggeredByAnyMovedOnlyCalls = current.RepulsionTriggeredByAnyMovedOnlyCalls - previous.RepulsionTriggeredByAnyMovedOnlyCalls,
+                RepulsionMovedCalls = current.RepulsionMovedCalls - previous.RepulsionMovedCalls,
+                RepulsionMovedOnlyRootAdjacentCalls = current.RepulsionMovedOnlyRootAdjacentCalls - previous.RepulsionMovedOnlyRootAdjacentCalls,
+                RepulsionMovedZeroDeltaCalls = current.RepulsionMovedZeroDeltaCalls - previous.RepulsionMovedZeroDeltaCalls,
+                DynamicSphereProjectCalls = current.DynamicSphereProjectCalls - previous.DynamicSphereProjectCalls,
+                DynamicSphereTriggeredByAnyMovedOnlyCalls = current.DynamicSphereTriggeredByAnyMovedOnlyCalls - previous.DynamicSphereTriggeredByAnyMovedOnlyCalls,
+                DynamicSphereActuallyMovedCalls = current.DynamicSphereActuallyMovedCalls - previous.DynamicSphereActuallyMovedCalls,
+                DynamicSphereZeroMoveForcedAnyMovedCalls = current.DynamicSphereZeroMoveForcedAnyMovedCalls - previous.DynamicSphereZeroMoveForcedAnyMovedCalls,
+                BodySdfProjectCalls = current.BodySdfProjectCalls - previous.BodySdfProjectCalls,
+                BodySdfTriggeredByAnyMovedOnlyCalls = current.BodySdfTriggeredByAnyMovedOnlyCalls - previous.BodySdfTriggeredByAnyMovedOnlyCalls,
+                BodySdfActuallyMovedCalls = current.BodySdfActuallyMovedCalls - previous.BodySdfActuallyMovedCalls,
+                BodySdfZeroMoveForcedAnyMovedCalls = current.BodySdfZeroMoveForcedAnyMovedCalls - previous.BodySdfZeroMoveForcedAnyMovedCalls,
+                BodySdfGuardZeroMoveForcedPostMovedCalls = current.BodySdfGuardZeroMoveForcedPostMovedCalls - previous.BodySdfGuardZeroMoveForcedPostMovedCalls
+            };
+        }
+
+        public readonly bool EqualsExact(in Step45DiagnosticsNative other)
+        {
+            return TotalSubsteps == other.TotalSubsteps &&
+
+                   InitialCleanSubsteps == other.InitialCleanSubsteps &&
+                   InitialLengthViolations == other.InitialLengthViolations &&
+                   InitialBodySdfViolations == other.InitialBodySdfViolations &&
+                   InitialDynamicSphereViolations == other.InitialDynamicSphereViolations &&
+                   InitialRepulsionViolations == other.InitialRepulsionViolations &&
+                   InitialLengthOnlySubsteps == other.InitialLengthOnlySubsteps &&
+                   InitialRepulsionOnlySubsteps == other.InitialRepulsionOnlySubsteps &&
+                   InitialBodySdfOnlySubsteps == other.InitialBodySdfOnlySubsteps &&
+                   InitialMultiViolationSubsteps == other.InitialMultiViolationSubsteps &&
+
+                   MainLoopPassesTotal == other.MainLoopPassesTotal &&
+                   MainLoopPassHist0 == other.MainLoopPassHist0 &&
+                   MainLoopPassHist1 == other.MainLoopPassHist1 &&
+                   MainLoopPassHist2 == other.MainLoopPassHist2 &&
+                   MainLoopPassHist3 == other.MainLoopPassHist3 &&
+                   MainLoopPassHist4 == other.MainLoopPassHist4 &&
+                   GuardLoopPassesTotal == other.GuardLoopPassesTotal &&
+                   GuardLoopSubstepsEntered == other.GuardLoopSubstepsEntered &&
+
+                   ExitInitialClean == other.ExitInitialClean &&
+                   ExitConvergedMain == other.ExitConvergedMain &&
+                   ExitStalledNoMovement == other.ExitStalledNoMovement &&
+                   ExitConvergedGuard == other.ExitConvergedGuard &&
+                   ExitGuardNoMovement == other.ExitGuardNoMovement &&
+                   ExitExhaustedUnresolved == other.ExitExhaustedUnresolved &&
+
+                   CheckEarlyOutCalls == other.CheckEarlyOutCalls &&
+                   CheckEarlyOutHasExcessiveOverlapCalls == other.CheckEarlyOutHasExcessiveOverlapCalls &&
+                   MeasureFullCalls == other.MeasureFullCalls &&
+                   StrictPolishRodCalls == other.StrictPolishRodCalls &&
+                   StrictPolishMovedCalls == other.StrictPolishMovedCalls &&
+                   RepulsionProjectCalls == other.RepulsionProjectCalls &&
+                   RepulsionTriggeredByAnyMovedOnlyCalls == other.RepulsionTriggeredByAnyMovedOnlyCalls &&
+                   RepulsionMovedCalls == other.RepulsionMovedCalls &&
+                   RepulsionMovedOnlyRootAdjacentCalls == other.RepulsionMovedOnlyRootAdjacentCalls &&
+                   RepulsionMovedZeroDeltaCalls == other.RepulsionMovedZeroDeltaCalls &&
+                   DynamicSphereProjectCalls == other.DynamicSphereProjectCalls &&
+                   DynamicSphereTriggeredByAnyMovedOnlyCalls == other.DynamicSphereTriggeredByAnyMovedOnlyCalls &&
+                   DynamicSphereActuallyMovedCalls == other.DynamicSphereActuallyMovedCalls &&
+                   DynamicSphereZeroMoveForcedAnyMovedCalls == other.DynamicSphereZeroMoveForcedAnyMovedCalls &&
+                   BodySdfProjectCalls == other.BodySdfProjectCalls &&
+                   BodySdfTriggeredByAnyMovedOnlyCalls == other.BodySdfTriggeredByAnyMovedOnlyCalls &&
+                   BodySdfActuallyMovedCalls == other.BodySdfActuallyMovedCalls &&
+                   BodySdfZeroMoveForcedAnyMovedCalls == other.BodySdfZeroMoveForcedAnyMovedCalls &&
+                   BodySdfGuardZeroMoveForcedPostMovedCalls == other.BodySdfGuardZeroMoveForcedPostMovedCalls;
+        }
+    }
+
+    /// <summary>
     /// <see cref="PonytailState"/> の NativeArray 群とトポロジ値を束ねるアンマネージド軽量ビュー。
     /// Managed / Burst 共通カーネルへ <c>ref</c> 渡しすることで、構造体コピーや防御コピーを抑止しつつ
     /// 単一ソースの物理演算へ接続するための基盤型。
@@ -250,6 +439,8 @@ namespace Babinski.Physics.Data
         public NativeArray<float3> StrictDistancePositionDeltas;
         // Burst IJob からサブステップ終了時の残存制約違反状態を受け取るための blittable 1要素バッファ
         public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
+        // Step 4.5 共存保証ループ診断カウンタ累積バッファ（1要素・読み書き）
+        public NativeArray<Step45DiagnosticsNative> Step45DiagnosticsBuffer;
 
         // セグメント配列（長さ: TotalSegmentCount）
         public NativeArray<quaternion> Orientations;
@@ -320,6 +511,7 @@ namespace Babinski.Physics.Data
                 Step45SplitImpulseBeforePositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 StrictDistancePositionDeltas = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 LastFinalViolationsBuffer = new NativeArray<FinalConstraintViolationsNative>(1, allocator, NativeArrayOptions.ClearMemory);
+                Step45DiagnosticsBuffer = new NativeArray<Step45DiagnosticsNative>(1, allocator, NativeArrayOptions.ClearMemory);
 
                 Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
                 PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
@@ -589,6 +781,7 @@ namespace Babinski.Physics.Data
             ClearLagrangeMultipliers();
             ClearGrabPinSlipFlags();
             LastFinalViolationsBuffer[0] = default;
+            Step45DiagnosticsBuffer[0] = default;
         }
 
         /// <summary>
@@ -685,6 +878,15 @@ namespace Babinski.Physics.Data
             }
         }
 
+        /// <summary>
+        /// Step 4.5 診断カウンタ累積バッファをゼロクリアする。
+        /// </summary>
+        public void ResetStep45Diagnostics()
+        {
+            EnsureCreated();
+            Step45DiagnosticsBuffer[0] = default;
+        }
+
         public void Dispose()
         {
             if (!IsCreated)
@@ -705,6 +907,7 @@ namespace Babinski.Physics.Data
             if (Step45SplitImpulseBeforePositions.IsCreated) Step45SplitImpulseBeforePositions.Dispose();
             if (StrictDistancePositionDeltas.IsCreated) StrictDistancePositionDeltas.Dispose();
             if (LastFinalViolationsBuffer.IsCreated) LastFinalViolationsBuffer.Dispose();
+            if (Step45DiagnosticsBuffer.IsCreated) Step45DiagnosticsBuffer.Dispose();
 
             if (Orientations.IsCreated) Orientations.Dispose();
             if (PrevOrientations.IsCreated) PrevOrientations.Dispose();

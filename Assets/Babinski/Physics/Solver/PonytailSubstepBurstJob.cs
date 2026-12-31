@@ -73,6 +73,8 @@ namespace Babinski.Physics.Solver
         public NativeArray<float3> Step45SplitImpulseBeforePositions;
         public NativeArray<float3> StrictDistancePositionDeltas;
         [WriteOnly] public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
+        public byte EnableStep45Diagnostics;
+        public NativeArray<Step45DiagnosticsNative> Step45DiagnosticsBuffer;
 
         // セグメント SoA バッファ
         public NativeArray<quaternion> Orientations;
@@ -204,6 +206,9 @@ namespace Babinski.Physics.Solver
                 CurrRotation = TieCurrRotation
             };
 
+            bool collectDiag = EnableStep45Diagnostics != 0 && Step45DiagnosticsBuffer.IsCreated && Step45DiagnosticsBuffer.Length > 0;
+            Step45DiagnosticsNative step45Diag = collectDiag ? Step45DiagnosticsBuffer[0] : default;
+
             for (int k = 1; k <= SubstepCount; k++)
             {
                 float prevTau = (float)(k - 1) / SubstepCount;
@@ -227,12 +232,19 @@ namespace Babinski.Physics.Solver
                     currTau,
                     substepTimeOffset,
                     recordFinalViolations,
+                    collectDiag,
+                    ref step45Diag,
                     out FinalConstraintViolationsNative finalViolations);
 
                 if (recordFinalViolations)
                 {
                     LastFinalViolationsBuffer[0] = finalViolations;
                 }
+            }
+
+            if (collectDiag)
+            {
+                Step45DiagnosticsBuffer[0] = step45Diag;
             }
         }
     }
