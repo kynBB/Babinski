@@ -352,7 +352,7 @@ namespace Babinski.Physics.Data
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
 
-        // 1D 三重対角直接法用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）
+        // 1D 三重対角直接法用 Zero-GC スクラッチバッファ（長さ: TotalSegmentCount、ロッド別スライス [rodIndex * SegmentsPerRod .. (rodIndex + 1) * SegmentsPerRod - 1]）
         public NativeArray<float3> StretchScratchDirs;
         public NativeArray<double> StretchScratchDiag;
         public NativeArray<double> StretchScratchUpper;
@@ -530,8 +530,8 @@ namespace Babinski.Physics.Data
         public NativeArray<float4> SdfSafeSphereMidpoints;
 
         /// <summary>
-        /// 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック対称 SPD Thomas 法）用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）。
-        /// 単一スレッドのロッド逐次ループ共有バッファのため、将来ロッド並列 Job 化する際はロッド別／Job ローカルへ分離すること。
+        /// 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック対称 SPD Thomas 法）用 Zero-GC スクラッチバッファ
+        /// （長さ: TotalSegmentCount、ロッド別スライス [rodIndex * SegmentsPerRod .. (rodIndex + 1) * SegmentsPerRod - 1]）。
         /// </summary>
         public NativeArray<float3> StretchScratchDirs;
         public NativeArray<double> StretchScratchDiag;
@@ -605,18 +605,18 @@ namespace Babinski.Physics.Data
                 SdfSafeSphereNodes = new NativeArray<float4>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SdfSafeSphereMidpoints = new NativeArray<float4>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
 
-                StretchScratchDirs = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                StretchScratchDiag = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                StretchScratchUpper = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                StretchScratchRhs = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                BendScratchLower = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                BendScratchDiag = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                BendScratchUpper = new NativeArray<double3x3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                BendScratchRhs = new NativeArray<double3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                BendScratchRefRotations = new NativeArray<quaternion>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
-                BendScratchDeltaThetas = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchDirs = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchDiag = new NativeArray<double>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchUpper = new NativeArray<double>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                StretchScratchRhs = new NativeArray<double>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchLower = new NativeArray<double3x3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchDiag = new NativeArray<double3x3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchUpper = new NativeArray<double3x3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchRhs = new NativeArray<double3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchRefRotations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
+                BendScratchDeltaThetas = new NativeArray<float3>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
 
-                for (int j = 0; j < SegmentsPerRod; j++)
+                for (int j = 0; j < TotalSegmentCount; j++)
                 {
                     BendScratchRefRotations[j] = quaternion.identity;
                 }
