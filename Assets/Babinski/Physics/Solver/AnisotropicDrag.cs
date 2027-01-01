@@ -130,57 +130,123 @@ namespace Babinski.Physics.Solver
 
             for (int r = 0; r < buffers.RodCount; r++)
             {
-                // 第0粒子は固定端（InvMass == 0）なので、自由粒子 1..NodesPerRod-1 を予測する
-                for (int i = 1; i < buffers.NodesPerRod; i++)
+                PredictRodCore(
+                    ref buffers,
+                    r,
+                    in config,
+                    in windField,
+                    dt,
+                    dtD,
+                    substepTimeOffset,
+                    c1Normal,
+                    c1Tangent,
+                    c2Normal,
+                    c2Tangent,
+                    hasDrag,
+                    gravityStep);
+            }
+        }
+
+        internal static void PredictRod(
+            ref PonytailStateBuffers buffers,
+            int rodIndex,
+            in HairProfile profile,
+            in SolverConfig config,
+            in WindField windField,
+            float dt,
+            float substepTimeOffset)
+        {
+            double dragScale = math.max(0.0, (double)profile.EffectiveDragScale);
+            double c1Normal = (double)config.DragLinearNormal * dragScale;
+            double c1Tangent = (double)config.DragLinearTangent * dragScale;
+            double c2Normal = (double)config.DragQuadNormal * dragScale;
+            double c2Tangent = (double)config.DragQuadTangent * dragScale;
+            bool hasDrag = (c1Normal + c1Tangent + c2Normal + c2Tangent) > 0.0;
+
+            double dtD = dt;
+            double3 gravityStep = (double3)config.Gravity * dtD;
+
+            PredictRodCore(
+                ref buffers,
+                rodIndex,
+                in config,
+                in windField,
+                dt,
+                dtD,
+                substepTimeOffset,
+                c1Normal,
+                c1Tangent,
+                c2Normal,
+                c2Tangent,
+                hasDrag,
+                gravityStep);
+        }
+
+        private static void PredictRodCore(
+            ref PonytailStateBuffers buffers,
+            int r,
+            in SolverConfig config,
+            in WindField windField,
+            float dt,
+            double dtD,
+            float substepTimeOffset,
+            double c1Normal,
+            double c1Tangent,
+            double c2Normal,
+            double c2Tangent,
+            bool hasDrag,
+            double3 gravityStep)
+        {
+            // 第0粒子は固定端（InvMass == 0）なので、自由粒子 1..NodesPerRod-1 を予測する
+            for (int i = 1; i < buffers.NodesPerRod; i++)
+            {
+                int nodeIdx = buffers.GetNodeIndex(r, i);
+                if (buffers.InvMasses[nodeIdx] <= 0.0f)
                 {
-                    int nodeIdx = buffers.GetNodeIndex(r, i);
-                    if (buffers.InvMasses[nodeIdx] <= 0.0f)
-                    {
-                        continue;
-                    }
-
-                    float3 pos = buffers.Positions[nodeIdx];
-                    double3 velD = (double3)buffers.Velocities[nodeIdx] + gravityStep;
-
-                    if (hasDrag)
-                    {
-                        float3 windVelF = windField.SampleVelocity(pos, substepTimeOffset);
-                        if (!math.all(math.isfinite(windVelF)))
-                        {
-                            windVelF = float3.zero;
-                        }
-
-                        double3 windVel = (double3)windVelF;
-                        double3 relVel = velD - windVel;
-                        double3 tangentD = ComputePrevNodeTangentDouble(ref buffers, r, i);
-
-                        double vTangScalar = math.dot(relVel, tangentD);
-                        double3 vTang = tangentD * vTangScalar;
-                        double3 vNorm = relVel - vTang;
-
-                        double tangSpeed = math.abs(vTangScalar);
-                        double normSpeed = math.length(vNorm);
-
-                        // 半陰的減衰: v_new = v / (1 + dt * (c1 + c2 * |v|))
-                        double dampTang = 1.0 / (1.0 + dtD * (c1Tangent + c2Tangent * tangSpeed));
-                        double dampNorm = 1.0 / (1.0 + dtD * (c1Normal + c2Normal * normSpeed));
-
-                        velD = windVel + vTang * dampTang + vNorm * dampNorm;
-                    }
-
-                    float3 velF = CosseratMath.ClampMagnitude((float3)velD, config.MaxLinearSpeed);
-                    buffers.Velocities[nodeIdx] = velF;
-                    buffers.Positions[nodeIdx] = (float3)((double3)pos + (double3)velF * dtD);
+                    continue;
                 }
 
-                // セグメント姿勢の角速度予測更新（人工的な全体角減衰は入れず物理純粋性を維持）
-                for (int j = 0; j < buffers.SegmentsPerRod; j++)
+                float3 pos = buffers.Positions[nodeIdx];
+                double3 velD = (double3)buffers.Velocities[nodeIdx] + gravityStep;
+
+                if (hasDrag)
                 {
-                    int segIdx = buffers.GetSegmentIndex(r, j);
-                    float3 omega = CosseratMath.ClampMagnitude(buffers.AngularVelocities[segIdx], config.MaxAngularSpeed);
-                    buffers.AngularVelocities[segIdx] = omega;
-                    buffers.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(buffers.Orientations[segIdx], omega * dt);
+                    float3 windVelF = windField.SampleVelocity(pos, substepTimeOffset);
+                    if (!math.all(math.isfinite(windVelF)))
+                    {
+                        windVelF = float3.zero;
+                    }
+
+                    double3 windVel = (double3)windVelF;
+                    double3 relVel = velD - windVel;
+                    double3 tangentD = ComputePrevNodeTangentDouble(ref buffers, r, i);
+
+                    double vTangScalar = math.dot(relVel, tangentD);
+                    double3 vTang = tangentD * vTangScalar;
+                    double3 vNorm = relVel - vTang;
+
+                    double tangSpeed = math.abs(vTangScalar);
+                    double normSpeed = math.length(vNorm);
+
+                    // 半陰的減衰: v_new = v / (1 + dt * (c1 + c2 * |v|))
+                    double dampTang = 1.0 / (1.0 + dtD * (c1Tangent + c2Tangent * tangSpeed));
+                    double dampNorm = 1.0 / (1.0 + dtD * (c1Normal + c2Normal * normSpeed));
+
+                    velD = windVel + vTang * dampTang + vNorm * dampNorm;
                 }
+
+                float3 velF = CosseratMath.ClampMagnitude((float3)velD, config.MaxLinearSpeed);
+                buffers.Velocities[nodeIdx] = velF;
+                buffers.Positions[nodeIdx] = (float3)((double3)pos + (double3)velF * dtD);
+            }
+
+            // セグメント姿勢の角速度予測更新（人工的な全体角減衰は入れず物理純粋性を維持）
+            for (int j = 0; j < buffers.SegmentsPerRod; j++)
+            {
+                int segIdx = buffers.GetSegmentIndex(r, j);
+                float3 omega = CosseratMath.ClampMagnitude(buffers.AngularVelocities[segIdx], config.MaxAngularSpeed);
+                buffers.AngularVelocities[segIdx] = omega;
+                buffers.Orientations[segIdx] = CosseratMath.IntegrateWorldRotation(buffers.Orientations[segIdx], omega * dt);
             }
         }
     }
