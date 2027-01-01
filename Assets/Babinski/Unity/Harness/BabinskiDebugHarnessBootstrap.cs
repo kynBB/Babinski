@@ -54,6 +54,9 @@ namespace Babinski.Unity.Harness
 
             if (targetAnimator != null && targetAnimator.isHuman)
             {
+                CharacterRestPoseUtility.DisableConflictingThirdPartyLookAt(targetAnimator.gameObject);
+                CharacterRestPoseUtility.ApplyRelaxedStandingArmPose(targetAnimator);
+
                 if (rigBinding == null) rigBinding = GetOrAddComponent<Hs2CharacterRigBinding>(gameObject);
                 rigBinding.Configure(targetAnimator);
 

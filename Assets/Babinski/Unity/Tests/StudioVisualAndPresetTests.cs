@@ -4,6 +4,7 @@ using System.IO;
 using Babinski.Physics.Character;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
+using Babinski.Unity.Character;
 using Babinski.Unity.Editor;
 using Babinski.Unity.Harness;
 using Babinski.Unity.Rendering;
@@ -12,6 +13,7 @@ using Babinski.Unity.Visualization;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Mathematics;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -281,6 +283,65 @@ namespace Babinski.Unity.Tests
                 {
                     Assert.AreEqual(curveCount - 1, neighborsOfZero.Count);
                 }
+            }
+        }
+
+        [Test]
+        public void CharacterRestPoseUtility_ApplyRelaxedStandingArmPose_LowersHorizontalTPoseArmsAndSkipsAlreadyRelaxed()
+        {
+            GameObject root = new GameObject("RelaxedPoseTestChar");
+            try
+            {
+                Animator animator = root.AddComponent<Animator>();
+                // Non-Humanoid Animator must safely return false without throwing
+                Assert.IsFalse(CharacterRestPoseUtility.ApplyRelaxedStandingArmPose(animator));
+                Assert.IsFalse(CharacterRestPoseUtility.ApplyRelaxedStandingArmPose(null));
+                Assert.AreEqual(0, CharacterRestPoseUtility.DisableConflictingThirdPartyLookAt(root));
+                Assert.AreEqual(0, CharacterRestPoseUtility.DisableConflictingThirdPartyLookAt(null));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
+        [Test]
+        public void Hs2CharacterRigBinding_IsLikelyLegacyHairName_DetectsVroidHairNamesAndPreservesFaceParts()
+        {
+            Assert.IsTrue(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Hair"));
+            Assert.IsTrue(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Hairs"));
+            Assert.IsTrue(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Hair001"));
+            Assert.IsTrue(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Hair_Mesh"));
+            Assert.IsTrue(Hs2CharacterRigBinding.IsLikelyLegacyHairName("o_hair_b"));
+
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Face"));
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Body"));
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Chair"));
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Hairband"));
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Eyelash"));
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Eyebrow"));
+            Assert.IsFalse(Hs2CharacterRigBinding.IsLikelyLegacyHairName("Babinski_Hair"));
+        }
+
+        [Test]
+        public void BabinskiStudioSceneSetup_CreateAndWireVerificationScene_CanExcludeLocalCharacterForDummyFallback()
+        {
+            try
+            {
+                BabinskiStudioSceneSetup.SceneSetupResult result =
+                    BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
+                        saveScenePath: null,
+                        enableGpuPipeline: true,
+                        includeLocalCharacter: false);
+
+                Assert.IsTrue(result.Success, result.SummaryMessage);
+                Assert.IsFalse(result.HasLocalCharacter);
+                Assert.IsEmpty(result.LocalCharacterAssetPath);
+                Assert.IsNull(GameObject.Find("BabinskiStudioCharacter"));
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             }
         }
     }

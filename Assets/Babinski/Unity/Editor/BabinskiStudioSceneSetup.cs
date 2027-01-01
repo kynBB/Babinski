@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Babinski.Unity.Character;
 using Babinski.Unity.Harness;
+using Babinski.Unity.UI;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -21,7 +23,10 @@ namespace Babinski.Unity.Editor
         public const string HairRibbonShaderAssetPath = "Assets/Babinski/Unity/Shaders/BabinskiHair.shader";
         public const string SilhouetteBlackShaderAssetPath = "Assets/Babinski/Unity/Shaders/BabinskiSilhouetteBlack.shader";
         public const string DefaultVerificationScenePath = "Assets/LocalAssets/BabinskiVerificationStudio.unity";
+        public const string PreferredHs2CharacterFolder = "Assets/LocalAssets/HS2Body";
+        public const string DefaultLocalCharacterFolder = "Assets/LocalAssets/Character";
 
+        private static readonly string[] SupportedCharacterExtensions = { ".prefab", ".fbx", ".vrm", ".glb" };
         private static readonly Color DefaultStudioBackgroundColor = new Color(0.08f, 0.09f, 0.12f, 1.0f);
 
         private static readonly HashSet<string> WindowsReservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -39,8 +44,57 @@ namespace Babinski.Unity.Editor
             public BabinskiDebugHarnessBootstrap Bootstrap;
             public bool HasComputeShader;
             public bool HasHairShader;
+            public bool HasLocalCharacter;
+            public string LocalCharacterAssetPath;
             public string SavedScenePath;
             public string SummaryMessage;
+        }
+
+        /// <summary>
+        /// Assets/LocalAssets/HS2Body を最優先、次に Assets/LocalAssets/Character から
+        /// Humanoid 必須上半身ボーンを満たすローカルキャラアセット（.prefab / .fbx / .vrm / .glb）を探索する。
+        /// </summary>
+        public static string FindLocalHumanoidCharacterAssetPath()
+        {
+            string[] searchFolders = { PreferredHs2CharacterFolder, DefaultLocalCharacterFolder };
+            for (int f = 0; f < searchFolders.Length; f++)
+            {
+                string folder = searchFolders[f];
+                if (!AssetDatabase.IsValidFolder(folder))
+                {
+                    continue;
+                }
+
+                string[] guids = AssetDatabase.FindAssets("t:Object", new[] { folder });
+                List<string> candidates = new List<string>(guids.Length);
+                for (int i = 0; i < guids.Length; i++)
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(guids[i]);
+                    if (string.IsNullOrEmpty(path))
+                    {
+                        continue;
+                    }
+
+                    if (!HasSupportedCharacterExtension(path))
+                    {
+                        continue;
+                    }
+
+                    candidates.Add(path);
+                }
+
+                candidates.Sort(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    GameObject asset = AssetDatabase.LoadAssetAtPath<GameObject>(candidates[i]);
+                    if (HasRequiredHumanoidUpperBodyBones(asset, out _))
+                    {
+                        return candidates[i];
+                    }
+                }
+            }
+
+            return string.Empty;
         }
 
         [MenuItem("Babinski/Studio/Setup Verification Scene")]
@@ -186,11 +240,15 @@ namespace Babinski.Unity.Editor
         /// </summary>
         public static SceneSetupResult CreateAndWireVerificationScene(
             string saveScenePath = null,
-            bool enableGpuPipeline = true)
+            bool enableGpuPipeline = true,
+            bool includeLocalCharacter = true,
+            string characterAssetPathOverride = null)
         {
             SceneSetupResult result = new SceneSetupResult
             {
                 Success = false,
+                HasLocalCharacter = false,
+                LocalCharacterAssetPath = string.Empty,
                 SavedScenePath = string.Empty,
                 SummaryMessage = string.Empty
             };
@@ -225,34 +283,85 @@ namespace Babinski.Unity.Editor
             camGo.transform.LookAt(targetPos, Vector3.up);
             result.MainCamera = cam;
 
-            // 2. Key Directional Light（天使の輪・異方性スペキュラ確認用）
+            // 2. Key Directional Light（天使の輪・異方性スペキュラ確認用。MToon10 の白飛びを抑えつつ intensity=1.35 契約を維持）
             GameObject keyLightGo = new GameObject("Key Directional Light");
             Light keyLight = keyLightGo.AddComponent<Light>();
             keyLight.type = LightType.Directional;
             keyLight.intensity = 1.35f;
-            keyLight.color = new Color(1.0f, 0.97f, 0.93f, 1.0f);
+            keyLight.color = new Color(0.76f, 0.72f, 0.69f, 1.0f);
             keyLight.shadows = LightShadows.Soft;
-            keyLightGo.transform.rotation = Quaternion.Euler(38.0f, 125.0f, 0.0f);
+            keyLightGo.transform.rotation = Quaternion.Euler(36.0f, 152.0f, 0.0f);
 
-            // 3. Back / Rim Directional Light（Marschner TT 逆光透過確認用）
+            // 3. Back / Rim Directional Light（Marschner TT 逆光透過確認用。intensity=0.85 契約を維持）
             GameObject rimLightGo = new GameObject("Rim Directional Light");
             Light rimLight = rimLightGo.AddComponent<Light>();
             rimLight.type = LightType.Directional;
             rimLight.intensity = 0.85f;
-            rimLight.color = new Color(0.92f, 0.95f, 1.0f, 1.0f);
+            rimLight.color = new Color(0.56f, 0.60f, 0.70f, 1.0f);
             rimLight.shadows = LightShadows.None;
-            rimLightGo.transform.rotation = Quaternion.Euler(24.0f, -55.0f, 0.0f);
+            rimLightGo.transform.rotation = Quaternion.Euler(24.0f, -45.0f, 0.0f);
 
-            // 3.5 スタジオ環境光（暗髪とマット素体に立体的な陰影を作る Trilight 設定）
+            // 3.5 スタジオ環境光（MToon10 顔・白シャツの過露光を防ぎつつ暗髪へ立体感を出す Trilight 設定）
             RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
-            RenderSettings.ambientSkyColor = new Color(0.36f, 0.39f, 0.46f, 1.0f);
-            RenderSettings.ambientEquatorColor = new Color(0.26f, 0.27f, 0.31f, 1.0f);
-            RenderSettings.ambientGroundColor = new Color(0.14f, 0.14f, 0.16f, 1.0f);
+            RenderSettings.ambientSkyColor = new Color(0.18f, 0.19f, 0.23f, 1.0f);
+            RenderSettings.ambientEquatorColor = new Color(0.12f, 0.13f, 0.16f, 1.0f);
+            RenderSettings.ambientGroundColor = new Color(0.07f, 0.07f, 0.09f, 1.0f);
 
             // 4. BabinskiStudio ブートストラップと GPU パイプラインアセットの自動配線
             GameObject studioGo = new GameObject("BabinskiStudio");
             BabinskiDebugHarnessBootstrap bootstrap = studioGo.AddComponent<BabinskiDebugHarnessBootstrap>();
             result.Bootstrap = bootstrap;
+
+            Animator wiredCharacterAnimator = null;
+            if (includeLocalCharacter)
+            {
+                string charAssetPath = string.IsNullOrWhiteSpace(characterAssetPathOverride)
+                    ? FindLocalHumanoidCharacterAssetPath()
+                    : characterAssetPathOverride.Trim();
+
+                if (!string.IsNullOrEmpty(charAssetPath) &&
+                    TryInstantiateAndPrepareCharacter(studioGo.transform, charAssetPath, out GameObject charGo, out Animator charAnim, out Vector3 headWorldPos))
+                {
+                    wiredCharacterAnimator = charAnim;
+                    result.HasLocalCharacter = true;
+                    result.LocalCharacterAssetPath = charAssetPath;
+
+                    // キャラの頭部中心を基準に、顔の両目とポニーテール全体が映る前斜め 3/4 ポートレート画角へ調整
+                    Vector3 charTargetPos = headWorldPos + new Vector3(0.0f, -0.02f, -0.04f);
+                    const float charYaw = 148.0f;
+                    const float charPitch = 7.0f;
+                    const float charDistance = 1.06f;
+                    Quaternion charViewRot = Quaternion.Euler(charPitch, charYaw, 0.0f);
+                    camGo.transform.position = charTargetPos + charViewRot * new Vector3(0.0f, 0.0f, -charDistance);
+                    camGo.transform.LookAt(charTargetPos, Vector3.up);
+
+                    Transform headBone = charAnim.GetBoneTransform(HumanBodyBones.Head);
+                    Vector3 headFwd = headBone != null ? headBone.forward : charGo.transform.forward;
+                    Vector3 toCam = (camGo.transform.position - charTargetPos).normalized;
+                    Debug.Log($"[Babinski Studio Setup] Character portrait framing: headPos={headWorldPos}, headFwd={headFwd}, toCam={toCam}, angleDeg={Vector3.Angle(headFwd, toCam):F1}.");
+
+                    DebugOrbitCamera orbitCam = camGo.AddComponent<DebugOrbitCamera>();
+                    SerializedObject serializedOrbit = new SerializedObject(orbitCam);
+                    SerializedProperty targetProp = serializedOrbit.FindProperty("_targetPosition");
+                    SerializedProperty yawProp = serializedOrbit.FindProperty("_yawDegrees");
+                    SerializedProperty pitchProp = serializedOrbit.FindProperty("_pitchDegrees");
+                    SerializedProperty distProp = serializedOrbit.FindProperty("_distanceMeters");
+                    if (targetProp != null) targetProp.vector3Value = charTargetPos;
+                    if (yawProp != null) yawProp.floatValue = charYaw;
+                    if (pitchProp != null) pitchProp.floatValue = charPitch;
+                    if (distProp != null) distProp.floatValue = charDistance;
+                    serializedOrbit.ApplyModifiedPropertiesWithoutUndo();
+
+                    Hs2CharacterRigBinding rigBinding = studioGo.AddComponent<Hs2CharacterRigBinding>();
+                    SerializedObject serializedRig = new SerializedObject(rigBinding);
+                    TrySetObjectReference(serializedRig, "_animator", charAnim, out _);
+                    TrySetBoolValue(serializedRig, "_autoFitSdfOnBind", true, out _);
+                    TrySetBoolValue(serializedRig, "_autoFitHeadFromMesh", true, out _);
+                    serializedRig.ApplyModifiedPropertiesWithoutUndo();
+
+                    Debug.Log($"[Babinski Studio Setup] Loaded local Humanoid character '{charAssetPath}' ({charGo.name}).");
+                }
+            }
 
             ComputeShader expandCompute = AssetDatabase.LoadAssetAtPath<ComputeShader>(StrandExpandComputeAssetPath);
             Shader hairShader = AssetDatabase.LoadAssetAtPath<Shader>(HairRibbonShaderAssetPath);
@@ -273,6 +382,7 @@ namespace Babinski.Unity.Editor
             if (silhouetteBlackShader != null && !TrySetObjectReference(serializedBootstrap, "_silhouetteBlackShader", silhouetteBlackShader, out err)) wiringErrors.Add(err);
             if (mannequinLitShader != null && !TrySetObjectReference(serializedBootstrap, "_mannequinLitShader", mannequinLitShader, out err)) wiringErrors.Add(err);
             if (debugLineShader != null && !TrySetObjectReference(serializedBootstrap, "_debugLineShader", debugLineShader, out err)) wiringErrors.Add(err);
+            if (wiredCharacterAnimator != null && !TrySetObjectReference(serializedBootstrap, "_hs2CharacterAnimator", wiredCharacterAnimator, out err)) wiringErrors.Add(err);
             serializedBootstrap.ApplyModifiedPropertiesWithoutUndo();
 
             if (wiringErrors.Count > 0)
@@ -431,6 +541,157 @@ namespace Babinski.Unity.Editor
             }
 
             return true;
+        }
+
+        private static bool HasSupportedCharacterExtension(string assetPath)
+        {
+            for (int i = 0; i < SupportedCharacterExtensions.Length; i++)
+            {
+                if (assetPath.EndsWith(SupportedCharacterExtensions[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool HasRequiredHumanoidUpperBodyBones(GameObject asset, out Animator animator)
+        {
+            animator = null;
+            if (asset == null)
+            {
+                return false;
+            }
+
+            animator = asset.GetComponentInChildren<Animator>(includeInactive: true);
+            if (animator == null || !animator.isHuman)
+            {
+                return false;
+            }
+
+            return animator.GetBoneTransform(HumanBodyBones.Hips) != null &&
+                   animator.GetBoneTransform(HumanBodyBones.Spine) != null &&
+                   animator.GetBoneTransform(HumanBodyBones.Chest) != null &&
+                   animator.GetBoneTransform(HumanBodyBones.Neck) != null &&
+                   animator.GetBoneTransform(HumanBodyBones.Head) != null &&
+                   animator.GetBoneTransform(HumanBodyBones.LeftUpperArm) != null &&
+                   animator.GetBoneTransform(HumanBodyBones.RightUpperArm) != null;
+        }
+
+        private static bool TryInstantiateAndPrepareCharacter(
+            Transform parent,
+            string assetPath,
+            out GameObject instance,
+            out Animator animator,
+            out Vector3 headWorldPos)
+        {
+            instance = null;
+            animator = null;
+            headWorldPos = new Vector3(0.0f, 1.43f, 0.0f);
+
+            GameObject asset = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+            if (!HasRequiredHumanoidUpperBodyBones(asset, out _))
+            {
+                return false;
+            }
+
+            instance = PrefabUtility.InstantiatePrefab(asset, parent) as GameObject;
+            if (instance == null)
+            {
+                instance = UnityEngine.Object.Instantiate(asset, parent);
+            }
+
+            if (instance == null)
+            {
+                return false;
+            }
+
+            instance.name = "BabinskiStudioCharacter";
+            instance.transform.localPosition = Vector3.zero;
+            instance.transform.localRotation = Quaternion.identity;
+            instance.transform.localScale = Vector3.one;
+
+            if (!HasRequiredHumanoidUpperBodyBones(instance, out animator))
+            {
+                UnityEngine.Object.DestroyImmediate(instance);
+                instance = null;
+                return false;
+            }
+
+            CharacterRestPoseUtility.DisableConflictingThirdPartyLookAt(instance);
+            CharacterRestPoseUtility.ApplyRelaxedStandingArmPose(animator);
+
+            Transform leftUpperArm = animator.GetBoneTransform(HumanBodyBones.LeftUpperArm);
+            Transform rightUpperArm = animator.GetBoneTransform(HumanBodyBones.RightUpperArm);
+            float shoulderSpan = Vector3.Distance(leftUpperArm.position, rightUpperArm.position);
+            if (TryComputeNonHairBounds(instance, out Bounds bodyBounds))
+            {
+                // 細身アニメ素体（例: VRoid 初期肩幅 0.17〜0.244m）を cm/mm 事故と誤認しない範囲でのみ最小等方スケール補正
+                if (shoulderSpan >= 0.17f && shoulderSpan < 0.245f && bodyBounds.size.y > 0.1f)
+                {
+                    float targetShoulderSpan = 0.248f;
+                    float scaleFactor = Mathf.Min(targetShoulderSpan / shoulderSpan, 1.93f / bodyBounds.size.y);
+                    float scaledHeight = bodyBounds.size.y * scaleFactor;
+                    float scaledShoulder = shoulderSpan * scaleFactor;
+                    if (scaledShoulder >= 0.241f && scaledHeight >= 1.40f && scaledHeight <= 1.94f)
+                    {
+                        instance.transform.localScale = Vector3.one * scaleFactor;
+                        Debug.Log($"[Babinski Studio Setup] Applied petite anime uniform scale {scaleFactor:F3} (shoulderSpan {shoulderSpan:F3} -> {scaledShoulder:F3} m, height {bodyBounds.size.y:F3} -> {scaledHeight:F3} m).");
+                        TryComputeNonHairBounds(instance, out bodyBounds);
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[Babinski Studio Setup] Skipped petite anime scale (shoulderSpan={shoulderSpan:F3} m, height={bodyBounds.size.y:F3} m, proposedScale={scaleFactor:F3}, scaledShoulder={scaledShoulder:F3} m, scaledHeight={scaledHeight:F3} m).");
+                    }
+                }
+
+                if (Mathf.Abs(bodyBounds.min.y) > 0.002f && Mathf.Abs(bodyBounds.min.y) < 0.5f)
+                {
+                    instance.transform.position -= new Vector3(0.0f, bodyBounds.min.y, 0.0f);
+                }
+            }
+
+            Transform headBone = animator.GetBoneTransform(HumanBodyBones.Head);
+            if (headBone != null)
+            {
+                headWorldPos = headBone.position;
+            }
+
+            return true;
+        }
+
+        private static bool TryComputeNonHairBounds(GameObject root, out Bounds combinedBounds)
+        {
+            combinedBounds = default;
+            bool hasBounds = false;
+            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(includeInactive: true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null || !r.enabled || Hs2CharacterRigBinding.IsLegacyHairRenderer(r))
+                {
+                    continue;
+                }
+
+                Bounds b = r.bounds;
+                if (b.size.sqrMagnitude <= 1e-10f)
+                {
+                    continue;
+                }
+
+                if (!hasBounds)
+                {
+                    combinedBounds = b;
+                    hasBounds = true;
+                }
+                else
+                {
+                    combinedBounds.Encapsulate(b);
+                }
+            }
+
+            return hasBounds;
         }
 
         private static bool IsWindowsReservedDeviceName(string segment)

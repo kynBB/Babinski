@@ -49,6 +49,7 @@ namespace Babinski.Unity.Character
         [Header("Humanoid Target (Imported under Assets/LocalAssets/)")]
         [SerializeField] private Animator _animator;
         [SerializeField] private bool _autoFitSdfOnBind = true;
+        [SerializeField] private bool _autoFitHeadFromMesh = false;
         [SerializeField] private bool _autoDisableLegacyHairRenderers = true;
 
         [Header("SI Unit Scale Guard (m / kg / s)")]
@@ -126,6 +127,18 @@ namespace Babinski.Unity.Character
         public SiUnitValidationReport LastScaleReport => _lastScaleReport;
         public int DetectedLegacyHairRendererCount => _detectedLegacyHairRendererCount;
         public Renderer[] BodyRenderers => _bodyRenderers;
+        public bool AutoFitHeadFromMesh
+        {
+            get => _autoFitHeadFromMesh;
+            set => _autoFitHeadFromMesh = value;
+        }
+
+        public void OverrideHeadEllipsoid(Vector3 headLocalCenter, Vector3 headRadii)
+        {
+            _headLocalCenter = headLocalCenter;
+            _headRadii = headRadii;
+            SyncFitProfileFromInspector();
+        }
 
         public Transform HipsBone => _hasResolvedBones ? _hips : null;
         public Transform SpineBone => _hasResolvedBones ? _spine : null;
@@ -430,6 +443,144 @@ namespace Babinski.Unity.Character
             }
 
             ApplyFitProfileToInspector(fitResult.Profile);
+            if (_autoFitHeadFromMesh)
+            {
+                TryAutoFitHeadEllipsoidFromBodyMeshes();
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 解決済みの非髪ボディメッシュ（SkinnedMeshRenderer / MeshFilter）から頭ボーンローカル空間の
+        /// 頭蓋領域バウンディングを計測し、頭部楕円球 SDF パラメータ（_headLocalCenter / _headRadii）を実メッシュへ合わせる。
+        /// バインド時のみ呼ばれるため、毎フレームの LateUpdate では GC Alloc を発生させない。
+        /// </summary>
+        public bool TryAutoFitHeadEllipsoidFromBodyMeshes()
+        {
+            if (!_hasResolvedBones || _head == null || _bodyRenderers == null || _bodyRenderers.Length == 0)
+            {
+                return false;
+            }
+
+            int vertexCount = 0;
+            float minY = float.PositiveInfinity;
+            float maxY = float.NegativeInfinity;
+            float minX = float.PositiveInfinity;
+            float maxX = float.NegativeInfinity;
+            float minZ = float.PositiveInfinity;
+            float maxZ = float.NegativeInfinity;
+            int upperCount = 0;
+
+            Mesh bakedTemp = null;
+            try
+            {
+                for (int i = 0; i < _bodyRenderers.Length; i++)
+                {
+                    Renderer r = _bodyRenderers[i];
+                    if (r == null || !r.enabled)
+                    {
+                        continue;
+                    }
+
+                    Mesh meshToRead = null;
+                    if (r is SkinnedMeshRenderer smr && smr.sharedMesh != null)
+                    {
+                        if (bakedTemp == null)
+                        {
+                            bakedTemp = new Mesh { name = "BabinskiHeadFitTemp" };
+                        }
+
+                        // useScale=true は Transform スケールを除外した頂点を返すため、localToWorldMatrix で実ワールド座標へ変換する
+                        smr.BakeMesh(bakedTemp, true);
+                        meshToRead = bakedTemp;
+                    }
+                    else if (r.TryGetComponent<MeshFilter>(out MeshFilter mf) && mf.sharedMesh != null && mf.sharedMesh.isReadable)
+                    {
+                        meshToRead = mf.sharedMesh;
+                    }
+
+                    if (meshToRead == null || meshToRead.vertexCount <= 0)
+                    {
+                        continue;
+                    }
+
+                    // BodySdfBoneRigBuilder / ScalpBaseHairController はスケール非適用の頭ボーン姿勢（pos + rot * local）で評価するため、
+                    // ワールド座標の頭ボーンからの差分を inv(_head.rotation) で戻したメートル単位座標で計測する。
+                    Matrix4x4 meshToWorld = r.transform.localToWorldMatrix;
+                    Quaternion invHeadRot = Quaternion.Inverse(_head.rotation);
+                    Vector3 headWorldPos = _head.position;
+                    Vector3[] verts = meshToRead.vertices;
+                    for (int v = 0; v < verts.Length; v++)
+                    {
+                        Vector3 worldV = meshToWorld.MultiplyPoint3x4(verts[v]);
+                        Vector3 p = invHeadRot * (worldV - headWorldPos);
+                        if (!math.isfinite(p.x) || !math.isfinite(p.y) || !math.isfinite(p.z))
+                        {
+                            continue;
+                        }
+
+                        if (p.y < 0.02f || p.y > 0.30f || Mathf.Abs(p.x) > 0.18f || p.z < -0.20f || p.z > 0.19f)
+                        {
+                            continue;
+                        }
+
+                        vertexCount++;
+                        if (p.y < minY) minY = p.y;
+                        if (p.y > maxY) maxY = p.y;
+
+                        // 耳・鼻先・顎による横幅膨張を避けるため、頭蓋上部（耳上）寄りで X / Z を計測
+                        if (p.y >= 0.095f)
+                        {
+                            upperCount++;
+                            if (p.x < minX) minX = p.x;
+                            if (p.x > maxX) maxX = p.x;
+                            if (p.z < minZ) minZ = p.z;
+                            if (p.z > maxZ) maxZ = p.z;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (bakedTemp != null)
+                {
+                    if (Application.isPlaying)
+                    {
+                        Destroy(bakedTemp);
+                    }
+                    else
+                    {
+                        DestroyImmediate(bakedTemp);
+                    }
+                }
+            }
+
+            if (vertexCount < 40 || upperCount < 24 || maxY <= minY + 0.04f || maxX <= minX + 0.04f || maxZ <= minZ + 0.04f)
+            {
+                return false;
+            }
+
+            // スケール非適用のワールドメートル単位で実頭蓋に一致させ、ベース髪・ヘアゴムが埋没しないよう少し外側へ包む
+            Vector3 fittedCenter = new Vector3(
+                0.0f,
+                Mathf.Clamp(0.5f * (minY + maxY), 0.04f, 0.20f),
+                Mathf.Clamp(0.5f * (minZ + maxZ), -0.05f, 0.05f));
+            float rawRx = 0.5f * (maxX - minX);
+            float rawRy = 0.5f * (maxY - minY);
+            float rawRz = 0.5f * (maxZ - minZ);
+            Vector3 fittedRadii = new Vector3(
+                Mathf.Clamp(rawRx * 1.01f, 0.068f, 0.150f),
+                Mathf.Clamp(rawRy * 1.02f, 0.072f, 0.155f),
+                Mathf.Clamp(rawRz * 1.01f, 0.072f, 0.155f));
+
+            _headLocalCenter = fittedCenter;
+            _headRadii = fittedRadii;
+            SyncFitProfileFromInspector();
+
+            Debug.Log(
+                $"[Babinski HS2 Binding] Head ellipsoid auto-fitted from body meshes: rawMin=({minX:F4}, {minY:F4}, {minZ:F4}), rawMax=({maxX:F4}, {maxY:F4}, {maxZ:F4}), center=({fittedCenter.x:F4}, {fittedCenter.y:F4}, {fittedCenter.z:F4}), radii=({fittedRadii.x:F4}, {fittedRadii.y:F4}, {fittedRadii.z:F4}), verts={vertexCount}/{upperCount}.",
+                this);
             return true;
         }
 
@@ -530,7 +681,7 @@ namespace Babinski.Unity.Character
                 }
             }
 
-            if (lower == "hair")
+            if (lower == "hair" || lower == "hairs")
             {
                 return true;
             }
@@ -543,7 +694,9 @@ namespace Babinski.Unity.Character
                 }
             }
 
-            return MatchesTokenAtBoundary(lower, "hair_");
+            return MatchesTokenAtBoundary(lower, "hair_") ||
+                   MatchesTokenAtBoundary(lower, "hairs") ||
+                   MatchesTokenAtBoundary(lower, "hair");
         }
 
         /// <summary>
