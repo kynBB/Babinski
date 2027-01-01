@@ -62,6 +62,42 @@ namespace Babinski.Physics.Constraints
                 return false;
             }
 
+            bool collectDiag = buffers.EnableRepulsionDiagnostics != 0 &&
+                               buffers.RepulsionDiagnosticsBuffer.IsCreated &&
+                               buffers.RepulsionDiagnosticsBuffer.Length > 0;
+            bool useNearPairCache = buffers.RepulsionPass2Mode == RepulsionPass2Mode.NearPairCache &&
+                                    buffers.RepulsionPairCache.IsCreated &&
+                                    buffers.RepulsionPairCache.Length > 0 &&
+                                    buffers.RepulsionPass2RollbackPositions.IsCreated &&
+                                    buffers.RepulsionPass2RollbackPositions.Length >= buffers.TotalNodeCount;
+
+            if (useNearPairCache)
+            {
+                return ProjectWithNearPairCache(ref buffers, in profile, in config, dt, relaxation, reuseSpatialHash, collectDiag);
+            }
+
+            return ProjectTwoPassSpatialHash(ref buffers, in profile, in config, dt, relaxation, reuseSpatialHash, collectDiag);
+        }
+
+        private static bool ProjectTwoPassSpatialHash(
+            ref PonytailStateBuffers buffers,
+            in HairProfile profile,
+            in SolverConfig config,
+            float dt,
+            float relaxation,
+            bool reuseSpatialHash,
+            bool collectDiag)
+        {
+            RepulsionPass2StatsNative diag = collectDiag ? buffers.RepulsionDiagnosticsBuffer[0] : default;
+            if (collectDiag)
+            {
+                diag.TotalProjectCalls++;
+                if (reuseSpatialHash)
+                {
+                    diag.ReuseSpatialHashCalls++;
+                }
+            }
+
             if (!reuseSpatialHash)
             {
                 PopulateSpatialHash(ref buffers);
@@ -83,9 +119,9 @@ namespace Babinski.Physics.Constraints
                 for (int i = 0; i < nodesPerRod; i++)
                 {
                     int idxA = buffers.GetNodeIndex(rodA, i);
-                    float wA = buffers.InvMasses[idxA];
-                    float rA = buffers.CollisionRadii[idxA];
-                    float3 xA = buffers.Positions[idxA];
+                    double wAD = buffers.InvMasses[idxA];
+                    double rAD = buffers.CollisionRadii[idxA];
+                    double3 xAD = (double3)buffers.Positions[idxA];
                     int3 baseCell = buffers.SpatialHashCellCoords[idxA];
                     int hxM1 = unchecked((baseCell.x - 1) * 73856093);
                     int hx0 = unchecked(baseCell.x * 73856093);
@@ -108,16 +144,21 @@ namespace Babinski.Physics.Constraints
 
                                 while (idxB >= minIdxB)
                                 {
+                                    if (collectDiag)
+                                    {
+                                        diag.Pass1WhileIters++;
+                                    }
+
                                     int nextB = buffers.SpatialHashNext[idxB];
                                     int3 cellB = buffers.SpatialHashCellCoords[idxB];
 
                                     if (cellB.x == cellX && cellB.y == cellY && cellB.z == cellZ)
                                     {
-                                        double wSum = (double)wA + (double)buffers.InvMasses[idxB];
-                                        double minDist = (double)rA + (double)buffers.CollisionRadii[idxB];
+                                        double wSum = wAD + (double)buffers.InvMasses[idxB];
+                                        double minDist = rAD + (double)buffers.CollisionRadii[idxB];
                                         if (wSum > 0.0 && minDist > 0.0)
                                         {
-                                            double distSq = math.lengthsq((double3)buffers.Positions[idxB] - (double3)xA);
+                                            double distSq = math.lengthsq((double3)buffers.Positions[idxB] - xAD);
                                             if (distSq < minDist * minDist)
                                             {
                                                 buffers.SpatialHashContactCounts[idxA]++;
@@ -125,6 +166,10 @@ namespace Babinski.Physics.Constraints
                                                 anyOverlap = true;
                                             }
                                         }
+                                    }
+                                    else if (collectDiag)
+                                    {
+                                        diag.Pass1BucketCollisions++;
                                     }
 
                                     idxB = nextB;
@@ -137,12 +182,267 @@ namespace Babinski.Physics.Constraints
 
             if (!anyOverlap)
             {
+                if (collectDiag)
+                {
+                    buffers.RepulsionDiagnosticsBuffer[0] = diag;
+                }
+
                 return false;
+            }
+
+            if (collectDiag)
+            {
+                diag.CallsWithAnyOverlap++;
+                buffers.RepulsionDiagnosticsBuffer[0] = diag;
             }
 
             float alphaTilde = (float)(math.max(0.0, (double)config.RodRepulsionCompliance) / ((double)dt * (double)dt));
             float muHair = (float)(math.max(0.0, (double)config.HairFriction) * (double)profile.EffectiveHairCohesionScale);
             float baseRelax = math.clamp(relaxation, 0.05f, 1.0f);
+            return RunPass2SpatialHashFallback(ref buffers, alphaTilde, muHair, baseRelax);
+        }
+
+        private static bool ProjectWithNearPairCache(
+            ref PonytailStateBuffers buffers,
+            in HairProfile profile,
+            in SolverConfig config,
+            float dt,
+            float relaxation,
+            bool reuseSpatialHash,
+            bool collectDiag)
+        {
+            RepulsionPass2StatsNative diag = collectDiag ? buffers.RepulsionDiagnosticsBuffer[0] : default;
+            if (collectDiag)
+            {
+                diag.TotalProjectCalls++;
+                if (reuseSpatialHash)
+                {
+                    diag.ReuseSpatialHashCalls++;
+                }
+            }
+
+            if (!reuseSpatialHash)
+            {
+                PopulateSpatialHash(ref buffers);
+            }
+
+            int totalNodes = buffers.TotalNodeCount;
+            for (int i = 0; i < totalNodes; i++)
+            {
+                buffers.SpatialHashContactCounts[i] = 0;
+            }
+
+            // 三角不等式に基づく 0-ULP 保証マージン:
+            // Pass 2 で全移動粒子の変位が nodeMaxDisp 以下に収まる限り、
+            // dist_pass1 >= minDist + 2 * nodeMaxDisp + 1e-5 のペアは絶対に重ならない。
+            // 万一 1 粒子でも nodeMaxDisp を超過または非有限変位が生じた場合は Positions を復元して
+            // 厳密 27 近傍 Pass 2 フォールバックを実行する。
+            double nodeMaxDisp = math.max(1.0e-5, 0.08 * (double)buffers.MaxCollisionRadius);
+            double nodeMaxDispSq = nodeMaxDisp * nodeMaxDisp;
+            double pairMargin = 2.0 * nodeMaxDisp + 1.0e-5;
+
+            int cacheCap = buffers.RepulsionPairCache.Length;
+            int cachedCount = 0;
+            bool overflowed = false;
+            int nodesPerRod = buffers.NodesPerRod;
+            bool anyOverlap = false;
+
+            // Pass 1: オーバーラップ多重度カウントと同時に Near-Pair Cache を構築（走査順はベースラインと完全同一）
+            for (int rodA = 0; rodA < buffers.RodCount - 1; rodA++)
+            {
+                int minIdxB = (rodA + 1) * nodesPerRod;
+                for (int i = 0; i < nodesPerRod; i++)
+                {
+                    int idxA = buffers.GetNodeIndex(rodA, i);
+                    double wAD = buffers.InvMasses[idxA];
+                    double rAD = buffers.CollisionRadii[idxA];
+                    double3 xAD = (double3)buffers.Positions[idxA];
+                    int3 baseCell = buffers.SpatialHashCellCoords[idxA];
+                    int hxM1 = unchecked((baseCell.x - 1) * 73856093);
+                    int hx0 = unchecked(baseCell.x * 73856093);
+                    int hxP1 = unchecked((baseCell.x + 1) * 73856093);
+
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        int cellZ = baseCell.z + dz;
+                        int hz = unchecked(cellZ * 83492791);
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            int cellY = baseCell.y + dy;
+                            int hyz = unchecked((cellY * 19349663) ^ hz);
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int hx = dx < 0 ? hxM1 : (dx == 0 ? hx0 : hxP1);
+                                int bucket = unchecked((hx ^ hyz) & HashMask);
+                                int cellX = baseCell.x + dx;
+                                int idxB = buffers.SpatialHashHeads[bucket];
+
+                                while (idxB >= minIdxB)
+                                {
+                                    if (collectDiag)
+                                    {
+                                        diag.Pass1WhileIters++;
+                                    }
+
+                                    int nextB = buffers.SpatialHashNext[idxB];
+                                    int3 cellB = buffers.SpatialHashCellCoords[idxB];
+
+                                    if (cellB.x == cellX && cellB.y == cellY && cellB.z == cellZ)
+                                    {
+                                        double wSum = wAD + (double)buffers.InvMasses[idxB];
+                                        double minDist = rAD + (double)buffers.CollisionRadii[idxB];
+                                        if (wSum > 0.0 && minDist > 0.0)
+                                        {
+                                            double distSq = math.lengthsq((double3)buffers.Positions[idxB] - xAD);
+                                            double cacheLimit = minDist + pairMargin;
+                                            if (!(distSq >= cacheLimit * cacheLimit))
+                                            {
+                                                if (!overflowed)
+                                                {
+                                                    if (cachedCount < cacheCap)
+                                                    {
+                                                        buffers.RepulsionPairCache[cachedCount++] = new int2(idxA, idxB);
+                                                    }
+                                                    else
+                                                    {
+                                                        overflowed = true;
+                                                    }
+                                                }
+
+                                                if (distSq < minDist * minDist)
+                                                {
+                                                    buffers.SpatialHashContactCounts[idxA]++;
+                                                    buffers.SpatialHashContactCounts[idxB]++;
+                                                    anyOverlap = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else if (collectDiag)
+                                    {
+                                        diag.Pass1BucketCollisions++;
+                                    }
+
+                                    idxB = nextB;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!anyOverlap)
+            {
+                if (collectDiag)
+                {
+                    buffers.RepulsionDiagnosticsBuffer[0] = diag;
+                }
+
+                return false;
+            }
+
+            if (collectDiag)
+            {
+                diag.CallsWithAnyOverlap++;
+            }
+
+            float alphaTilde = (float)(math.max(0.0, (double)config.RodRepulsionCompliance) / ((double)dt * (double)dt));
+            float muHair = (float)(math.max(0.0, (double)config.HairFriction) * (double)profile.EffectiveHairCohesionScale);
+            float baseRelax = math.clamp(relaxation, 0.05f, 1.0f);
+
+            if (overflowed)
+            {
+                if (collectDiag)
+                {
+                    diag.NearPairCacheOverflows++;
+                    buffers.RepulsionDiagnosticsBuffer[0] = diag;
+                }
+
+                return RunPass2SpatialHashFallback(ref buffers, alphaTilde, muHair, baseRelax);
+            }
+
+            // Pass 2 前のスナップショット（変位上限超過時の厳密ロールバック用）
+            for (int i = 0; i < totalNodes; i++)
+            {
+                buffers.RepulsionPass2RollbackPositions[i] = buffers.Positions[i];
+            }
+
+            bool anyMoved = false;
+            bool exceededMargin = false;
+            int lastIdxA = -1;
+            int curRodA = 0;
+            float curWA = 0.0f;
+            int curCountA = 0;
+
+            for (int p = 0; p < cachedCount; p++)
+            {
+                int2 pair = buffers.RepulsionPairCache[p];
+                int idxA = pair.x;
+                if (idxA != lastIdxA)
+                {
+                    lastIdxA = idxA;
+                    curRodA = idxA / nodesPerRod;
+                    curWA = buffers.InvMasses[idxA];
+                    curCountA = buffers.SpatialHashContactCounts[idxA];
+                }
+
+                if (curCountA <= 0)
+                {
+                    continue;
+                }
+
+                int idxB = pair.y;
+                int countB = buffers.SpatialHashContactCounts[idxB];
+                if (ResolveNodePair(ref buffers, idxA, idxB, curRodA, nodesPerRod, curWA, alphaTilde, muHair, baseRelax, curCountA, countB))
+                {
+                    anyMoved = true;
+                    double dispASq = math.lengthsq((double3)buffers.Positions[idxA] - (double3)buffers.RepulsionPass2RollbackPositions[idxA]);
+                    double dispBSq = math.lengthsq((double3)buffers.Positions[idxB] - (double3)buffers.RepulsionPass2RollbackPositions[idxB]);
+                    if (!math.isfinite(dispASq) || !math.isfinite(dispBSq) || dispASq > nodeMaxDispSq || dispBSq > nodeMaxDispSq)
+                    {
+                        exceededMargin = true;
+                        break;
+                    }
+                }
+            }
+
+            if (exceededMargin)
+            {
+                for (int i = 0; i < totalNodes; i++)
+                {
+                    buffers.Positions[i] = buffers.RepulsionPass2RollbackPositions[i];
+                }
+
+                if (collectDiag)
+                {
+                    diag.NearPairCacheRollbacks++;
+                    buffers.RepulsionDiagnosticsBuffer[0] = diag;
+                }
+
+                return RunPass2SpatialHashFallback(ref buffers, alphaTilde, muHair, baseRelax);
+            }
+
+            if (collectDiag)
+            {
+                diag.NearPairCachePairsSum += cachedCount;
+                if (cachedCount > diag.NearPairCachePairsMax)
+                {
+                    diag.NearPairCachePairsMax = cachedCount;
+                }
+
+                buffers.RepulsionDiagnosticsBuffer[0] = diag;
+            }
+
+            return anyMoved;
+        }
+
+        private static bool RunPass2SpatialHashFallback(
+            ref PonytailStateBuffers buffers,
+            float alphaTilde,
+            float muHair,
+            float baseRelax)
+        {
+            int nodesPerRod = buffers.NodesPerRod;
             bool anyMoved = false;
 
             // Pass 2: 接触多重度で正規化したソフト反発と運動量保存クーロン摩擦を射影

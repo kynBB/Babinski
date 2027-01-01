@@ -108,6 +108,13 @@ namespace Babinski.Physics.Solver
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
 
+        // PR 93-C: ロッド間反発ペアキャッシュおよび Pass-2 診断バッファ
+        internal RepulsionPass2Mode RepulsionPass2Mode;
+        internal byte EnableRepulsionDiagnostics;
+        internal NativeArray<int2> RepulsionPairCache;
+        internal NativeArray<float3> RepulsionPass2RollbackPositions;
+        internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
+
         // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
@@ -172,6 +179,12 @@ namespace Babinski.Physics.Solver
                 SpatialHashNext = SpatialHashNext,
                 SpatialHashCellCoords = SpatialHashCellCoords,
                 SpatialHashContactCounts = SpatialHashContactCounts,
+
+                RepulsionPairCache = RepulsionPairCache,
+                RepulsionPass2RollbackPositions = RepulsionPass2RollbackPositions,
+                RepulsionDiagnosticsBuffer = RepulsionDiagnosticsBuffer,
+                RepulsionPass2Mode = RepulsionPass2Mode,
+                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics,
 
                 SdfSafeSphereNodes = SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,

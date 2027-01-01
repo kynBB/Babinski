@@ -18,6 +18,31 @@ namespace Babinski.Physics.Data
     }
 
     /// <summary>
+    /// RodRepulsionConstraints.Project の Pass 2 実行方式。
+    /// </summary>
+    internal enum RepulsionPass2Mode : byte
+    {
+        NearPairCache = 0,
+        TwoPassSpatialHash = 1
+    }
+
+    /// <summary>
+    /// RodRepulsionConstraints.Project の Pass-2 キャッシュ・衝突統計の累積カウンタ（blittable / Burst 互換）。
+    /// </summary>
+    internal struct RepulsionPass2StatsNative
+    {
+        public long TotalProjectCalls;
+        public long CallsWithAnyOverlap;
+        public long ReuseSpatialHashCalls;
+        public long Pass1WhileIters;
+        public long Pass1BucketCollisions;
+        public long NearPairCachePairsSum;
+        public int NearPairCachePairsMax;
+        public long NearPairCacheOverflows;
+        public long NearPairCacheRollbacks;
+    }
+
+    /// <summary>
     /// 1粒子が同一サブステップ内で接触する個別のボディ SDF 接触面（プリミティブ＋接触経路＋法線）ごとの
     /// 累積垂直押し出し量および既適用クーロン摩擦補正ベクトル（Zero-GC / Burst 互換固定スロット要素）。
     /// </summary>
@@ -372,6 +397,13 @@ namespace Babinski.Physics.Data
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
 
+        // PR 93-C: ロッド間反発 Near-Pair Cache およびロールバック・統計バッファ
+        public NativeArray<int2> RepulsionPairCache;
+        public NativeArray<float3> RepulsionPass2RollbackPositions;
+        public NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
+        public RepulsionPass2Mode RepulsionPass2Mode;
+        public byte EnableRepulsionDiagnostics;
+
         // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
@@ -546,8 +578,10 @@ namespace Babinski.Physics.Data
     /// </summary>
     public sealed class PonytailState : IDisposable
     {
-        public const int SpatialHashBucketCount = 1024;
+        public const int SpatialHashBucketCount = 4096;
         public const int MaxBodyContactSlotsPerNode = 4;
+        internal const int RepulsionPairCachePerNodeMultiplier = 16;
+        internal const int MinRepulsionPairCacheCapacity = 1024;
 
         private const float StiffnessZeroThreshold = 1.0e-12f;
         private const float MinInertia = 1.0e-10f;
@@ -617,6 +651,11 @@ namespace Babinski.Physics.Data
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
+
+        // PR 93-C: ロッド間反発 Near-Pair Cache およびロールバック・統計バッファ
+        internal NativeArray<int2> RepulsionPairCache;
+        internal NativeArray<float3> RepulsionPass2RollbackPositions;
+        internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
 
         // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
         public NativeArray<float4> SdfSafeSphereNodes;
@@ -696,6 +735,11 @@ namespace Babinski.Physics.Data
                 SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+                int pairCacheCap = math.max(MinRepulsionPairCacheCapacity, TotalNodeCount * RepulsionPairCachePerNodeMultiplier);
+                RepulsionPairCache = new NativeArray<int2>(pairCacheCap, allocator, NativeArrayOptions.ClearMemory);
+                RepulsionPass2RollbackPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                RepulsionDiagnosticsBuffer = new NativeArray<RepulsionPass2StatsNative>(1, allocator, NativeArrayOptions.ClearMemory);
 
                 SdfSafeSphereNodes = new NativeArray<float4>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SdfSafeSphereMidpoints = new NativeArray<float4>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
@@ -937,6 +981,7 @@ namespace Babinski.Physics.Data
             ClearGrabPinSlipFlags();
             LastFinalViolationsBuffer[0] = default;
             Step45DiagnosticsBuffer[0] = default;
+            RepulsionDiagnosticsBuffer[0] = default;
             SubstepEvalCacheBuffer[0] = default;
             for (int r = 0; r < PerRodBodySdfResults.Length; r++)
             {
@@ -1009,6 +1054,12 @@ namespace Babinski.Physics.Data
                 SpatialHashCellCoords = SpatialHashCellCoords,
                 SpatialHashContactCounts = SpatialHashContactCounts,
 
+                RepulsionPairCache = RepulsionPairCache,
+                RepulsionPass2RollbackPositions = RepulsionPass2RollbackPositions,
+                RepulsionDiagnosticsBuffer = RepulsionDiagnosticsBuffer,
+                RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache,
+                EnableRepulsionDiagnostics = 0,
+
                 SdfSafeSphereNodes = SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,
 
@@ -1059,6 +1110,15 @@ namespace Babinski.Physics.Data
             Step45DiagnosticsBuffer[0] = default;
         }
 
+        /// <summary>
+        /// ロッド間反発 Pass-2 診断カウンタ累積バッファをゼロクリアする。
+        /// </summary>
+        internal void ResetRepulsionDiagnostics()
+        {
+            EnsureCreated();
+            RepulsionDiagnosticsBuffer[0] = default;
+        }
+
         public void Dispose()
         {
             if (!IsCreated)
@@ -1106,6 +1166,10 @@ namespace Babinski.Physics.Data
             if (SpatialHashNext.IsCreated) SpatialHashNext.Dispose();
             if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
             if (SpatialHashContactCounts.IsCreated) SpatialHashContactCounts.Dispose();
+
+            if (RepulsionPairCache.IsCreated) RepulsionPairCache.Dispose();
+            if (RepulsionPass2RollbackPositions.IsCreated) RepulsionPass2RollbackPositions.Dispose();
+            if (RepulsionDiagnosticsBuffer.IsCreated) RepulsionDiagnosticsBuffer.Dispose();
 
             if (SdfSafeSphereNodes.IsCreated) SdfSafeSphereNodes.Dispose();
             if (SdfSafeSphereMidpoints.IsCreated) SdfSafeSphereMidpoints.Dispose();
