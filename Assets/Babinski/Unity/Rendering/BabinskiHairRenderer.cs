@@ -162,6 +162,58 @@ namespace Babinski.Unity.Rendering
             set => _tipColor = value;
         }
 
+        public Color PrimarySpecColor
+        {
+            get => _primarySpecColor;
+            set => _primarySpecColor = value;
+        }
+
+        public Color SecondarySpecColor
+        {
+            get => _secondarySpecColor;
+            set => _secondarySpecColor = value;
+        }
+
+        public Color TransmissionColor
+        {
+            get => _transmissionColor;
+            set => _transmissionColor = value;
+        }
+
+        public void SetSilhouetteBlackShader(Shader shader)
+        {
+            if (_silhouetteBlackShader == shader)
+            {
+                return;
+            }
+
+            bool wasOverridden = _characterMaterialsOverridden;
+            if (wasOverridden)
+            {
+                RestoreCharacterSilhouetteMaterials();
+            }
+
+            _silhouetteBlackShader = shader;
+            if (_silhouetteBlackMaterial != null)
+            {
+                if (Application.isPlaying)
+                {
+                    Destroy(_silhouetteBlackMaterial);
+                }
+                else
+                {
+                    DestroyImmediate(_silhouetteBlackMaterial);
+                }
+
+                _silhouetteBlackMaterial = null;
+            }
+
+            if (wasOverridden && _silhouetteMode)
+            {
+                ApplyCharacterSilhouetteMaterials(true);
+            }
+        }
+
         public void Configure(
             StrandExpandController expandController,
             Shader hairShader = null,

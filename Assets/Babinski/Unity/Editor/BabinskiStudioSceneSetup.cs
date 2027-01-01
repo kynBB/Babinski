@@ -19,6 +19,7 @@ namespace Babinski.Unity.Editor
     {
         public const string StrandExpandComputeAssetPath = "Assets/Babinski/Unity/Shaders/StrandExpand.compute";
         public const string HairRibbonShaderAssetPath = "Assets/Babinski/Unity/Shaders/BabinskiHair.shader";
+        public const string SilhouetteBlackShaderAssetPath = "Assets/Babinski/Unity/Shaders/BabinskiSilhouetteBlack.shader";
         public const string DefaultVerificationScenePath = "Assets/LocalAssets/BabinskiVerificationStudio.unity";
 
         private static readonly Color DefaultStudioBackgroundColor = new Color(0.08f, 0.09f, 0.12f, 1.0f);
@@ -45,6 +46,14 @@ namespace Babinski.Unity.Editor
         [MenuItem("Babinski/Studio/Setup Verification Scene")]
         public static void SetupVerificationSceneMenu()
         {
+            BabinskiStudioUrpSetup.UrpSetupResult urpResult = BabinskiStudioUrpSetup.EnsureUrpPipelineConfigured();
+            if (!urpResult.Success)
+            {
+                Debug.LogError(urpResult.SummaryMessage);
+                return;
+            }
+
+            Debug.Log(urpResult.SummaryMessage);
             SceneSetupResult result = CreateAndWireVerificationScene(
                 saveScenePath: DefaultVerificationScenePath,
                 enableGpuPipeline: true);
@@ -234,6 +243,12 @@ namespace Babinski.Unity.Editor
             rimLight.shadows = LightShadows.None;
             rimLightGo.transform.rotation = Quaternion.Euler(22.0f, 150.0f, 0.0f);
 
+            // 3.5 スタジオ環境光（暗髪とマット素体に立体的な陰影を作る Trilight 設定）
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
+            RenderSettings.ambientSkyColor = new Color(0.36f, 0.39f, 0.46f, 1.0f);
+            RenderSettings.ambientEquatorColor = new Color(0.26f, 0.27f, 0.31f, 1.0f);
+            RenderSettings.ambientGroundColor = new Color(0.14f, 0.14f, 0.16f, 1.0f);
+
             // 4. BabinskiStudio ブートストラップと GPU パイプラインアセットの自動配線
             GameObject studioGo = new GameObject("BabinskiStudio");
             BabinskiDebugHarnessBootstrap bootstrap = studioGo.AddComponent<BabinskiDebugHarnessBootstrap>();
@@ -241,6 +256,9 @@ namespace Babinski.Unity.Editor
 
             ComputeShader expandCompute = AssetDatabase.LoadAssetAtPath<ComputeShader>(StrandExpandComputeAssetPath);
             Shader hairShader = AssetDatabase.LoadAssetAtPath<Shader>(HairRibbonShaderAssetPath);
+            Shader silhouetteBlackShader = AssetDatabase.LoadAssetAtPath<Shader>(SilhouetteBlackShaderAssetPath);
+            Shader mannequinLitShader = Shader.Find("Universal Render Pipeline/Lit");
+            Shader debugLineShader = Shader.Find("Sprites/Default");
             result.HasComputeShader = expandCompute != null;
             result.HasHairShader = hairShader != null;
 
@@ -252,6 +270,9 @@ namespace Babinski.Unity.Editor
             if (!TrySetBoolValue(serializedBootstrap, "_enableGpuStrandPipeline", enableGpuPipeline, out err)) wiringErrors.Add(err);
             if (!TrySetObjectReference(serializedBootstrap, "_strandExpandCompute", expandCompute, out err)) wiringErrors.Add(err);
             if (!TrySetObjectReference(serializedBootstrap, "_hairRibbonShader", hairShader, out err)) wiringErrors.Add(err);
+            if (silhouetteBlackShader != null && !TrySetObjectReference(serializedBootstrap, "_silhouetteBlackShader", silhouetteBlackShader, out err)) wiringErrors.Add(err);
+            if (mannequinLitShader != null && !TrySetObjectReference(serializedBootstrap, "_mannequinLitShader", mannequinLitShader, out err)) wiringErrors.Add(err);
+            if (debugLineShader != null && !TrySetObjectReference(serializedBootstrap, "_debugLineShader", debugLineShader, out err)) wiringErrors.Add(err);
             serializedBootstrap.ApplyModifiedPropertiesWithoutUndo();
 
             if (wiringErrors.Count > 0)

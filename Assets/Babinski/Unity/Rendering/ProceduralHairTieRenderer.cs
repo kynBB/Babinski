@@ -23,6 +23,8 @@ namespace Babinski.Unity.Rendering
         [SerializeField] private StrandExpandController _expandController;
         [SerializeField] private BabinskiHairRenderer _hairRenderer;
         [SerializeField] private Material _hairTieMaterialOverride;
+        [SerializeField] private Shader _litShader;
+        [SerializeField] private Shader _silhouetteShader;
 
         [Header("Hair Tie Geometry (SI Units)")]
         [SerializeField] private bool _renderEnabled = true;
@@ -95,6 +97,33 @@ namespace Babinski.Unity.Rendering
             if (expandController != null) _expandController = expandController;
             if (hairRenderer != null) _hairRenderer = hairRenderer;
             _meshDirty = true;
+        }
+
+        public void SetShaders(Shader litShader, Shader silhouetteShader)
+        {
+            if (litShader != null && _litShader != litShader)
+            {
+                _litShader = litShader;
+                _runtimeShaderLookupAttempted = false;
+                if (_runtimeMaterial != null)
+                {
+                    if (Application.isPlaying) Destroy(_runtimeMaterial);
+                    else DestroyImmediate(_runtimeMaterial);
+                    _runtimeMaterial = null;
+                }
+            }
+
+            if (silhouetteShader != null && _silhouetteShader != silhouetteShader)
+            {
+                _silhouetteShader = silhouetteShader;
+                _silhouetteShaderLookupAttempted = false;
+                if (_silhouetteMaterial != null)
+                {
+                    if (Application.isPlaying) Destroy(_silhouetteMaterial);
+                    else DestroyImmediate(_silhouetteMaterial);
+                    _silhouetteMaterial = null;
+                }
+            }
         }
 
         private void Awake()
@@ -212,7 +241,8 @@ namespace Babinski.Unity.Rendering
             if (_hairTieMaterialOverride == null && _runtimeMaterial == null && !_runtimeShaderLookupAttempted)
             {
                 _runtimeShaderLookupAttempted = true;
-                Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+                Shader shader = _litShader;
+                if (shader == null) shader = Shader.Find("Universal Render Pipeline/Lit");
                 if (shader == null) shader = Shader.Find("Universal Render Pipeline/Simple Lit");
                 if (shader == null) shader = Shader.Find("Standard");
                 if (shader == null) shader = Shader.Find("Universal Render Pipeline/Unlit");
@@ -231,7 +261,8 @@ namespace Babinski.Unity.Rendering
             if (_silhouetteMaterial == null && !_silhouetteShaderLookupAttempted)
             {
                 _silhouetteShaderLookupAttempted = true;
-                Shader silShader = Shader.Find(BabinskiHairRenderer.SilhouetteBlackShaderName);
+                Shader silShader = _silhouetteShader;
+                if (silShader == null) silShader = Shader.Find(BabinskiHairRenderer.SilhouetteBlackShaderName);
                 if (silShader == null) silShader = Shader.Find("Universal Render Pipeline/Unlit");
                 if (silShader != null)
                 {

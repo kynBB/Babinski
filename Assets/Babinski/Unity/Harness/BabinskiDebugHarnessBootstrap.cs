@@ -22,6 +22,9 @@ namespace Babinski.Unity.Harness
         [SerializeField] private bool _enableGpuStrandPipeline = true;
         [SerializeField] private ComputeShader _strandExpandCompute;
         [SerializeField] private Shader _hairRibbonShader;
+        [SerializeField] private Shader _silhouetteBlackShader;
+        [SerializeField] private Shader _mannequinLitShader;
+        [SerializeField] private Shader _debugLineShader;
         [SerializeField] private Animator _hs2CharacterAnimator;
 
         private void Awake()
@@ -35,6 +38,10 @@ namespace Babinski.Unity.Harness
             runner.SetMotionDriver(motionDriver);
             runner.SetStage2Controller(stage2);
             visualizer.SetRunner(runner);
+            if (_debugLineShader != null)
+            {
+                visualizer.SetLineShader(_debugLineShader);
+            }
 
             // HS2 Humanoid 素体が指定・または子階層に存在する場合は Phase 3 素体パイプラインを自動接続
             Hs2CharacterRigBinding rigBinding = GetComponent<Hs2CharacterRigBinding>();
@@ -63,6 +70,7 @@ namespace Babinski.Unity.Harness
             BabinskiHairRenderer hairRenderer = null;
             ScalpBaseHairController baseHairController = null;
             ProceduralHairTieRenderer hairTieRenderer = null;
+            DummyBodyMeshRenderer dummyBodyRenderer = null;
 
             Camera targetCam = ResolveOrCreateCamera();
 
@@ -81,6 +89,10 @@ namespace Babinski.Unity.Harness
 
                 hairRenderer = GetOrAddComponent<BabinskiHairRenderer>(gameObject);
                 hairRenderer.Configure(strandExpand, _hairRibbonShader, targetCam);
+                if (_silhouetteBlackShader != null)
+                {
+                    hairRenderer.SetSilhouetteBlackShader(_silhouetteBlackShader);
+                }
                 if (rigBinding != null && rigBinding.HasResolvedBones)
                 {
                     hairRenderer.SetCharacterRenderersForSilhouette(rigBinding.BodyRenderers);
@@ -88,6 +100,10 @@ namespace Babinski.Unity.Harness
 
                 hairTieRenderer = GetOrAddComponent<ProceduralHairTieRenderer>(gameObject);
                 hairTieRenderer.Configure(runner, strandExpand, hairRenderer);
+                hairTieRenderer.SetShaders(_mannequinLitShader, _silhouetteBlackShader);
+
+                dummyBodyRenderer = GetOrAddComponent<DummyBodyMeshRenderer>(gameObject);
+                dummyBodyRenderer.Configure(runner, hairRenderer, _mannequinLitShader, _silhouetteBlackShader);
 
                 // GPU ヘア描画が有効な構成では背景色管理を BabinskiHairRenderer 側へ一本化し、ガイドロッドを非表示にする
                 visualizer.ManageCameraBackground = false;
@@ -111,7 +127,7 @@ namespace Babinski.Unity.Harness
             }
 
             stage2.Configure(runner, rigBinding, humanoidMotion, lookAtIk, orbitCamera, targetCam, hud);
-            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer, stage2);
+            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer, stage2, dummyBodyRenderer);
         }
 
         private Camera ResolveOrCreateCamera()

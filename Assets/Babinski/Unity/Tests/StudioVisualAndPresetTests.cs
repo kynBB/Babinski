@@ -1,0 +1,191 @@
+using System;
+using System.IO;
+using Babinski.Physics.Config;
+using Babinski.Physics.Data;
+using Babinski.Unity.Editor;
+using Babinski.Unity.Harness;
+using Babinski.Unity.Rendering;
+using Babinski.Unity.UI;
+using Babinski.Unity.Visualization;
+using NUnit.Framework;
+using Unity.Mathematics;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Babinski.Unity.Tests
+{
+    /// <summary>
+    /// URP 自動構成・ダミーマネキンメッシュ生成・髪色パレット／JSON プリセットブリッジ・
+    /// スタンドアロンビルド引数パースの EditMode テスト。
+    /// </summary>
+    public sealed class StudioVisualAndPresetTests
+    {
+        [Test]
+        public void DummyBodyMeshRenderer_BuildsValidSphereAndTaperedCapsuleMeshesAndCleansUp()
+        {
+            GameObject go = new GameObject("DummyBodyTestObj")
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+
+            try
+            {
+                DummyBodyMeshRenderer renderer = go.AddComponent<DummyBodyMeshRenderer>();
+                Mesh sphere = renderer.EnsureUnitSphereMesh();
+                Assert.IsNotNull(sphere);
+                Assert.Greater(sphere.vertexCount, 100);
+                Assert.Greater(sphere.triangles.Length, 300);
+
+                Mesh capsule = renderer.GetOrBuildCapsuleMesh(0, SdfPrimitiveType.Capsule, new float3(0.05f, 0.12f, 0.0f));
+                Assert.IsNotNull(capsule);
+                Assert.Greater(capsule.vertexCount, 100);
+                Assert.Greater(capsule.triangles.Length, 300);
+
+                Mesh tapered = renderer.GetOrBuildCapsuleMesh(1, SdfPrimitiveType.TaperedCapsule, new float3(0.06f, 0.04f, 0.14f));
+                Assert.IsNotNull(tapered);
+                Assert.Greater(tapered.vertexCount, 100);
+                Assert.Greater(tapered.triangles.Length, 300);
+
+                // 同一寸法ならキャッシュ済みインスタンスを再利用すること
+                Mesh taperedCached = renderer.GetOrBuildCapsuleMesh(1, SdfPrimitiveType.TaperedCapsule, new float3(0.06f, 0.04f, 0.14f));
+                Assert.AreSame(tapered, taperedCached);
+
+                renderer.RenderEnabled = false;
+                Assert.IsFalse(renderer.RenderEnabled);
+                renderer.MannequinColor = new Color(0.8f, 0.7f, 0.6f, 1.0f);
+                Assert.AreEqual(0.8f, renderer.MannequinColor.r, 1e-4f);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void StudioPresetBridge_BuiltInPalettesAreValidAndRoundTripJsonSaveLoad()
+        {
+            Assert.GreaterOrEqual(StudioPresetBridge.BuiltInHairPalettes.Length, 6);
+            for (int i = 0; i < StudioPresetBridge.BuiltInHairPalettes.Length; i++)
+            {
+                var entry = StudioPresetBridge.BuiltInHairPalettes[i];
+                Assert.IsNotEmpty(entry.DisplayName);
+                Assert.IsTrue(entry.Appearance.BaseColor.IsValid, entry.DisplayName);
+                Assert.IsTrue(entry.Appearance.TipColor.IsValid, entry.DisplayName);
+                Assert.IsTrue(entry.Appearance.PrimarySpecColor.IsValid, entry.DisplayName);
+                Assert.IsTrue(entry.Appearance.SecondarySpecColor.IsValid, entry.DisplayName);
+                Assert.IsTrue(entry.Appearance.TransmissionColor.IsValid, entry.DisplayName);
+                Assert.IsTrue(entry.Appearance.HairTieColor.IsValid, entry.DisplayName);
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "BabinskiPresetBridgeTest_" + Guid.NewGuid().ToString("N"));
+            GameObject go = new GameObject("PresetBridgeTestObj")
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+
+            try
+            {
+                PonytailSimulationRunner runner = go.AddComponent<PonytailSimulationRunner>();
+                BabinskiHairRenderer hairRenderer = go.AddComponent<BabinskiHairRenderer>();
+                ProceduralHairTieRenderer hairTie = go.AddComponent<ProceduralHairTieRenderer>();
+                ScalpBaseHairController baseHair = go.AddComponent<ScalpBaseHairController>();
+
+                StudioPresetBridge.ApplyHairAppearance(
+                    StudioPresetBridge.BuiltInHairPalettes[2].Appearance, // Blonde
+                    hairRenderer,
+                    hairTie);
+                runner.StiffnessScale = 1.75f;
+                runner.Wetness = 0.35f;
+                baseHair.EnableBaseHair = false;
+
+                StudioPreset captured = StudioPresetBridge.CaptureCurrentPreset(
+                    "BlondeTest",
+                    runner,
+                    strandExpand: null,
+                    hairRenderer,
+                    baseHair,
+                    hairTie);
+
+                Assert.IsTrue(
+                    StudioPresetBridge.SavePresetToDirectory(tempDir, "BlondeTest", captured, out string savedPath, out string saveMsg),
+                    saveMsg);
+                Assert.IsTrue(File.Exists(savedPath));
+
+                string[] names = StudioPresetBridge.ListPresetNames(tempDir);
+                Assert.AreEqual(1, names.Length);
+                Assert.AreEqual("BlondeTest", names[0]);
+
+                Assert.IsTrue(
+                    StudioPresetBridge.LoadPresetFromDirectory(tempDir, "BlondeTest", out StudioPreset loaded, out string loadMsg),
+                    loadMsg);
+                Assert.AreEqual("BlondeTest", loaded.PresetName);
+                Assert.AreEqual(1.75f, loaded.Physics.StiffnessScale, 1e-4f);
+                Assert.AreEqual(0.35f, loaded.Physics.Wetness, 1e-4f);
+                Assert.IsFalse(loaded.TiePlacement.EnableBaseHair);
+
+                // 別設定へ上書き後、ロード結果の適用で復元されること
+                StudioPresetBridge.ApplyPreset(StudioPreset.Default, runner, null, hairRenderer, baseHair, hairTie);
+                Assert.IsTrue(baseHair.EnableBaseHair);
+
+                StudioPresetBridge.ApplyPreset(loaded, runner, null, hairRenderer, baseHair, hairTie);
+                Assert.AreEqual(1.75f, runner.StiffnessScale, 1e-4f);
+                Assert.AreEqual(0.35f, runner.Wetness, 1e-4f);
+                Assert.IsFalse(baseHair.EnableBaseHair);
+                Assert.AreEqual(
+                    StudioPresetBridge.BuiltInHairPalettes[2].Appearance.BaseColor.R,
+                    hairRenderer.BaseColor.r,
+                    1e-3f);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+        }
+
+        [Test]
+        public void BabinskiStudioBuilder_ParseBuildArgs_ParsesDefaultsAndOverrides()
+        {
+            StandaloneBuildOptions defaults = BabinskiStudioBuilder.ParseBuildArgs(null);
+            Assert.AreEqual("Builds/Windows", defaults.OutputDirectory);
+            Assert.AreEqual("BabinskiStudio.exe", defaults.ExecutableName);
+            Assert.AreEqual(1280, defaults.WindowWidth);
+            Assert.AreEqual(720, defaults.WindowHeight);
+
+            StandaloneBuildOptions parsed = BabinskiStudioBuilder.ParseBuildArgs(new[]
+            {
+                "-babinskiBuildOutDir=Builds/Custom",
+                "-babinskiExeName", "MyPonytail",
+                "-babinskiScenePath=Assets/LocalAssets/Custom.unity",
+                "-babinskiWidth=1920",
+                "-babinskiHeight", "1080"
+            });
+            Assert.AreEqual("Builds/Custom", parsed.OutputDirectory);
+            Assert.AreEqual("MyPonytail.exe", parsed.ExecutableName);
+            Assert.AreEqual("Assets/LocalAssets/Custom.unity", parsed.SceneAssetPath);
+            Assert.AreEqual(1920, parsed.WindowWidth);
+            Assert.AreEqual(1080, parsed.WindowHeight);
+
+            StandaloneBuildOptions clamped = BabinskiStudioBuilder.ParseBuildArgs(new[]
+            {
+                "-babinskiWidth=100",
+                "-babinskiHeight=9999"
+            });
+            Assert.AreEqual(640, clamped.WindowWidth);
+            Assert.AreEqual(2160, clamped.WindowHeight);
+        }
+
+        [Test]
+        public void BabinskiStudioUrpSetup_RejectsInvalidAssetPath()
+        {
+            var badExt = BabinskiStudioUrpSetup.EnsureUrpPipelineConfigured("Assets/LocalAssets/Bad.prefab");
+            Assert.IsFalse(badExt.Success);
+
+            var outside = BabinskiStudioUrpSetup.EnsureUrpPipelineConfigured("Logs/Bad.asset");
+            Assert.IsFalse(outside.Success);
+        }
+    }
+}

@@ -1,4 +1,6 @@
+using System;
 using System.Text;
+using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Physics.Interaction;
 using Babinski.Unity.Harness;
@@ -105,9 +107,16 @@ namespace Babinski.Unity.UI
         [SerializeField] private ScalpBaseHairController _baseHairController;
         [SerializeField] private ProceduralHairTieRenderer _hairTieRenderer;
         [SerializeField] private Stage2InteractionController _stage2Controller;
+        [SerializeField] private DummyBodyMeshRenderer _dummyBodyRenderer;
 
         [SerializeField] private bool _showControls = true;
         [SerializeField] private bool _showKpiHud = true;
+
+        private string _presetNameInput = "Custom";
+        private string _presetStatusMessage = string.Empty;
+        private string[] _savedPresetNames = Array.Empty<string>();
+        private bool _presetListLoaded;
+        private int _selectedHairPaletteIndex = 0;
 
         private Rect _kpiRect = new Rect(12.0f, 12.0f, 315.0f, 272.0f);
         private Rect _controlRect = new Rect(0.0f, 12.0f, 348.0f, 740.0f);
@@ -182,7 +191,8 @@ namespace Babinski.Unity.UI
             BabinskiHairRenderer hairRenderer,
             ScalpBaseHairController baseHairController = null,
             ProceduralHairTieRenderer hairTieRenderer = null,
-            Stage2InteractionController stage2Controller = null)
+            Stage2InteractionController stage2Controller = null,
+            DummyBodyMeshRenderer dummyBodyRenderer = null)
         {
             _runner = runner;
             _visualizer = visualizer;
@@ -192,6 +202,7 @@ namespace Babinski.Unity.UI
             if (baseHairController != null) _baseHairController = baseHairController;
             if (hairTieRenderer != null) _hairTieRenderer = hairTieRenderer;
             if (stage2Controller != null) _stage2Controller = stage2Controller;
+            if (dummyBodyRenderer != null) _dummyBodyRenderer = dummyBodyRenderer;
         }
 
         /// <summary>
@@ -249,6 +260,11 @@ namespace Babinski.Unity.UI
             if (_stage2Controller == null)
             {
                 _stage2Controller = GetComponent<Stage2InteractionController>();
+            }
+
+            if (_dummyBodyRenderer == null)
+            {
+                _dummyBodyRenderer = GetComponent<DummyBodyMeshRenderer>();
             }
         }
 
@@ -656,6 +672,9 @@ namespace Babinski.Unity.UI
             DrawPhysicsSlidersSection(richLabel, isRepaint);
             GUILayout.Space(8.0f);
 
+            DrawAppearanceAndPresetsSection(richLabel);
+            GUILayout.Space(8.0f);
+
             DrawWindEnvironmentSection(richLabel, isRepaint);
             GUILayout.Space(8.0f);
 
@@ -1014,6 +1033,120 @@ namespace Babinski.Unity.UI
             }
         }
 
+        private void DrawAppearanceAndPresetsSection(GUIStyle richLabel)
+        {
+            GUILayout.Label("<b>2.5 Hair Color & Studio Presets</b>", richLabel);
+
+            if (_hairRenderer != null || _hairTieRenderer != null)
+            {
+                var palettes = StudioPresetBridge.BuiltInHairPalettes;
+                int cols = 3;
+                for (int rowStart = 0; rowStart < palettes.Length; rowStart += cols)
+                {
+                    GUILayout.BeginHorizontal();
+                    for (int c = 0; c < cols && (rowStart + c) < palettes.Length; c++)
+                    {
+                        int idx = rowStart + c;
+                        Color prev = GUI.color;
+                        if (idx == _selectedHairPaletteIndex)
+                        {
+                            GUI.color = SelectedPresetColor;
+                        }
+
+                        if (GUILayout.Button(palettes[idx].DisplayName))
+                        {
+                            _selectedHairPaletteIndex = idx;
+                            StudioPresetBridge.ApplyHairAppearance(palettes[idx].Appearance, _hairRenderer, _hairTieRenderer);
+                            _presetStatusMessage = $"Color: {palettes[idx].DisplayName}";
+                        }
+
+                        GUI.color = prev;
+                    }
+
+                    GUILayout.EndHorizontal();
+                }
+            }
+
+            GUILayout.Space(3.0f);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Preset: Default"))
+            {
+                StudioPreset def = StudioPreset.Default;
+                StudioPresetBridge.ApplyPreset(def, _runner, _strandExpand, _hairRenderer, _baseHairController, _hairTieRenderer);
+                _selectedHairPaletteIndex = 0;
+                _presetStatusMessage = "Applied: Default";
+            }
+
+            if (GUILayout.Button("Preset: HS2 Shoulder"))
+            {
+                StudioPreset tuned = StudioPreset.Hs2ShoulderTuned;
+                StudioPresetBridge.ApplyPreset(tuned, _runner, _strandExpand, _hairRenderer, _baseHairController, _hairTieRenderer);
+                _presetStatusMessage = "Applied: HS2 Shoulder";
+            }
+
+            GUILayout.EndHorizontal();
+
+            if (!_presetListLoaded)
+            {
+                _presetListLoaded = true;
+                _savedPresetNames = StudioPresetBridge.ListPresetNames(StudioPresetBridge.DefaultPresetDirectory);
+            }
+
+            GUILayout.BeginHorizontal();
+            _presetNameInput = GUILayout.TextField(_presetNameInput ?? "Custom", 48);
+            if (GUILayout.Button("Save JSON", GUILayout.Width(76.0f)))
+            {
+                StudioPreset current = StudioPresetBridge.CaptureCurrentPreset(
+                    _presetNameInput,
+                    _runner,
+                    _strandExpand,
+                    _hairRenderer,
+                    _baseHairController,
+                    _hairTieRenderer);
+                StudioPresetBridge.SavePresetToDirectory(
+                    StudioPresetBridge.DefaultPresetDirectory,
+                    _presetNameInput,
+                    current,
+                    out _,
+                    out _presetStatusMessage);
+                _savedPresetNames = StudioPresetBridge.ListPresetNames(StudioPresetBridge.DefaultPresetDirectory);
+            }
+
+            if (GUILayout.Button("Refresh", GUILayout.Width(58.0f)))
+            {
+                _savedPresetNames = StudioPresetBridge.ListPresetNames(StudioPresetBridge.DefaultPresetDirectory);
+                _presetStatusMessage = $"{_savedPresetNames.Length} preset(s)";
+            }
+
+            GUILayout.EndHorizontal();
+
+            if (_savedPresetNames != null && _savedPresetNames.Length > 0)
+            {
+                int displayCount = math.min(_savedPresetNames.Length, 4);
+                for (int i = 0; i < displayCount; i++)
+                {
+                    string presetName = _savedPresetNames[i];
+                    if (GUILayout.Button($"Load: {presetName}"))
+                    {
+                        if (StudioPresetBridge.LoadPresetFromDirectory(
+                                StudioPresetBridge.DefaultPresetDirectory,
+                                presetName,
+                                out StudioPreset loaded,
+                                out _presetStatusMessage))
+                        {
+                            StudioPresetBridge.ApplyPreset(loaded, _runner, _strandExpand, _hairRenderer, _baseHairController, _hairTieRenderer);
+                            _presetNameInput = loaded.PresetName;
+                        }
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(_presetStatusMessage))
+            {
+                GUILayout.Label(_presetStatusMessage);
+            }
+        }
+
         private void DrawWindEnvironmentSection(GUIStyle richLabel, bool isRepaint)
         {
             GUILayout.Label("<b>3. Environment (WindField)</b>", richLabel);
@@ -1170,6 +1303,11 @@ namespace Babinski.Unity.UI
             if (_hairTieRenderer != null)
             {
                 _hairTieRenderer.RenderEnabled = GUILayout.Toggle(_hairTieRenderer.RenderEnabled, "Procedural Hair Tie (Torus)");
+            }
+
+            if (_dummyBodyRenderer != null)
+            {
+                _dummyBodyRenderer.RenderEnabled = GUILayout.Toggle(_dummyBodyRenderer.RenderEnabled, "Dummy Mannequin Body");
             }
 
             if (_visualizer != null)
