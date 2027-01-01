@@ -199,16 +199,17 @@ namespace Babinski.Physics.Constraints
             ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
         }
 
-        internal static void ProjectDynamicSpheres(
+        internal static bool ProjectDynamicSpheres(
             ref PonytailStateBuffers buffers,
             in Stage2Input stage2Input,
             float prevTau,
             float currTau)
         {
+            bool anyMoved = false;
             int count = math.clamp(stage2Input.DynamicSphereCount, 0, Stage2Input.MaxDynamicSpheres);
             if (count <= 0)
             {
-                return;
+                return false;
             }
 
             const float degenerateSegLenSq = 1.0e-12f;
@@ -312,7 +313,8 @@ namespace Babinski.Physics.Constraints
                                 pushA = math.min(pushA, pen * maxSinglePinnedLeverRatio);
                             }
 
-                            buffers.Positions[idxA] = BodySdfCollision.ApplyCoulombFriction(
+                            float3 oldA = buffers.Positions[idxA];
+                            float3 newA = BodySdfCollision.ApplyCoulombFriction(
                                 (float3)(xA + normalD * pushA),
                                 buffers.PrevPositions[idxA],
                                 deltaSphere,
@@ -320,6 +322,11 @@ namespace Babinski.Physics.Constraints
                                 (float)pushA,
                                 muStatic,
                                 muDynamic);
+                            buffers.Positions[idxA] = newA;
+                            if (math.any(math.asuint(newA) != math.asuint(oldA)))
+                            {
+                                anyMoved = true;
+                            }
                         }
 
                         if (wB > 0.0 && b1 > 0.0)
@@ -330,7 +337,8 @@ namespace Babinski.Physics.Constraints
                                 pushB = math.min(pushB, pen * maxSinglePinnedLeverRatio);
                             }
 
-                            buffers.Positions[idxB] = BodySdfCollision.ApplyCoulombFriction(
+                            float3 oldB = buffers.Positions[idxB];
+                            float3 newB = BodySdfCollision.ApplyCoulombFriction(
                                 (float3)(xB + normalD * pushB),
                                 buffers.PrevPositions[idxB],
                                 deltaSphere,
@@ -338,6 +346,11 @@ namespace Babinski.Physics.Constraints
                                 (float)pushB,
                                 muStatic,
                                 muDynamic);
+                            buffers.Positions[idxB] = newB;
+                            if (math.any(math.asuint(newB) != math.asuint(oldB)))
+                            {
+                                anyMoved = true;
+                            }
                         }
                     }
 
@@ -366,8 +379,9 @@ namespace Babinski.Physics.Constraints
                             : CosseratMath.NormalizeVec3D(deltaSphereD, new double3(0.0, 1.0, 0.0));
 
                         double penetration = minDist - dist;
+                        float3 oldPos = buffers.Positions[nodeIdx];
                         float3 xPushed = (float3)(x + normalD * penetration);
-                        buffers.Positions[nodeIdx] = BodySdfCollision.ApplyCoulombFriction(
+                        float3 newPos = BodySdfCollision.ApplyCoulombFriction(
                             xPushed,
                             buffers.PrevPositions[nodeIdx],
                             deltaSphere,
@@ -375,9 +389,16 @@ namespace Babinski.Physics.Constraints
                             (float)penetration,
                             muStatic,
                             muDynamic);
+                        buffers.Positions[nodeIdx] = newPos;
+                        if (math.any(math.asuint(newPos) != math.asuint(oldPos)))
+                        {
+                            anyMoved = true;
+                        }
                     }
                 }
             }
+
+            return anyMoved;
         }
     }
 }

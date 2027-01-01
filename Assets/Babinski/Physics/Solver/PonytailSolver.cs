@@ -94,6 +94,26 @@ namespace Babinski.Physics.Solver
         /// <summary>直近のサブステップ終了時に実測された4制約の残存違反状態。</summary>
         public FinalConstraintViolations LastFinalViolations { get; private set; }
 
+        /// <summary>Step 4.5 共存保証ループ診断カウンタの有効化フラグ（既定 false、挙動変更ゼロ）。</summary>
+        public bool EnableStep45Diagnostics { get; set; }
+
+        /// <summary>累積された Step 4.5 診断カウンタ。</summary>
+        public Step45DiagnosticsNative Step45Diagnostics
+        {
+            get
+            {
+                EnsureNotDisposed();
+                return State.Step45DiagnosticsBuffer[0];
+            }
+        }
+
+        /// <summary>Step 4.5 診断カウンタをゼロクリアする。</summary>
+        public void ResetStep45Diagnostics()
+        {
+            EnsureNotDisposed();
+            State.ResetStep45Diagnostics();
+        }
+
         public bool IsDisposed { get; private set; }
 
         /// <summary>
@@ -272,6 +292,8 @@ namespace Babinski.Physics.Solver
             PonytailStateBuffers buffers = State.AsBuffers(tieFramePair.RodRootOffsets);
             HairProfile profile = Profile;
             SolverConfig config = Config;
+            bool collectDiag = EnableStep45Diagnostics;
+            Step45DiagnosticsNative step45Diag = collectDiag ? State.Step45DiagnosticsBuffer[0] : default;
 
             for (int k = 1; k <= substepCount; k++)
             {
@@ -298,12 +320,19 @@ namespace Babinski.Physics.Solver
                     currTau,
                     substepTimeOffset,
                     recordFinalViolations,
+                    collectDiag,
+                    ref step45Diag,
                     out FinalConstraintViolationsNative finalViolations);
 
                 if (recordFinalViolations)
                 {
                     LastFinalViolations = ConvertFromNative(finalViolations);
                 }
+            }
+
+            if (collectDiag)
+            {
+                State.Step45DiagnosticsBuffer[0] = step45Diag;
             }
         }
 
@@ -403,6 +432,11 @@ namespace Babinski.Physics.Solver
                 Step45SplitImpulseBeforePositions = State.Step45SplitImpulseBeforePositions,
                 StrictDistancePositionDeltas = State.StrictDistancePositionDeltas,
                 LastFinalViolationsBuffer = State.LastFinalViolationsBuffer,
+                EnableStep45Diagnostics = EnableStep45Diagnostics ? (byte)1 : (byte)0,
+                Step45DiagnosticsSeed = State.Step45DiagnosticsBuffer.IsCreated && State.Step45DiagnosticsBuffer.Length > 0
+                    ? State.Step45DiagnosticsBuffer[0]
+                    : default,
+                Step45DiagnosticsBuffer = State.Step45DiagnosticsBuffer,
 
                 Orientations = State.Orientations,
                 PrevOrientations = State.PrevOrientations,
@@ -425,6 +459,9 @@ namespace Babinski.Physics.Solver
                 SpatialHashNext = State.SpatialHashNext,
                 SpatialHashCellCoords = State.SpatialHashCellCoords,
                 SpatialHashContactCounts = State.SpatialHashContactCounts,
+
+                SdfSafeSphereNodes = State.SdfSafeSphereNodes,
+                SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints,
 
                 StretchScratchDirs = State.StretchScratchDirs,
                 StretchScratchDiag = State.StretchScratchDiag,
@@ -459,6 +496,8 @@ namespace Babinski.Physics.Solver
             float currTau,
             float substepTimeOffset,
             bool recordFinalViolations,
+            bool collectStep45Diagnostics,
+            ref Step45DiagnosticsNative step45Diag,
             out FinalConstraintViolationsNative finalViolations)
         {
             finalViolations = default;
@@ -501,6 +540,10 @@ namespace Babinski.Physics.Solver
             EvaluatedBodySdfRig evaluatedBodySdf = hasBodySdf
                 ? BodySdfEvaluator.Precompute(in bodySdfRigPair, prevTau, currTau)
                 : default;
+            if (hasBodySdf)
+            {
+                PonytailStateBuffers.InvalidateSdfSafeSpheres(ref buffers);
+            }
 
             // 掴みピン・ロッド間反発（接触多重度ヤコビ正規化）→ 弾性制約（Root-to-Tip Stretch-Shear →
             // O(N) 三重対角 Axial Stretch → 完全 3x3 ブロック対称 SPD Bend-Twist/Root）→ 動的インタラクション球 → ボディ SDF 衝突。
@@ -509,6 +552,7 @@ namespace Babinski.Physics.Solver
             int iterations = config.ConstraintIterations;
             float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
             float effectiveDampingBeta = (float)((double)config.ConstraintDampingBeta / math.sqrt(math.max((double)HairProfile.MinStiffnessScale, (double)profile.StiffnessScale)));
+            BodySdfProjectionResult lastStep4Sdf = default;
 
             for (int iter = 0; iter < iterations; iter++)
             {
@@ -535,7 +579,7 @@ namespace Babinski.Physics.Solver
                 // 動的インタラクション球で毛束を押した直後にボディ SDF を最終確定させることで、
                 // 肩・鎖骨越しに毛束を運ぶ操作でも素体への食い込みを構造的にゼロに保つ。
                 Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
-                BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config);
+                lastStep4Sdf = BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config, useSafeSpheres: true);
             }
 
             // Step 4.5: 最終状態共存保証ループ（非伸縮・ボディ SDF 非貫通・動的球非貫通・ロッド間反発）
@@ -543,6 +587,10 @@ namespace Babinski.Physics.Solver
             // 最終サブステップ終了時の LastFinalViolations 記録時のみ全要素最大値を MeasureFinalViolations で厳密計測する。
             bool hasDynamicSpheres = stage2Input.DynamicSphereCount > 0;
             bool hasRodRepulsion = buffers.RodCount >= 2 && buffers.MaxCollisionRadius > 0.0f;
+            bool bodySdfKnownNoViolation = hasBodySdf && iterations > 0 && !lastStep4Sdf.AnyMoved && !lastStep4Sdf.AnyPenetrationOrNonFinite;
+            bool spatialHashValid = false;
+            int repulsionHintA = -1;
+            int repulsionHintB = -1;
 
             FinalConstraintViolationFlags violationFlags = CheckFinalViolationsEarlyOut(
                 ref buffers,
@@ -552,12 +600,88 @@ namespace Babinski.Physics.Solver
                 hasBodySdf,
                 hasDynamicSpheres,
                 hasRodRepulsion,
-                currTau);
+                currTau,
+                ref bodySdfKnownNoViolation,
+                ref repulsionHintA,
+                ref repulsionHintB,
+                out bool repPopulatedHash,
+                collectStep45Diagnostics,
+                ref step45Diag);
+            if (repPopulatedHash)
+            {
+                spatialHashValid = true;
+            }
+
+            bool initialClean = violationFlags.AllSatisfied;
+            if (collectStep45Diagnostics)
+            {
+                step45Diag.TotalSubsteps++;
+                step45Diag.CheckEarlyOutCalls++;
+                if (hasRodRepulsion)
+                {
+                    step45Diag.CheckEarlyOutHasExcessiveOverlapCalls++;
+                }
+
+                if (initialClean)
+                {
+                    step45Diag.InitialCleanSubsteps++;
+                }
+                else
+                {
+                    int violationCount = 0;
+                    if (violationFlags.HasLengthViolation)
+                    {
+                        step45Diag.InitialLengthViolations++;
+                        violationCount++;
+                    }
+
+                    if (violationFlags.HasBodySdfViolation)
+                    {
+                        step45Diag.InitialBodySdfViolations++;
+                        violationCount++;
+                    }
+
+                    if (violationFlags.HasDynamicSphereViolation)
+                    {
+                        step45Diag.InitialDynamicSphereViolations++;
+                        violationCount++;
+                    }
+
+                    if (violationFlags.HasRepulsionViolation)
+                    {
+                        step45Diag.InitialRepulsionViolations++;
+                        violationCount++;
+                    }
+
+                    if (violationCount == 1)
+                    {
+                        if (violationFlags.HasLengthViolation)
+                        {
+                            step45Diag.InitialLengthOnlySubsteps++;
+                        }
+                        else if (violationFlags.HasRepulsionViolation)
+                        {
+                            step45Diag.InitialRepulsionOnlySubsteps++;
+                        }
+                        else if (violationFlags.HasBodySdfViolation)
+                        {
+                            step45Diag.InitialBodySdfOnlySubsteps++;
+                        }
+                    }
+                    else if (violationCount >= 2)
+                    {
+                        step45Diag.InitialMultiViolationSubsteps++;
+                    }
+                }
+            }
 
             bool stalledNoMovement = false;
+            int mainPassesExecuted = 0;
+            bool convergedInMain = false;
 
             for (int pass = 0; pass < MaxFinalCoexistencePasses && !violationFlags.AllSatisfied; pass++)
             {
+                mainPassesExecuted++;
                 bool anyMoved = false;
 
                 if (violationFlags.HasLengthViolation)
@@ -566,33 +690,142 @@ namespace Babinski.Physics.Solver
                     {
                         if (ExceedsRodLengthTolerance(ref buffers, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
                         {
-                            ApplyStrictDistancePolishTracked(
+                            bool rodMoved = ApplyStrictDistancePolishTracked(
                                 ref buffers,
                                 r,
                                 in evaluatedBodySdf,
                                 in config,
                                 out StrictDistanceProjectionResult rodResult);
                             anyMoved |= rodResult.AnyMoved;
+                            if (rodMoved || rodResult.AnyMoved)
+                            {
+                                spatialHashValid = false;
+                                bodySdfKnownNoViolation = false;
+                            }
+
+                            if (collectStep45Diagnostics)
+                            {
+                                step45Diag.StrictPolishRodCalls++;
+                                if (rodResult.AnyMoved)
+                                {
+                                    step45Diag.StrictPolishMovedCalls++;
+                                }
+                            }
                         }
                     }
                 }
 
                 if ((anyMoved || violationFlags.HasRepulsionViolation) && hasRodRepulsion)
                 {
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.RepulsionProjectCalls++;
+                        if (!violationFlags.HasRepulsionViolation && anyMoved)
+                        {
+                            step45Diag.RepulsionTriggeredByAnyMovedOnlyCalls++;
+                        }
+                    }
+
                     float repRelax = violationFlags.HasRepulsionViolation ? 0.25f : 0.10f;
-                    anyMoved |= ApplyRodRepulsionSplitImpulse(ref buffers, in profile, in config, dt, repRelax);
+                    bool repMoved = ApplyRodRepulsionSplitImpulse(
+                        ref buffers,
+                        in profile,
+                        in config,
+                        dt,
+                        repRelax,
+                        reuseSpatialHash: spatialHashValid,
+                        collectStep45Diagnostics,
+                        ref step45Diag);
+                    anyMoved |= repMoved;
+                    if (repMoved)
+                    {
+                        spatialHashValid = false;
+                        bodySdfKnownNoViolation = false;
+                    }
+                    else
+                    {
+                        spatialHashValid = true;
+                    }
                 }
 
                 if ((anyMoved || violationFlags.HasDynamicSphereViolation) && hasDynamicSpheres)
                 {
-                    Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
-                    anyMoved = true;
+                    bool anyMovedBefore = anyMoved;
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.DynamicSphereProjectCalls++;
+                        if (!violationFlags.HasDynamicSphereViolation && anyMoved)
+                        {
+                            step45Diag.DynamicSphereTriggeredByAnyMovedOnlyCalls++;
+                        }
+                    }
+
+                    bool dynMoved = Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
+
+                    if (collectStep45Diagnostics)
+                    {
+                        if (dynMoved)
+                        {
+                            step45Diag.DynamicSphereActuallyMovedCalls++;
+                        }
+                        else if (!anyMovedBefore)
+                        {
+                            step45Diag.DynamicSphereZeroMoveForcedAnyMovedCalls++;
+                        }
+                    }
+
+                    if (dynMoved)
+                    {
+                        anyMoved = true;
+                        spatialHashValid = false;
+                        bodySdfKnownNoViolation = false;
+                    }
                 }
 
                 if ((anyMoved || violationFlags.HasBodySdfViolation) && hasBodySdf)
                 {
-                    BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config);
-                    anyMoved = true;
+                    bool anyMovedBefore = anyMoved;
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.BodySdfProjectCalls++;
+                        if (!violationFlags.HasBodySdfViolation && anyMoved)
+                        {
+                            step45Diag.BodySdfTriggeredByAnyMovedOnlyCalls++;
+                        }
+                    }
+
+                    BodySdfProjectionResult sdfRes = BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config, useSafeSpheres: true);
+
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.BodySdfSafeSphereSkippedNodes += sdfRes.SafeSphereSkippedNodes;
+                        step45Diag.BodySdfSafeSphereSkippedMidpoints += sdfRes.SafeSphereSkippedMidpoints;
+                        if (sdfRes.AnyMoved)
+                        {
+                            step45Diag.BodySdfActuallyMovedCalls++;
+                        }
+                        else if (!anyMovedBefore)
+                        {
+                            step45Diag.BodySdfZeroMoveForcedAnyMovedCalls++;
+                        }
+                    }
+
+                    if (sdfRes.AnyMoved)
+                    {
+                        anyMoved = true;
+                        spatialHashValid = false;
+                        bodySdfKnownNoViolation = false;
+                    }
+                    else if (!sdfRes.AnyPenetrationOrNonFinite)
+                    {
+                        bodySdfKnownNoViolation = true;
+                    }
+                }
+
+                if (!anyMoved)
+                {
+                    stalledNoMovement = true;
+                    break;
                 }
 
                 violationFlags = CheckFinalViolationsEarlyOut(
@@ -603,24 +836,41 @@ namespace Babinski.Physics.Solver
                     hasBodySdf,
                     hasDynamicSpheres,
                     hasRodRepulsion,
-                    currTau);
+                    currTau,
+                    ref bodySdfKnownNoViolation,
+                    ref repulsionHintA,
+                    ref repulsionHintB,
+                    out repPopulatedHash,
+                    collectStep45Diagnostics,
+                    ref step45Diag);
+                if (repPopulatedHash)
+                {
+                    spatialHashValid = true;
+                }
+
+                if (collectStep45Diagnostics)
+                {
+                    step45Diag.CheckEarlyOutCalls++;
+                    if (hasRodRepulsion)
+                    {
+                        step45Diag.CheckEarlyOutHasExcessiveOverlapCalls++;
+                    }
+                }
 
                 if (violationFlags.AllSatisfied)
                 {
-                    break;
-                }
-
-                if (!anyMoved)
-                {
-                    stalledNoMovement = true;
+                    convergedInMain = true;
                     break;
                 }
             }
 
             // ループ上限後の最終ガード: すべての判定を実測残存違反（early-out 経路）で行い、最後の射影後に再検証する
             const int maxFinalGuardPasses = 2;
+            int guardPassesExecuted = 0;
+            bool guardStoppedNoMovement = false;
             for (int guardPass = 0; guardPass < maxFinalGuardPasses && !violationFlags.AllSatisfied && !stalledNoMovement; guardPass++)
             {
+                guardPassesExecuted++;
                 bool guardMoved = false;
 
                 if (violationFlags.HasLengthViolation)
@@ -629,13 +879,27 @@ namespace Babinski.Physics.Solver
                     {
                         if (ExceedsRodLengthTolerance(ref buffers, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
                         {
-                            ApplyStrictDistancePolishTracked(
+                            bool rodMoved = ApplyStrictDistancePolishTracked(
                                 ref buffers,
                                 r,
                                 in evaluatedBodySdf,
                                 in config,
                                 out StrictDistanceProjectionResult rodResult);
                             guardMoved |= rodResult.AnyMoved;
+                            if (rodMoved || rodResult.AnyMoved)
+                            {
+                                spatialHashValid = false;
+                                bodySdfKnownNoViolation = false;
+                            }
+
+                            if (collectStep45Diagnostics)
+                            {
+                                step45Diag.StrictPolishRodCalls++;
+                                if (rodResult.AnyMoved)
+                                {
+                                    step45Diag.StrictPolishMovedCalls++;
+                                }
+                            }
                         }
                     }
 
@@ -647,7 +911,26 @@ namespace Babinski.Physics.Solver
                         hasBodySdf,
                         hasDynamicSpheres,
                         hasRodRepulsion,
-                        currTau);
+                        currTau,
+                        ref bodySdfKnownNoViolation,
+                        ref repulsionHintA,
+                        ref repulsionHintB,
+                        out repPopulatedHash,
+                        collectStep45Diagnostics,
+                        ref step45Diag);
+                    if (repPopulatedHash)
+                    {
+                        spatialHashValid = true;
+                    }
+
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.CheckEarlyOutCalls++;
+                        if (hasRodRepulsion)
+                        {
+                            step45Diag.CheckEarlyOutHasExcessiveOverlapCalls++;
+                        }
+                    }
 
                     if (violationFlags.AllSatisfied)
                     {
@@ -658,47 +941,104 @@ namespace Babinski.Physics.Solver
                 bool postMoved = false;
                 if (violationFlags.HasRepulsionViolation && hasRodRepulsion)
                 {
-                    postMoved |= ApplyRodRepulsionSplitImpulse(ref buffers, in profile, in config, dt, 0.25f);
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.RepulsionProjectCalls++;
+                    }
+
+                    bool repMoved = ApplyRodRepulsionSplitImpulse(
+                        ref buffers,
+                        in profile,
+                        in config,
+                        dt,
+                        0.25f,
+                        reuseSpatialHash: spatialHashValid,
+                        collectStep45Diagnostics,
+                        ref step45Diag);
+                    postMoved |= repMoved;
+                    if (repMoved)
+                    {
+                        spatialHashValid = false;
+                        bodySdfKnownNoViolation = false;
+                    }
+                    else
+                    {
+                        spatialHashValid = true;
+                    }
                 }
 
                 if (violationFlags.HasDynamicSphereViolation && hasDynamicSpheres)
                 {
-                    Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
-                    postMoved = true;
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.DynamicSphereProjectCalls++;
+                    }
+
+                    bool dynMoved = Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
+                    if (dynMoved)
+                    {
+                        if (collectStep45Diagnostics)
+                        {
+                            step45Diag.DynamicSphereActuallyMovedCalls++;
+                        }
+
+                        postMoved = true;
+                        spatialHashValid = false;
+                        bodySdfKnownNoViolation = false;
+                    }
                 }
 
                 if (violationFlags.HasBodySdfViolation && hasBodySdf)
                 {
-                    BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config);
-                    postMoved = true;
+                    bool postMovedBefore = postMoved;
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.BodySdfProjectCalls++;
+                    }
+
+                    BodySdfProjectionResult sdfRes = BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config, useSafeSpheres: true);
+
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.BodySdfSafeSphereSkippedNodes += sdfRes.SafeSphereSkippedNodes;
+                        step45Diag.BodySdfSafeSphereSkippedMidpoints += sdfRes.SafeSphereSkippedMidpoints;
+                        if (sdfRes.AnyMoved)
+                        {
+                            step45Diag.BodySdfActuallyMovedCalls++;
+                        }
+                        else if (!postMovedBefore)
+                        {
+                            step45Diag.BodySdfGuardZeroMoveForcedPostMovedCalls++;
+                        }
+                    }
+
+                    if (sdfRes.AnyMoved)
+                    {
+                        postMoved = true;
+                        spatialHashValid = false;
+                        bodySdfKnownNoViolation = false;
+                    }
+                    else if (!sdfRes.AnyPenetrationOrNonFinite)
+                    {
+                        bodySdfKnownNoViolation = true;
+                    }
                 }
 
                 if (postMoved)
                 {
                     guardMoved = true;
-                    violationFlags = CheckFinalViolationsEarlyOut(
-                        ref buffers,
-                        in config,
-                        in evaluatedBodySdf,
-                        in stage2Input,
-                        hasBodySdf,
-                        hasDynamicSpheres,
-                        hasRodRepulsion,
-                        currTau);
+                    bool isLastGuardPass = guardPass == maxFinalGuardPasses - 1;
+                    bool checkLengthNow;
 
-                    if (violationFlags.HasLengthViolation)
+                    if (isLastGuardPass && !collectStep45Diagnostics)
                     {
-                        for (int r = 0; r < buffers.RodCount; r++)
+                        checkLengthNow = HasLengthViolationEarlyOut(ref buffers);
+                    }
+                    else
+                    {
+                        if (isLastGuardPass && collectStep45Diagnostics)
                         {
-                            if (ExceedsRodLengthTolerance(ref buffers, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
-                            {
-                                ApplyStrictDistancePolishTracked(
-                                    ref buffers,
-                                    r,
-                                    in evaluatedBodySdf,
-                                    in config,
-                                    out _);
-                            }
+                            step45Diag.DeadGuardCheckSkipped++;
                         }
 
                         violationFlags = CheckFinalViolationsEarlyOut(
@@ -709,18 +1049,180 @@ namespace Babinski.Physics.Solver
                             hasBodySdf,
                             hasDynamicSpheres,
                             hasRodRepulsion,
-                            currTau);
+                            currTau,
+                            ref bodySdfKnownNoViolation,
+                            ref repulsionHintA,
+                            ref repulsionHintB,
+                            out repPopulatedHash,
+                            collectStep45Diagnostics,
+                            ref step45Diag);
+                        if (repPopulatedHash)
+                        {
+                            spatialHashValid = true;
+                        }
+
+                        if (collectStep45Diagnostics)
+                        {
+                            step45Diag.CheckEarlyOutCalls++;
+                            if (hasRodRepulsion)
+                            {
+                                step45Diag.CheckEarlyOutHasExcessiveOverlapCalls++;
+                            }
+                        }
+
+                        checkLengthNow = violationFlags.HasLengthViolation;
+                    }
+
+                    if (checkLengthNow)
+                    {
+                        for (int r = 0; r < buffers.RodCount; r++)
+                        {
+                            if (ExceedsRodLengthTolerance(ref buffers, r, StrictPolishRodTriggerRelError, StrictPolishSegmentTriggerRelError))
+                            {
+                                bool postRodMoved = ApplyStrictDistancePolishTracked(
+                                    ref buffers,
+                                    r,
+                                    in evaluatedBodySdf,
+                                    in config,
+                                    out StrictDistanceProjectionResult postRodResult);
+                                if (postRodMoved || postRodResult.AnyMoved)
+                                {
+                                    spatialHashValid = false;
+                                    bodySdfKnownNoViolation = false;
+                                }
+
+                                if (collectStep45Diagnostics)
+                                {
+                                    step45Diag.StrictPolishRodCalls++;
+                                    if (postRodResult.AnyMoved)
+                                    {
+                                        step45Diag.StrictPolishMovedCalls++;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (isLastGuardPass)
+                        {
+                            if (collectStep45Diagnostics)
+                            {
+                                step45Diag.DeadGuardCheckSkipped++;
+                                violationFlags = CheckFinalViolationsEarlyOut(
+                                    ref buffers,
+                                    in config,
+                                    in evaluatedBodySdf,
+                                    in stage2Input,
+                                    hasBodySdf,
+                                    hasDynamicSpheres,
+                                    hasRodRepulsion,
+                                    currTau,
+                                    ref bodySdfKnownNoViolation,
+                                    ref repulsionHintA,
+                                    ref repulsionHintB,
+                                    out repPopulatedHash,
+                                    collectStep45Diagnostics,
+                                    ref step45Diag);
+                                if (repPopulatedHash)
+                                {
+                                    spatialHashValid = true;
+                                }
+
+                                step45Diag.CheckEarlyOutCalls++;
+                                if (hasRodRepulsion)
+                                {
+                                    step45Diag.CheckEarlyOutHasExcessiveOverlapCalls++;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            violationFlags = CheckFinalViolationsEarlyOut(
+                                ref buffers,
+                                in config,
+                                in evaluatedBodySdf,
+                                in stage2Input,
+                                hasBodySdf,
+                                hasDynamicSpheres,
+                                hasRodRepulsion,
+                                currTau,
+                                ref bodySdfKnownNoViolation,
+                                ref repulsionHintA,
+                                ref repulsionHintB,
+                                out repPopulatedHash,
+                                collectStep45Diagnostics,
+                                ref step45Diag);
+                            if (repPopulatedHash)
+                            {
+                                spatialHashValid = true;
+                            }
+
+                            if (collectStep45Diagnostics)
+                            {
+                                step45Diag.CheckEarlyOutCalls++;
+                                if (hasRodRepulsion)
+                                {
+                                    step45Diag.CheckEarlyOutHasExcessiveOverlapCalls++;
+                                }
+                            }
+                        }
                     }
                 }
 
-                if (violationFlags.AllSatisfied || !guardMoved)
+                if (violationFlags.AllSatisfied)
                 {
                     break;
+                }
+
+                if (!guardMoved)
+                {
+                    guardStoppedNoMovement = true;
+                    break;
+                }
+            }
+
+            if (collectStep45Diagnostics)
+            {
+                step45Diag.MainLoopPassesTotal += mainPassesExecuted;
+                step45Diag.RecordMainLoopPassCount(mainPassesExecuted);
+                step45Diag.GuardLoopPassesTotal += guardPassesExecuted;
+                if (guardPassesExecuted > 0)
+                {
+                    step45Diag.GuardLoopSubstepsEntered++;
+                }
+
+                if (initialClean)
+                {
+                    step45Diag.ExitInitialClean++;
+                }
+                else if (convergedInMain)
+                {
+                    step45Diag.ExitConvergedMain++;
+                }
+                else if (stalledNoMovement)
+                {
+                    step45Diag.ExitStalledNoMovement++;
+                }
+                else if (violationFlags.AllSatisfied)
+                {
+                    step45Diag.ExitConvergedGuard++;
+                }
+                else if (guardStoppedNoMovement)
+                {
+                    step45Diag.ExitGuardNoMovement++;
+                }
+                else
+                {
+                    step45Diag.ExitExhaustedUnresolved++;
                 }
             }
 
             if (recordFinalViolations)
             {
+                if (collectStep45Diagnostics)
+                {
+                    step45Diag.MeasureFullCalls++;
+                }
+
                 finalViolations = MeasureFinalViolations(
                     ref buffers,
                     in config,
@@ -837,14 +1339,67 @@ namespace Babinski.Physics.Solver
             bool hasBodySdf,
             bool hasDynamicSpheres,
             bool hasRodRepulsion,
-            float currTau)
+            float currTau,
+            ref bool bodySdfKnownNoViolation,
+            ref int repulsionHintA,
+            ref int repulsionHintB,
+            out bool repPopulatedHash,
+            bool collectStep45Diagnostics,
+            ref Step45DiagnosticsNative step45Diag)
         {
+            bool hasLength = HasLengthViolationEarlyOut(ref buffers);
+
+            bool hasSdf = false;
+            if (hasBodySdf)
+            {
+                if (bodySdfKnownNoViolation)
+                {
+                    if (collectStep45Diagnostics)
+                    {
+                        step45Diag.BodySdfEarlyOutSkippedByClean++;
+                    }
+                }
+                else
+                {
+                    hasSdf = HasBodySdfViolationEarlyOut(
+                        ref buffers,
+                        in config,
+                        in evaluatedBodySdf,
+                        collectStep45Diagnostics,
+                        ref step45Diag);
+                    if (!hasSdf)
+                    {
+                        bodySdfKnownNoViolation = true;
+                    }
+                }
+            }
+
+            bool hasDyn = hasDynamicSpheres && HasDynamicSphereViolationEarlyOut(ref buffers, in stage2Input, currTau);
+
+            bool hasRep = false;
+            repPopulatedHash = false;
+            if (hasRodRepulsion)
+            {
+                hasRep = RodRepulsionConstraints.HasExcessiveOverlap(
+                    ref buffers,
+                    FinalRepulsionMaxOverlapRatio,
+                    2,
+                    ref repulsionHintA,
+                    ref repulsionHintB,
+                    out bool usedHint,
+                    out repPopulatedHash);
+                if (usedHint && collectStep45Diagnostics)
+                {
+                    step45Diag.HasExcessiveOverlapHintHits++;
+                }
+            }
+
             return new FinalConstraintViolationFlags
             {
-                HasLengthViolation = HasLengthViolationEarlyOut(ref buffers),
-                HasBodySdfViolation = hasBodySdf && HasBodySdfViolationEarlyOut(ref buffers, in config, in evaluatedBodySdf),
-                HasDynamicSphereViolation = hasDynamicSpheres && HasDynamicSphereViolationEarlyOut(ref buffers, in stage2Input, currTau),
-                HasRepulsionViolation = hasRodRepulsion && RodRepulsionConstraints.HasExcessiveOverlap(ref buffers, FinalRepulsionMaxOverlapRatio, 2)
+                HasLengthViolation = hasLength,
+                HasBodySdfViolation = hasSdf,
+                HasDynamicSphereViolation = hasDyn,
+                HasRepulsionViolation = hasRep
             };
         }
 
@@ -893,10 +1448,14 @@ namespace Babinski.Physics.Solver
         private static bool HasBodySdfViolationEarlyOut(
             ref PonytailStateBuffers buffers,
             in SolverConfig config,
-            in EvaluatedBodySdfRig evaluatedBodySdf)
+            in EvaluatedBodySdfRig evaluatedBodySdf,
+            bool collectStep45Diagnostics,
+            ref Step45DiagnosticsNative step45Diag)
         {
             double clearanceD = math.max(0.0, (double)config.BodySurfaceClearanceMeters);
             bool checkMidpoints = config.EnableSegmentMidpointSdfProjection;
+            bool hasSafeNodes = buffers.SdfSafeSphereNodes.IsCreated && buffers.SdfSafeSphereNodes.Length >= buffers.TotalNodeCount;
+            bool hasSafeMids = checkMidpoints && buffers.SdfSafeSphereMidpoints.IsCreated && buffers.SdfSafeSphereMidpoints.Length >= buffers.TotalSegmentCount;
 
             for (int r = 0; r < buffers.RodCount; r++)
             {
@@ -908,8 +1467,28 @@ namespace Babinski.Physics.Solver
                         continue;
                     }
 
+                    float3 x = buffers.Positions[nodeIdx];
+                    if (hasSafeNodes)
+                    {
+                        float4 sphere = buffers.SdfSafeSphereNodes[nodeIdx];
+                        if (sphere.w > 0.0f)
+                        {
+                            double distSq = math.lengthsq((double3)x - (double3)sphere.xyz);
+                            double rSafe = sphere.w;
+                            if (distSq < rSafe * rSafe)
+                            {
+                                if (collectStep45Diagnostics)
+                                {
+                                    step45Diag.EarlyOutSafeSphereSkippedNodes++;
+                                }
+
+                                continue;
+                            }
+                        }
+                    }
+
                     float contactMargin = (float)((double)buffers.CollisionRadii[nodeIdx] + clearanceD);
-                    float d = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, buffers.Positions[nodeIdx]);
+                    float d = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, x);
                     if (!math.isfinite(d))
                     {
                         return true;
@@ -934,6 +1513,26 @@ namespace Babinski.Physics.Solver
                         }
 
                         float3 mid = (float3)(0.5 * ((double3)buffers.Positions[idxA] + (double3)buffers.Positions[idxB]));
+                        if (hasSafeMids)
+                        {
+                            int segIdx = buffers.GetSegmentIndex(r, i);
+                            float4 sphere = buffers.SdfSafeSphereMidpoints[segIdx];
+                            if (sphere.w > 0.0f)
+                            {
+                                double distSq = math.lengthsq((double3)mid - (double3)sphere.xyz);
+                                double rSafe = sphere.w;
+                                if (distSq < rSafe * rSafe)
+                                {
+                                    if (collectStep45Diagnostics)
+                                    {
+                                        step45Diag.EarlyOutSafeSphereSkippedMidpoints++;
+                                    }
+
+                                    continue;
+                                }
+                            }
+                        }
+
                         float midMargin = (float)(0.5 * ((double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB]) + clearanceD);
                         float dMid = BodySdfEvaluator.EvaluateDistance(in evaluatedBodySdf, mid);
                         if (!math.isfinite(dMid))
@@ -1297,22 +1896,57 @@ namespace Babinski.Physics.Solver
             return moved;
         }
 
-        private static bool ApplyRodRepulsionSplitImpulse(
-            ref PonytailStateBuffers buffers,
-            in HairProfile profile,
-            in SolverConfig config,
-            float dt,
-            float relaxation)
+        private static void SnapshotPositionsToScratch(ref PonytailStateBuffers buffers)
         {
             int nodeCount = buffers.TotalNodeCount;
             for (int i = 0; i < nodeCount; i++)
             {
                 buffers.Step45SplitImpulseBeforePositions[i] = buffers.Positions[i];
             }
+        }
 
-            bool moved = RodRepulsionConstraints.Project(ref buffers, in profile, in config, dt, relaxation);
+        private static bool HasAnyPositionChangedFromScratch(ref PonytailStateBuffers buffers)
+        {
+            int nodeCount = buffers.TotalNodeCount;
+            for (int i = 0; i < nodeCount; i++)
+            {
+                if (math.any(math.asuint(buffers.Positions[i]) != math.asuint(buffers.Step45SplitImpulseBeforePositions[i])))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ApplyRodRepulsionSplitImpulse(
+            ref PonytailStateBuffers buffers,
+            in HairProfile profile,
+            in SolverConfig config,
+            float dt,
+            float relaxation,
+            bool reuseSpatialHash,
+            bool collectStep45Diagnostics,
+            ref Step45DiagnosticsNative step45Diag)
+        {
+            if (collectStep45Diagnostics && reuseSpatialHash)
+            {
+                step45Diag.RepulsionSpatialHashReused++;
+            }
+
+            int nodeCount = buffers.TotalNodeCount;
+            for (int i = 0; i < nodeCount; i++)
+            {
+                buffers.Step45SplitImpulseBeforePositions[i] = buffers.Positions[i];
+            }
+
+            bool moved = RodRepulsionConstraints.Project(ref buffers, in profile, in config, dt, relaxation, reuseSpatialHash);
             if (moved)
             {
+                bool movedLt2 = false;
+                bool movedGe2 = false;
+                int nodesPerRod = buffers.NodesPerRod;
+
                 for (int i = 0; i < nodeCount; i++)
                 {
                     if (buffers.InvMasses[i] <= 0.0f)
@@ -1324,6 +1958,31 @@ namespace Babinski.Physics.Solver
                     if (math.all(math.isfinite(delta)) && math.lengthsq(delta) > 0.0f)
                     {
                         buffers.PrevPositions[i] += delta;
+                        if (collectStep45Diagnostics)
+                        {
+                            int localNode = i - (i / nodesPerRod) * nodesPerRod;
+                            if (localNode < 2)
+                            {
+                                movedLt2 = true;
+                            }
+                            else
+                            {
+                                movedGe2 = true;
+                            }
+                        }
+                    }
+                }
+
+                if (collectStep45Diagnostics)
+                {
+                    step45Diag.RepulsionMovedCalls++;
+                    if (movedLt2 && !movedGe2)
+                    {
+                        step45Diag.RepulsionMovedOnlyRootAdjacentCalls++;
+                    }
+                    else if (!movedLt2 && !movedGe2)
+                    {
+                        step45Diag.RepulsionMovedZeroDeltaCalls++;
                     }
                 }
             }

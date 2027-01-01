@@ -73,6 +73,12 @@ namespace Babinski.Physics.Solver
         public NativeArray<float3> Step45SplitImpulseBeforePositions;
         public NativeArray<float3> StrictDistancePositionDeltas;
         [WriteOnly] public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
+        public byte EnableStep45Diagnostics;
+        // 診断カウンタの累積シード。バッファ本体は書き込み専用とし、Job は読み戻さない。
+        // 累積の継続は呼び出し側（PonytailSolver.CreateSubstepBurstJob）が現在の累積値を
+        // この値型フィールドへ渡すことで担保する（PonytailState の「累積バッファ」契約と整合）。
+        public Step45DiagnosticsNative Step45DiagnosticsSeed;
+        [WriteOnly] public NativeArray<Step45DiagnosticsNative> Step45DiagnosticsBuffer;
 
         // セグメント SoA バッファ
         public NativeArray<quaternion> Orientations;
@@ -98,6 +104,10 @@ namespace Babinski.Physics.Solver
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
+
+        // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
+        public NativeArray<float4> SdfSafeSphereNodes;
+        public NativeArray<float4> SdfSafeSphereMidpoints;
 
         // 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック Thomas 法）用スクラッチバッファ
         public NativeArray<float3> StretchScratchDirs;
@@ -160,6 +170,9 @@ namespace Babinski.Physics.Solver
                 SpatialHashCellCoords = SpatialHashCellCoords,
                 SpatialHashContactCounts = SpatialHashContactCounts,
 
+                SdfSafeSphereNodes = SdfSafeSphereNodes,
+                SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,
+
                 StretchScratchDirs = StretchScratchDirs,
                 StretchScratchDiag = StretchScratchDiag,
                 StretchScratchUpper = StretchScratchUpper,
@@ -204,6 +217,9 @@ namespace Babinski.Physics.Solver
                 CurrRotation = TieCurrRotation
             };
 
+            bool collectDiag = EnableStep45Diagnostics != 0 && Step45DiagnosticsBuffer.IsCreated && Step45DiagnosticsBuffer.Length > 0;
+            Step45DiagnosticsNative step45Diag = Step45DiagnosticsSeed;
+
             for (int k = 1; k <= SubstepCount; k++)
             {
                 float prevTau = (float)(k - 1) / SubstepCount;
@@ -227,12 +243,19 @@ namespace Babinski.Physics.Solver
                     currTau,
                     substepTimeOffset,
                     recordFinalViolations,
+                    collectDiag,
+                    ref step45Diag,
                     out FinalConstraintViolationsNative finalViolations);
 
                 if (recordFinalViolations)
                 {
                     LastFinalViolationsBuffer[0] = finalViolations;
                 }
+            }
+
+            if (collectDiag)
+            {
+                Step45DiagnosticsBuffer[0] = step45Diag;
             }
         }
     }
