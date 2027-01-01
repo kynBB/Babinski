@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using Babinski.Physics.Character;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Babinski.Unity.Editor;
@@ -8,6 +10,7 @@ using Babinski.Unity.Rendering;
 using Babinski.Unity.UI;
 using Babinski.Unity.Visualization;
 using NUnit.Framework;
+using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -186,6 +189,99 @@ namespace Babinski.Unity.Tests
 
             var outside = BabinskiStudioUrpSetup.EnsureUrpPipelineConfigured("Logs/Bad.asset");
             Assert.IsFalse(outside.Success);
+        }
+
+        [Test]
+        public void BabinskiHairRenderer_ToShaderColor_ConvertsSrgbToLinearOnlyInLinearColorSpace()
+        {
+            Color srgb = new Color(0.24f, 0.13f, 0.075f, 0.85f);
+
+            Color linearResult = BabinskiHairRenderer.ToShaderColor(srgb, ColorSpace.Linear);
+            Color expectedLinear = srgb.linear;
+            Assert.AreEqual(expectedLinear.r, linearResult.r, 1e-6f);
+            Assert.AreEqual(expectedLinear.g, linearResult.g, 1e-6f);
+            Assert.AreEqual(expectedLinear.b, linearResult.b, 1e-6f);
+            Assert.AreEqual(expectedLinear.a, linearResult.a, 1e-6f);
+
+            Color gammaResult = BabinskiHairRenderer.ToShaderColor(srgb, ColorSpace.Gamma);
+            Assert.AreEqual(srgb.r, gammaResult.r, 1e-6f);
+            Assert.AreEqual(srgb.g, gammaResult.g, 1e-6f);
+            Assert.AreEqual(srgb.b, gammaResult.b, 1e-6f);
+            Assert.AreEqual(srgb.a, gammaResult.a, 1e-6f);
+        }
+
+        [Test]
+        public void StrandSeedGenerator_GenerateScalpBaseSeeds_UsesMultipleNearestNeighborsAndHandlesSmallCounts()
+        {
+            BodySdfFitProfile fit = BodySdfFitProfile.DefaultHs2;
+            const int baseGuideStartId = 16;
+
+            int[] curveCounts = { 1, 2, 3, 96 };
+            for (int cIdx = 0; cIdx < curveCounts.Length; cIdx++)
+            {
+                int curveCount = curveCounts[cIdx];
+                ScalpSamplePoint[] samples;
+                if (curveCount < 8)
+                {
+                    samples = new ScalpSamplePoint[curveCount];
+                    for (int i = 0; i < curveCount; i++)
+                    {
+                        samples[i] = new ScalpSamplePoint
+                        {
+                            LocalPosition = new float3(i * 0.02f, 0.1f, 0.0f),
+                            LocalNormal = new float3(0.0f, 1.0f, 0.0f),
+                            Region = ScalpRegion.Crown
+                        };
+                    }
+                }
+                else
+                {
+                    samples = ScalpMeshSampler.GenerateSyntheticHeadCapSamples(
+                        fit.HeadLocalCenter,
+                        fit.HeadRadii,
+                        targetSampleCount: curveCount);
+                }
+
+                Assert.AreEqual(curveCount, samples.Length);
+                int strandCount = curveCount == 96 ? 3600 : curveCount * 8;
+                using NativeArray<StrandSeedGpu> seeds = new NativeArray<StrandSeedGpu>(strandCount, Allocator.Temp);
+                StrandSeedGenerator.GenerateScalpBaseSeeds(seeds, 0, strandCount, baseGuideStartId, samples);
+
+                HashSet<uint> neighborsOfZero = new HashSet<uint>();
+                for (int s = 0; s < strandCount; s++)
+                {
+                    StrandSeedGpu seed = seeds[s];
+                    Assert.AreEqual(StrandSeedGpu.RegionScalpBase, seed.RegionFlag);
+                    Assert.GreaterOrEqual(seed.PrimaryGuideId, (uint)baseGuideStartId);
+                    Assert.Less(seed.PrimaryGuideId, (uint)(baseGuideStartId + curveCount));
+                    Assert.GreaterOrEqual(seed.SecondaryGuideId, (uint)baseGuideStartId);
+                    Assert.Less(seed.SecondaryGuideId, (uint)(baseGuideStartId + curveCount));
+
+                    if (curveCount == 1)
+                    {
+                        Assert.AreEqual(seed.PrimaryGuideId, seed.SecondaryGuideId);
+                        Assert.AreEqual(0.0f, seed.GuideBlend, 1e-6f);
+                    }
+                    else
+                    {
+                        Assert.AreNotEqual(seed.PrimaryGuideId, seed.SecondaryGuideId);
+                    }
+
+                    if (seed.PrimaryGuideId == (uint)baseGuideStartId)
+                    {
+                        neighborsOfZero.Add(seed.SecondaryGuideId);
+                    }
+                }
+
+                if (curveCount == 96)
+                {
+                    Assert.GreaterOrEqual(neighborsOfZero.Count, 4, "Primary guide 0 should blend with at least 4 distinct nearest neighbors.");
+                }
+                else if (curveCount > 1)
+                {
+                    Assert.AreEqual(curveCount - 1, neighborsOfZero.Count);
+                }
+            }
         }
     }
 }

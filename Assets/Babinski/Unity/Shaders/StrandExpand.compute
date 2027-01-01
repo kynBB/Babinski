@@ -188,6 +188,7 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
     float4 baseRot = rotA;
 
     // 乾燥時は隣接ガイドと滑らかにブレンド、湿り気が上がると主ガイド束へ強く集束
+    float scalpChordLift = 0.0;
     float effGuideBlend = seed.guideBlend * (isScalpBase ? (1.0 - wetness * 0.45) : (1.0 - wetness * 0.85));
     if (seed.secondaryGuideId != seed.primaryGuideId && effGuideBlend > 1e-4)
     {
@@ -196,9 +197,32 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         float4 rotB;
         SampleGuideRod(seed.secondaryGuideId, uGuide, posB, radB, rotB);
 
-        basePos = lerp(posA, posB, effGuideBlend);
-        baseRadius = lerp(radA, radB, effGuideBlend);
-        baseRot = QuatSlerpShortest(rotA, rotB, effGuideBlend);
+        if (!isScalpBase)
+        {
+            // 急旋回時などに隣接ガイド同士が大きく離隔・逆向き化した際、空間をまたぐ扇状シート化を防ぐ
+            float guideDist = distance(posA, posB);
+            float pairSpan = max(radA + radB, 0.012);
+            float distGate = 1.0 - smoothstep(pairSpan * 1.35, pairSpan * 2.65, guideDist);
+
+            float3 tanA = QuatRotate(rotA, float3(0.0, 0.0, 1.0));
+            float3 tanB = QuatRotate(rotB, float3(0.0, 0.0, 1.0));
+            float dirGate = smoothstep(0.35, 0.85, dot(tanA, tanB));
+
+            effGuideBlend *= distGate * dirGate;
+        }
+        else
+        {
+            // 頭皮補間弦が頭楕円球の内側へ沈み込むのを防ぐ外向きサグ補正
+            float scalpChordDist = distance(posA, posB);
+            scalpChordLift = min(5.2 * scalpChordDist * scalpChordDist * effGuideBlend * (1.0 - effGuideBlend), 0.006);
+        }
+
+        if (effGuideBlend > 1e-4)
+        {
+            basePos = lerp(posA, posB, effGuideBlend);
+            baseRadius = lerp(radA, radB, effGuideBlend);
+            baseRot = QuatSlerpShortest(rotA, rotB, effGuideBlend);
+        }
     }
 
     float2 localOffset2D;
@@ -213,20 +237,22 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         float scalpClump = exp(-_ClumpStrength * (1.0 + 1.5 * wetness) * seed.clumpWeight * 0.25 * scalpMidArc);
         float radialScale = baseRadius * tieConverge * scalpClump;
 
-        // 頭皮法線方向（+Y）への浮きを抑え、頭表接線方向（+X）へ広げて頭皮の透けを防ぐ
-        localOffset2D = float2(seed.rootLocalOffset.x * radialScale * 1.15, seed.rootLocalOffset.y * radialScale * 0.35);
+        // 頭皮法線方向（+Y）は常に外向き層＋弦サグ補正とし、頭蓋内へのめり込みを防ぎつつ接線方向（+X）へ広く覆う
+        float rootSpread = lerp(1.55, 1.20, smoothstep(0.0, 0.35, u));
+        float outwardLayer = saturate(seed.rootLocalOffset.y * 0.5 + 0.5) * radialScale * 0.18 + scalpChordLift;
+        localOffset2D = float2(seed.rootLocalOffset.x * radialScale * rootSpread, outwardLayer);
 
         float phase = u * (_WaveFrequency * 0.75) * TWO_PI + seed.frizzPhase;
         float scalpWaveAmp = _WaveAmplitude * 0.38 * seed.frizzAmp * scalpMidArc * (1.0 - 0.50 * wetness);
-        waveLocal = float2(sin(phase), cos(phase * 0.87 + 1.13) * 0.35) * scalpWaveAmp;
-        widthTaper = lerp(0.96, 0.82, u);
+        waveLocal = float2(sin(phase), abs(cos(phase * 0.87 + 1.13)) * 0.20) * scalpWaveAmp;
+        widthTaper = lerp(1.38, 0.90, smoothstep(0.0, 0.35, u));
     }
     else
     {
         // 2. ポニーテール本体: 主束クランピング（湿り気スライダー連動の指数引き寄せ）＋ほつれ毛（Flyaway）浮き
-        float rootToMid = smoothstep(0.0, 0.18, u);
-        float midToTip = lerp(1.0, 0.62, smoothstep(0.60, 1.0, u));
-        float lengthEnvelope = lerp(0.50, 1.0, rootToMid) * midToTip;
+        float rootToMid = smoothstep(0.0, 0.16, u);
+        float midToTip = lerp(1.0, 0.26, smoothstep(0.45, 1.0, u));
+        float lengthEnvelope = lerp(0.48, 1.0, rootToMid) * midToTip;
 
         float wetCohesion = 1.0 + 2.5 * wetness;
         float clumpCoeff = _ClumpStrength * wetCohesion * seed.clumpWeight;

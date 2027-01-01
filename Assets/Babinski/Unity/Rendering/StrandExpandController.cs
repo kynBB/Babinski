@@ -96,9 +96,9 @@ namespace Babinski.Unity.Rendering
 
         [Header("Procedural Hair Texture (SI Units)")]
         [Range(0.5f, 2.5f)]
-        [SerializeField] private float _bundleRadiusScale = 1.15f;
+        [SerializeField] private float _bundleRadiusScale = 1.05f;
         [Range(0.0f, 3.0f)]
-        [SerializeField] private float _clumpStrength = 0.65f;
+        [SerializeField] private float _clumpStrength = 0.95f;
         [Range(0.0f, 0.015f)]
         [SerializeField] private float _waveAmplitudeMeters = 0.0032f;
         [Range(0.5f, 6.0f)]
@@ -112,9 +112,9 @@ namespace Babinski.Unity.Rendering
 
         [Header("Ribbon Width (SI Units)")]
         [Range(0.0004f, 0.0040f)]
-        [SerializeField] private float _baseRibbonWidthMeters = 0.0014f;
+        [SerializeField] private float _baseRibbonWidthMeters = 0.0018f;
         [Range(0.05f, 0.80f)]
-        [SerializeField] private float _tipWidthRatio = 0.22f;
+        [SerializeField] private float _tipWidthRatio = 0.34f;
 
         [Header("Wetness Sync")]
         [SerializeField] private bool _syncWetnessFromRunner = true;

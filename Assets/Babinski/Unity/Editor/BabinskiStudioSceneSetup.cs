@@ -232,7 +232,7 @@ namespace Babinski.Unity.Editor
             keyLight.intensity = 1.35f;
             keyLight.color = new Color(1.0f, 0.97f, 0.93f, 1.0f);
             keyLight.shadows = LightShadows.Soft;
-            keyLightGo.transform.rotation = Quaternion.Euler(36.0f, -35.0f, 0.0f);
+            keyLightGo.transform.rotation = Quaternion.Euler(38.0f, 125.0f, 0.0f);
 
             // 3. Back / Rim Directional Light（Marschner TT 逆光透過確認用）
             GameObject rimLightGo = new GameObject("Rim Directional Light");
@@ -241,7 +241,7 @@ namespace Babinski.Unity.Editor
             rimLight.intensity = 0.85f;
             rimLight.color = new Color(0.92f, 0.95f, 1.0f, 1.0f);
             rimLight.shadows = LightShadows.None;
-            rimLightGo.transform.rotation = Quaternion.Euler(22.0f, 150.0f, 0.0f);
+            rimLightGo.transform.rotation = Quaternion.Euler(24.0f, -55.0f, 0.0f);
 
             // 3.5 スタジオ環境光（暗髪とマット素体に立体的な陰影を作る Trilight 設定）
             RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;

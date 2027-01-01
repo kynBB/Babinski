@@ -32,15 +32,15 @@ namespace Babinski.Unity.Rendering
         [Header("Base Hair Settings (SI Units)")]
         [SerializeField] private bool _enableBaseHair = true;
         [Range(16, 128)]
-        [SerializeField] private int _fallbackScalpSampleCount = 48;
+        [SerializeField] private int _fallbackScalpSampleCount = 96;
         [Range(500, 4000)]
-        [SerializeField] private int _baseHairStrandCount = 2400;
+        [SerializeField] private int _baseHairStrandCount = 3600;
         [Range(0.001f, 0.015f)]
         [SerializeField] private float _surfaceLoftMeters = 0.0040f;
         [Range(0.0f, 0.012f)]
         [SerializeField] private float _crownLoftBoostMeters = 0.0035f;
         [Range(0.004f, 0.025f)]
-        [SerializeField] private float _scalpPatchRadiusMeters = 0.0115f;
+        [SerializeField] private float _scalpPatchRadiusMeters = 0.0175f;
 
         private ScalpSamplePoint[] _activeScalpSamples = Array.Empty<ScalpSamplePoint>();
         private BaseHairGuideNode[] _cachedLocalGuideNodes = Array.Empty<BaseHairGuideNode>();

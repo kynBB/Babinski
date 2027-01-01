@@ -180,6 +180,11 @@ namespace Babinski.Unity.Rendering
             set => _transmissionColor = value;
         }
 
+        internal static Color ToShaderColor(Color srgbColor, ColorSpace activeColorSpace)
+        {
+            return activeColorSpace == ColorSpace.Linear ? srgbColor.linear : srgbColor;
+        }
+
         public void SetSilhouetteBlackShader(Shader shader)
         {
             if (_silhouetteBlackShader == shader)
@@ -366,11 +371,12 @@ namespace Babinski.Unity.Rendering
 
             if (_hairMaterialOverride == null)
             {
-                _propertyBlock.SetColor(BaseColorId, _baseColor);
-                _propertyBlock.SetColor(TipColorId, _tipColor);
-                _propertyBlock.SetColor(PrimarySpecColorId, _primarySpecColor);
-                _propertyBlock.SetColor(SecondarySpecColorId, _secondarySpecColor);
-                _propertyBlock.SetColor(TransmissionColorId, _transmissionColor);
+                ColorSpace activeColorSpace = QualitySettings.activeColorSpace;
+                _propertyBlock.SetColor(BaseColorId, ToShaderColor(_baseColor, activeColorSpace));
+                _propertyBlock.SetColor(TipColorId, ToShaderColor(_tipColor, activeColorSpace));
+                _propertyBlock.SetColor(PrimarySpecColorId, ToShaderColor(_primarySpecColor, activeColorSpace));
+                _propertyBlock.SetColor(SecondarySpecColorId, ToShaderColor(_secondarySpecColor, activeColorSpace));
+                _propertyBlock.SetColor(TransmissionColorId, ToShaderColor(_transmissionColor, activeColorSpace));
                 _propertyBlock.SetFloat(MinPixelWidthId, _minPixelWidth);
                 _propertyBlock.SetFloat(OpacityId, _opacity);
             }
