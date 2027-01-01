@@ -139,17 +139,16 @@ namespace Babinski.Physics.Collision
             float currTau)
         {
             PonytailStateBuffers buffers = state.AsBuffers();
-            Project(ref buffers, in rigPair, in config, prevTau, currTau);
+            EvaluatedBodySdfRig evaluatedRig = BodySdfEvaluator.Precompute(in rigPair, prevTau, currTau);
+            Project(ref buffers, in evaluatedRig, in config);
         }
 
         internal static void Project(
             ref PonytailStateBuffers buffers,
-            in BodySdfRigPair rigPair,
-            in SolverConfig config,
-            float prevTau,
-            float currTau)
+            in EvaluatedBodySdfRig evaluatedRig,
+            in SolverConfig config)
         {
-            if (rigPair.PrimitiveCount <= 0)
+            if (evaluatedRig.PrimitiveCount <= 0)
             {
                 ReleaseAllBodyContacts(ref buffers);
                 return;
@@ -159,7 +158,7 @@ namespace Babinski.Physics.Collision
             float muDynamic = config.BodyDynamicFriction;
             float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
             bool projectMidpoints = config.EnableSegmentMidpointSdfProjection;
-            float smoothMinK = math.max(0.0f, rigPair.SmoothMinK);
+            float smoothMinK = evaluatedRig.SmoothMinK;
 
             // この Project パスでの接触消滅判定のため、既存アクティブスロットの ActiveInCurrentPass を 0 にリセット（O(アクティブ接触数)）
             for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
@@ -201,7 +200,7 @@ namespace Babinski.Physics.Collision
                         float3 mid = (float3)(0.5 * ((double3)xA + (double3)xB));
                         float midMargin = (float)(0.5 * ((double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB]) + (double)clearance);
 
-                        float dMid = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, mid);
+                        float dMid = BodySdfEvaluator.EvaluateDistance(in evaluatedRig, mid);
                         if (!math.isfinite(dMid))
                         {
                             continue;
@@ -210,7 +209,7 @@ namespace Babinski.Physics.Collision
                         float midPenEst = midMargin - dMid;
                         if (midPenEst > 0.0f)
                         {
-                            SdfSample midSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, mid);
+                            SdfSample midSample = BodySdfEvaluator.Evaluate(in evaluatedRig, mid);
                             float midPen = midMargin - midSample.Distance;
                             if (midPen <= 0.0f || !math.isfinite(midPen))
                             {
@@ -268,12 +267,9 @@ namespace Babinski.Physics.Collision
                                     idxA,
                                     BodyContactKind.Midpoint,
                                     i,
-                                    rigPair,
-                                    prevTau,
-                                    currTau,
+                                    in evaluatedRig,
                                     mid,
                                     midMargin,
-                                    smoothMinK,
                                     muStatic,
                                     muDynamic);
                             }
@@ -285,12 +281,9 @@ namespace Babinski.Physics.Collision
                                     idxB,
                                     BodyContactKind.Midpoint,
                                     i,
-                                    rigPair,
-                                    prevTau,
-                                    currTau,
+                                    in evaluatedRig,
                                     mid,
                                     midMargin,
-                                    smoothMinK,
                                     muStatic,
                                     muDynamic);
                             }
@@ -310,13 +303,13 @@ namespace Babinski.Physics.Collision
                     float3 x = buffers.Positions[nodeIdx];
                     float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
 
-                    float d = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, x);
+                    float d = BodySdfEvaluator.EvaluateDistance(in evaluatedRig, x);
                     if (math.isfinite(d))
                     {
                         float penetration = contactMargin - d;
                         if (penetration > 0.0f)
                         {
-                            SdfSample sample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, x);
+                            SdfSample sample = BodySdfEvaluator.Evaluate(in evaluatedRig, x);
                             float exactPenetration = contactMargin - sample.Distance;
                             if (exactPenetration > 0.0f && math.isfinite(exactPenetration))
                             {
@@ -343,12 +336,9 @@ namespace Babinski.Physics.Collision
                                         nodeIdx,
                                         BodyContactKind.Node,
                                         -1,
-                                        rigPair,
-                                        prevTau,
-                                        currTau,
+                                        in evaluatedRig,
                                         buffers.Positions[nodeIdx],
                                         contactMargin,
-                                        smoothMinK,
                                         muStatic,
                                         muDynamic);
                                 }
@@ -364,12 +354,9 @@ namespace Babinski.Physics.Collision
                                 nodeIdx,
                                 BodyContactKind.Node,
                                 -1,
-                                rigPair,
-                                prevTau,
-                                currTau,
+                                in evaluatedRig,
                                 x,
                                 contactMargin,
-                                smoothMinK,
                                 muStatic,
                                 muDynamic);
                         }
@@ -378,7 +365,7 @@ namespace Babinski.Physics.Collision
                     // 3. 今パスで消滅した接触スロットの摩擦寄与を解放し、残存アクティブ接触の摩擦コーン整合を同パス内で再検証する
                     if (buffers.BodyContactSlotCounts[nodeIdx] > 0)
                     {
-                        ReleaseInactiveContactsForNode(ref buffers, nodeIdx, rigPair, prevTau, currTau, contactMargin, muStatic, muDynamic);
+                        ReleaseInactiveContactsForNode(ref buffers, nodeIdx, in evaluatedRig, contactMargin, muStatic, muDynamic);
                     }
                 }
             }
@@ -529,12 +516,9 @@ namespace Babinski.Physics.Collision
             int nodeIdx,
             BodyContactKind contactKind,
             int subKey,
-            in BodySdfRigPair rigPair,
-            float prevTau,
-            float currTau,
+            in EvaluatedBodySdfRig evaluatedRig,
             float3 queryPos,
             float contactMargin,
-            float smoothMinK,
             float muStatic,
             float muDynamic)
         {
@@ -545,7 +529,7 @@ namespace Babinski.Physics.Collision
             }
 
             int baseIdx = nodeIdx * PonytailState.MaxBodyContactSlotsPerNode;
-            int activePrimCount = math.clamp(rigPair.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
+            float smoothMinK = evaluatedRig.SmoothMinK;
             float primStickyLimit = contactMargin + SurfaceStickyToleranceMeters + smoothMinK;
             bool evaluatedSample = false;
             SdfSample currentSample = default;
@@ -569,13 +553,13 @@ namespace Babinski.Physics.Collision
                 }
 
                 // 該当プリミティブが依然として接触近傍にあることを確認（別プリミティブへ移動済みなら消滅扱いとして後段で解放）
-                if (!TryGetNearPrimitivePose(rigPair, activePrimCount, slot.PrimitiveIndex, currTau, queryPos, primStickyLimit, out SdfPrimitiveType primType, out SdfPrimitivePose primPose))
+                if (!TryGetNearPrimitive(in evaluatedRig, slot.PrimitiveIndex, queryPos, primStickyLimit, out EvaluatedSdfPrimitive prim))
                 {
                     continue;
                 }
 
                 // 個別プリミティブ自身の外向き単位法線（コーナー等で合成勾配が斜めに混ざるのを防ぐ）で法線整合を検証する
-                float3 primNormal = BodySdfEvaluator.EvaluatePrimitiveNormal(primType, primPose, queryPos);
+                float3 primNormal = BodySdfEvaluator.EvaluatePrimitiveNormal(in prim, queryPos);
                 float primAlign = math.lengthsq(primNormal) > 0.5f ? (float)math.dot((double3)n, (double3)primNormal) : -1.0f;
 
                 float effectiveAlign = primAlign;
@@ -586,7 +570,7 @@ namespace Babinski.Physics.Collision
                 {
                     if (!evaluatedSample)
                     {
-                        currentSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, queryPos);
+                        currentSample = BodySdfEvaluator.Evaluate(in evaluatedRig, queryPos);
                         currentSampleNormal = CosseratMath.NormalizeVec3DoubleToFloat(currentSample.Normal, float3.zero);
                         evaluatedSample = true;
                     }
@@ -611,10 +595,7 @@ namespace Babinski.Physics.Collision
                 n = CosseratMath.NormalizeVec3DoubleToFloat(updatedNormal, n);
                 float3 dispQueryPos = contactKind == BodyContactKind.Node ? buffers.Positions[nodeIdx] : queryPos;
                 float3 bodyDisp = EvaluateStickyBodyDisplacement(
-                    rigPair,
-                    slot.PrimitiveIndex,
-                    primPose,
-                    prevTau,
+                    in prim,
                     dispQueryPos,
                     slot.BodyDisplacement);
 
@@ -647,71 +628,51 @@ namespace Babinski.Physics.Collision
         /// 摩擦適用後の位置移動による変位ドリフト誤差を防ぐ。
         /// </summary>
         internal static float3 EvaluateStickyBodyDisplacement(
-            in BodySdfRigPair rigPair,
-            int primitiveIndex,
-            in SdfPrimitivePose currPose,
-            float prevTau,
+            in EvaluatedSdfPrimitive prim,
             float3 queryPos,
             float3 cachedDisplacement)
         {
-            BodySdfPrimitivePair prim = rigPair.GetPrimitiveOrDefault(primitiveIndex);
-            if (prim.Type == SdfPrimitiveType.None)
+            if (prim.Type == SdfPrimitiveType.None || prim.HasRotationDelta == 0)
             {
                 return cachedDisplacement;
             }
 
-            SdfPrimitivePose prevPose = prim.Evaluate(prevTau);
-            if (math.all(prevPose.Rotation.value == currPose.Rotation.value))
-            {
-                return cachedDisplacement;
-            }
-
-            double3 wp = (double3)queryPos;
-            double3 relCurr = wp - (double3)currPose.Position;
-            double4 qPrevN = CosseratMath.NormalizeQuatD((double4)prevPose.Rotation.value);
-            double4 qCurrN = CosseratMath.NormalizeQuatD((double4)currPose.Rotation.value);
-            double4 deltaRot = CosseratMath.MulQuatD(qPrevN, CosseratMath.ConjQuatD(qCurrN));
-            double3 qXyz = deltaRot.xyz;
-            double qW = deltaRot.w;
+            double3 relCurr = (double3)queryPos - prim.CurrPosition;
+            double3 qXyz = prim.DeltaRot.xyz;
+            double qW = prim.DeltaRot.w;
             double3 t = 2.0 * math.cross(qXyz, relCurr);
             double3 rotatedRel = relCurr + qW * t + math.cross(qXyz, t);
-            double3 primDisp = ((double3)currPose.Position - (double3)prevPose.Position) + (relCurr - rotatedRel);
+            double3 primDisp = prim.PositionDelta + (relCurr - rotatedRel);
             float3 result = (float3)primDisp;
             return math.all(math.isfinite(result)) ? result : cachedDisplacement;
         }
 
-        internal static bool TryGetNearPrimitivePose(
-            in BodySdfRigPair rigPair,
-            int activePrimCount,
+        internal static bool TryGetNearPrimitive(
+            in EvaluatedBodySdfRig evaluatedRig,
             int primitiveIndex,
-            float currTau,
             float3 queryPos,
             float maxDistance,
-            out SdfPrimitiveType primType,
-            out SdfPrimitivePose primPose)
+            out EvaluatedSdfPrimitive prim)
         {
-            primType = SdfPrimitiveType.None;
-            primPose = default;
-            if (primitiveIndex < 0 || primitiveIndex >= activePrimCount)
+            prim = default;
+            if (primitiveIndex < 0 || primitiveIndex >= evaluatedRig.PrimitiveCount)
             {
                 return false;
             }
 
-            BodySdfPrimitivePair prim = rigPair.GetPrimitiveOrDefault(primitiveIndex);
-            if (prim.Type == SdfPrimitiveType.None)
+            EvaluatedSdfPrimitive candidate = evaluatedRig.GetPrimitiveOrDefault(primitiveIndex);
+            if (candidate.Type == SdfPrimitiveType.None)
             {
                 return false;
             }
 
-            SdfPrimitivePose pose = prim.Evaluate(currTau);
-            float dPrim = BodySdfEvaluator.EvaluatePrimitiveDistance(prim.Type, pose, queryPos);
+            float dPrim = BodySdfEvaluator.EvaluatePrimitiveDistance(in candidate, queryPos);
             if (!math.isfinite(dPrim) || dPrim > maxDistance)
             {
                 return false;
             }
 
-            primType = prim.Type;
-            primPose = pose;
+            prim = candidate;
             return true;
         }
 
@@ -723,9 +684,7 @@ namespace Babinski.Physics.Collision
         private static void ReleaseInactiveContactsForNode(
             ref PonytailStateBuffers buffers,
             int nodeIdx,
-            in BodySdfRigPair rigPair,
-            float prevTau,
-            float currTau,
+            in EvaluatedBodySdfRig evaluatedRig,
             float contactMargin,
             float muStatic,
             float muDynamic)
@@ -817,10 +776,10 @@ namespace Babinski.Physics.Collision
             float3 xCandidate = (float3)((double3)buffers.Positions[nodeIdx] + totalRelease);
 
             // 解放移動で合成 SDF へ再貫通しないことを検証（凹継ぎ目等の安全ガード）
-            float dCand = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
+            float dCand = BodySdfEvaluator.EvaluateDistance(in evaluatedRig, xCandidate);
             if (math.isfinite(dCand) && dCand < contactMargin)
             {
-                SdfSample candSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, xCandidate);
+                SdfSample candSample = BodySdfEvaluator.Evaluate(in evaluatedRig, xCandidate);
                 double candPen = (double)contactMargin - (double)candSample.Distance;
                 if (candPen > 0.0 && math.isfinite(candPen))
                 {
@@ -874,10 +833,10 @@ namespace Babinski.Physics.Collision
                 // 曲面 SDF 上での接線摩擦再適用・退化解放に伴う微小貫通も最終ガードで確実に除去する
                 if (anyActiveReapplied)
                 {
-                    float dAfterReapply = BodySdfEvaluator.EvaluateDistance(rigPair, currTau, xCandidate);
+                    float dAfterReapply = BodySdfEvaluator.EvaluateDistance(in evaluatedRig, xCandidate);
                     if (math.isfinite(dAfterReapply) && dAfterReapply < contactMargin)
                     {
-                        SdfSample afterSample = BodySdfEvaluator.Evaluate(rigPair, prevTau, currTau, xCandidate);
+                        SdfSample afterSample = BodySdfEvaluator.Evaluate(in evaluatedRig, xCandidate);
                         double afterPen = (double)contactMargin - (double)afterSample.Distance;
                         if (afterPen > 0.0 && math.isfinite(afterPen))
                         {

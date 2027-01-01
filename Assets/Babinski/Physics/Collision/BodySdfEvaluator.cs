@@ -15,6 +15,86 @@ namespace Babinski.Physics.Collision
     }
 
     /// <summary>
+    /// サブステップ進行度 <c>[prevTau, currTau]</c> に対して事前補間・逆回転展開済みの単一 SDF プリミティブ。
+    /// 距離評価のホットパスで参照するフィールドを先頭に配置し、回転変位情報は貫通・sticky 時のみ参照する。
+    /// UnityEngine 非依存・Zero-GC・Burst 互換。
+    /// </summary>
+    public struct EvaluatedSdfPrimitive
+    {
+        internal const byte TaperedModeNormal = 0;
+        internal const byte TaperedModeDegenerateH = 1;
+        internal const byte TaperedModeDegenerateSlope = 2;
+
+        // Hot distance fields
+        public SdfPrimitiveType Type;
+        internal byte TaperedMode;
+        public double3 CurrPosition;
+        public double4 CurrInvRotation;
+        public double3 CurrDims;
+        internal double TaperedRadiusA;
+        internal double TaperedRadiusB;
+        internal double TaperedH;
+        internal double TaperedB;
+        internal double TaperedA;
+        internal double TaperedAH;
+
+        // Motion / displacement fields (penetrating or sticky points only)
+        public byte HasRotationDelta;
+        public double3 PositionDelta;
+        public double4 DeltaRot;
+    }
+
+    /// <summary>
+    /// 同一サブステップ内で定数となる最大 12 プリミティブ分の事前補間済み SDF リグ（Zero-GC / Burst 互換固定スロット）。
+    /// </summary>
+    public struct EvaluatedBodySdfRig
+    {
+        public int PrimitiveCount;
+        public float SmoothMinK;
+        internal double SmoothMinKD;
+
+        internal EvaluatedSdfPrimitive _p0;
+        internal EvaluatedSdfPrimitive _p1;
+        internal EvaluatedSdfPrimitive _p2;
+        internal EvaluatedSdfPrimitive _p3;
+        internal EvaluatedSdfPrimitive _p4;
+        internal EvaluatedSdfPrimitive _p5;
+        internal EvaluatedSdfPrimitive _p6;
+        internal EvaluatedSdfPrimitive _p7;
+        internal EvaluatedSdfPrimitive _p8;
+        internal EvaluatedSdfPrimitive _p9;
+        internal EvaluatedSdfPrimitive _p10;
+        internal EvaluatedSdfPrimitive _p11;
+
+        public static EvaluatedBodySdfRig Empty => new EvaluatedBodySdfRig
+        {
+            PrimitiveCount = 0,
+            SmoothMinK = 0.03f,
+            SmoothMinKD = 0.03
+        };
+
+        internal readonly EvaluatedSdfPrimitive GetPrimitiveOrDefault(int index)
+        {
+            switch (index)
+            {
+                case 0: return _p0;
+                case 1: return _p1;
+                case 2: return _p2;
+                case 3: return _p3;
+                case 4: return _p4;
+                case 5: return _p5;
+                case 6: return _p6;
+                case 7: return _p7;
+                case 8: return _p8;
+                case 9: return _p9;
+                case 10: return _p10;
+                case 11: return _p11;
+                default: return default;
+            }
+        }
+    }
+
+    /// <summary>
     /// 楕円球・カプセル・テーパーカプセルを Polynomial Smooth-Min で合成する解析ボディ SDF 評価器。
     /// UnityEngine 非依存・Zero-GC・Burst 互換。
     /// </summary>
@@ -31,6 +111,202 @@ namespace Babinski.Physics.Collision
         private const float MinDimension = 1.0e-4f;
         private const float GradientEpsilon = 1.0e-4f;
         private const float SmoothMinEpsilon = 1.0e-6f;
+
+        /// <summary>
+        /// サブステップ進行度 <c>[prevTau, currTau]</c> に対してリグ内の全アクティブプリミティブの姿勢・逆回転・
+        /// テーパー定数・サブステップ変位を 1 回だけ事前補間する（倍精度維持・Zero-GC・Burst 互換）。
+        /// </summary>
+        public static EvaluatedBodySdfRig Precompute(in BodySdfRigPair rig, float prevTau, float currTau)
+        {
+            int count = math.clamp(rig.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
+            float kF = math.max(0.0f, rig.SmoothMinK);
+            EvaluatedBodySdfRig result = new EvaluatedBodySdfRig
+            {
+                PrimitiveCount = count,
+                SmoothMinK = kF,
+                SmoothMinKD = math.max(0.0, (double)rig.SmoothMinK)
+            };
+
+            if (count <= 0)
+            {
+                return result;
+            }
+
+            if (count > 0) result._p0 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(0), prevTau, currTau);
+            if (count > 1) result._p1 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(1), prevTau, currTau);
+            if (count > 2) result._p2 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(2), prevTau, currTau);
+            if (count > 3) result._p3 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(3), prevTau, currTau);
+            if (count > 4) result._p4 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(4), prevTau, currTau);
+            if (count > 5) result._p5 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(5), prevTau, currTau);
+            if (count > 6) result._p6 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(6), prevTau, currTau);
+            if (count > 7) result._p7 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(7), prevTau, currTau);
+            if (count > 8) result._p8 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(8), prevTau, currTau);
+            if (count > 9) result._p9 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(9), prevTau, currTau);
+            if (count > 10) result._p10 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(10), prevTau, currTau);
+            if (count > 11) result._p11 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(11), prevTau, currTau);
+            return result;
+        }
+
+        private static EvaluatedSdfPrimitive PrecomputePrimitive(in BodySdfPrimitivePair prim, float prevTau, float currTau)
+        {
+            if (prim.Type == SdfPrimitiveType.None)
+            {
+                return default;
+            }
+
+            SdfPrimitivePose currPose = prim.Evaluate(currTau);
+            SdfPrimitivePose prevPose = prevTau == currTau ? currPose : prim.Evaluate(prevTau);
+            double4 qCurrN = NormalizeQuaternionDouble(currPose.Rotation);
+            double4 currInvQ = new double4(-qCurrN.xyz, qCurrN.w);
+            double3 currPos = (double3)currPose.Position;
+            double3 currDims = (double3)currPose.RadiiOrDims;
+            bool hasRotDelta = !math.all(prevPose.Rotation.value == currPose.Rotation.value);
+            double4 deltaRot = hasRotDelta
+                ? MulQuatDouble(NormalizeQuaternionDouble(prevPose.Rotation), currInvQ)
+                : new double4(0.0, 0.0, 0.0, 1.0);
+
+            byte taperedMode = EvaluatedSdfPrimitive.TaperedModeNormal;
+            double tRa = 0.0;
+            double tRb = 0.0;
+            double tH = 0.0;
+            double tB = 0.0;
+            double tA = 0.0;
+            double tAh = 0.0;
+
+            if (prim.Type == SdfPrimitiveType.TaperedCapsule)
+            {
+                tRa = math.max(currDims.x, (double)MinDimension);
+                tRb = math.max(currDims.y, (double)MinDimension);
+                tH = 2.0 * math.max(currDims.z, 0.0);
+                if (tH <= 1.0e-6)
+                {
+                    taperedMode = EvaluatedSdfPrimitive.TaperedModeDegenerateH;
+                }
+                else
+                {
+                    tB = (tRa - tRb) / tH;
+                    if (math.abs(tB) >= 0.9999)
+                    {
+                        taperedMode = EvaluatedSdfPrimitive.TaperedModeDegenerateSlope;
+                    }
+                    else
+                    {
+                        taperedMode = EvaluatedSdfPrimitive.TaperedModeNormal;
+                        tA = math.sqrt(math.max(1.0e-8, 1.0 - tB * tB));
+                        tAh = tA * tH;
+                    }
+                }
+            }
+
+            return new EvaluatedSdfPrimitive
+            {
+                Type = prim.Type,
+                TaperedMode = taperedMode,
+                CurrPosition = currPos,
+                CurrInvRotation = currInvQ,
+                CurrDims = currDims,
+                TaperedRadiusA = tRa,
+                TaperedRadiusB = tRb,
+                TaperedH = tH,
+                TaperedB = tB,
+                TaperedA = tA,
+                TaperedAH = tAh,
+                HasRotationDelta = hasRotDelta ? (byte)1 : (byte)0,
+                PositionDelta = currPos - (double3)prevPose.Position,
+                DeltaRot = deltaRot
+            };
+        }
+
+        /// <summary>
+        /// 事前補間済み単一プリミティブの符号付き距離 [m] を評価する（ローカル Y 軸をカプセル中心軸とする・Burst 互換）。
+        /// </summary>
+        public static float EvaluatePrimitiveDistance(in EvaluatedSdfPrimitive prim, float3 worldPos)
+        {
+            return (float)EvaluatePrecomputedPrimitiveDistanceDouble(in prim, (double3)worldPos);
+        }
+
+        private static double EvaluatePrecomputedPrimitiveDistanceDouble(in EvaluatedSdfPrimitive prim, double3 worldPos)
+        {
+            if (prim.Type == SdfPrimitiveType.None)
+            {
+                return double.PositiveInfinity;
+            }
+
+            double3 pLocal = RotateByQuaternionDouble(prim.CurrInvRotation, worldPos - prim.CurrPosition);
+
+            switch (prim.Type)
+            {
+                case SdfPrimitiveType.Ellipsoid:
+                    return EvaluateEllipsoidLocalDouble(pLocal, prim.CurrDims);
+
+                case SdfPrimitiveType.Capsule:
+                    return EvaluateCapsuleLocalDouble(pLocal, prim.CurrDims.x, prim.CurrDims.y);
+
+                case SdfPrimitiveType.TaperedCapsule:
+                    return EvaluatePrecomputedTaperedCapsuleLocalDouble(pLocal, in prim);
+
+                default:
+                    return double.PositiveInfinity;
+            }
+        }
+
+        private static double EvaluatePrecomputedTaperedCapsuleLocalDouble(double3 pLocal, in EvaluatedSdfPrimitive prim)
+        {
+            if (prim.TaperedMode == EvaluatedSdfPrimitive.TaperedModeDegenerateH)
+            {
+                return math.length(pLocal) - math.max(prim.TaperedRadiusA, prim.TaperedRadiusB);
+            }
+
+            double3 p = new double3(pLocal.x, pLocal.y + prim.CurrDims.z, pLocal.z);
+            if (prim.TaperedMode == EvaluatedSdfPrimitive.TaperedModeDegenerateSlope)
+            {
+                double dA = math.length(p) - prim.TaperedRadiusA;
+                double dB = math.length(p - new double3(0.0, prim.TaperedH, 0.0)) - prim.TaperedRadiusB;
+                return math.min(dA, dB);
+            }
+
+            double2 q = new double2(math.length(p.xz), p.y);
+            double k = math.dot(q, new double2(-prim.TaperedB, prim.TaperedA));
+
+            if (k < 0.0)
+            {
+                return math.length(q) - prim.TaperedRadiusA;
+            }
+
+            if (k > prim.TaperedAH)
+            {
+                return math.length(q - new double2(0.0, prim.TaperedH)) - prim.TaperedRadiusB;
+            }
+
+            return math.dot(q, new double2(prim.TaperedA, prim.TaperedB)) - prim.TaperedRadiusA;
+        }
+
+        /// <summary>
+        /// 事前補間済み単一プリミティブの滑らかな外向き単位法線を四面体中心差分で評価する（Burst 互換）。
+        /// </summary>
+        public static float3 EvaluatePrimitiveNormal(in EvaluatedSdfPrimitive prim, float3 worldPos)
+        {
+            if (prim.Type == SdfPrimitiveType.None)
+            {
+                return float3.zero;
+            }
+
+            const double e = GradientEpsilon;
+            double3 wp = (double3)worldPos;
+            double3 k1 = new double3(1.0, -1.0, -1.0);
+            double3 k2 = new double3(-1.0, -1.0, 1.0);
+            double3 k3 = new double3(-1.0, 1.0, -1.0);
+            double3 k4 = new double3(1.0, 1.0, 1.0);
+
+            double3 grad =
+                k1 * EvaluatePrecomputedPrimitiveDistanceDouble(in prim, wp + k1 * e) +
+                k2 * EvaluatePrecomputedPrimitiveDistanceDouble(in prim, wp + k2 * e) +
+                k3 * EvaluatePrecomputedPrimitiveDistanceDouble(in prim, wp + k3 * e) +
+                k4 * EvaluatePrecomputedPrimitiveDistanceDouble(in prim, wp + k4 * e);
+
+            double3 fallback = NormalizeVec3Double(wp - prim.CurrPosition, new double3(0.0, 1.0, 0.0));
+            return (float3)NormalizeVec3Double(grad, fallback);
+        }
 
         /// <summary>
         /// 単一プリミティブの符号付き距離 [m] を評価する（ローカル Y 軸をカプセル中心軸とする）。
@@ -219,10 +495,45 @@ namespace Babinski.Physics.Collision
         }
 
         /// <summary>
-        /// 合成 SDF の距離・滑らかな外向き単位法線（四面体中心差分・倍精度評価）・
-        /// Smooth-Min 勾配重み付きボディ表面変位（prevTau -> currTau）を評価する（Burst 互換）。
+        /// 事前補間済みリグを用いて合成 SDF の符号付き距離のみを高速評価する（非貫通点の早期棄却用・Burst 互換）。
         /// </summary>
-        public static SdfSample Evaluate(in BodySdfRigPair rig, float prevTau, float currTau, float3 worldPos)
+        public static float EvaluateDistance(in EvaluatedBodySdfRig rig, float3 worldPos)
+        {
+            return (float)EvaluateDistanceDouble(in rig, (double3)worldPos);
+        }
+
+        private static double EvaluateDistanceDouble(in EvaluatedBodySdfRig rig, double3 worldPos)
+        {
+            int count = math.clamp(rig.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
+            if (count <= 0)
+            {
+                return double.PositiveInfinity;
+            }
+
+            double k = rig.SmoothMinKD;
+            double dAcc = double.PositiveInfinity;
+
+            if (count > 0 && rig._p0.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p0, worldPos), k, out _);
+            if (count > 1 && rig._p1.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p1, worldPos), k, out _);
+            if (count > 2 && rig._p2.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p2, worldPos), k, out _);
+            if (count > 3 && rig._p3.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p3, worldPos), k, out _);
+            if (count > 4 && rig._p4.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p4, worldPos), k, out _);
+            if (count > 5 && rig._p5.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p5, worldPos), k, out _);
+            if (count > 6 && rig._p6.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p6, worldPos), k, out _);
+            if (count > 7 && rig._p7.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p7, worldPos), k, out _);
+            if (count > 8 && rig._p8.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p8, worldPos), k, out _);
+            if (count > 9 && rig._p9.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p9, worldPos), k, out _);
+            if (count > 10 && rig._p10.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p10, worldPos), k, out _);
+            if (count > 11 && rig._p11.Type != SdfPrimitiveType.None) dAcc = PolynomialSmoothMinDouble(dAcc, EvaluatePrecomputedPrimitiveDistanceDouble(in rig._p11, worldPos), k, out _);
+
+            return dAcc;
+        }
+
+        /// <summary>
+        /// 事前補間済みリグを用いて合成 SDF の距離・滑らかな外向き単位法線（四面体中心差分・倍精度評価）・
+        /// Smooth-Min 勾配重み付きボディ表面変位を評価する（Burst 互換）。
+        /// </summary>
+        public static SdfSample Evaluate(in EvaluatedBodySdfRig rig, float3 worldPos)
         {
             int count = math.clamp(rig.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
             if (count <= 0)
@@ -236,7 +547,7 @@ namespace Babinski.Physics.Collision
                 };
             }
 
-            double k = math.max(0.0, (double)rig.SmoothMinK);
+            double k = rig.SmoothMinKD;
             double dAcc = double.PositiveInfinity;
             double3 bodyDispAcc = double3.zero;
             double3 wp = (double3)worldPos;
@@ -244,43 +555,18 @@ namespace Babinski.Physics.Collision
             double bestRawDist = double.PositiveInfinity;
             int dominantPrimitiveIndex = -1;
 
-            for (int i = 0; i < count; i++)
-            {
-                BodySdfPrimitivePair prim = rig.GetPrimitiveOrDefault(i);
-                if (prim.Type == SdfPrimitiveType.None)
-                {
-                    continue;
-                }
-
-                SdfPrimitivePose currPose = prim.Evaluate(currTau);
-                double d = EvaluatePrimitiveDistanceDouble(prim.Type, currPose, wp);
-
-                if (d < bestRawDist)
-                {
-                    bestRawDist = d;
-                    dominantCenter = (double3)currPose.Position;
-                    dominantPrimitiveIndex = i;
-                }
-
-                SdfPrimitivePose prevPose = prim.Evaluate(prevTau);
-                double3 primDisp;
-                if (math.all(prevPose.Rotation.value == currPose.Rotation.value))
-                {
-                    primDisp = (double3)currPose.Position - (double3)prevPose.Position;
-                }
-                else
-                {
-                    double3 relCurr = wp - (double3)currPose.Position;
-                    double4 qPrevN = NormalizeQuaternionDouble(prevPose.Rotation);
-                    double4 qCurrN = NormalizeQuaternionDouble(currPose.Rotation);
-                    double4 deltaRot = MulQuatDouble(qPrevN, new double4(-qCurrN.xyz, qCurrN.w));
-                    double3 rotatedRel = RotateByQuaternionDouble(deltaRot, relCurr);
-                    primDisp = ((double3)currPose.Position - (double3)prevPose.Position) + (relCurr - rotatedRel);
-                }
-
-                dAcc = PolynomialSmoothMinDouble(dAcc, d, k, out double weightSecond);
-                bodyDispAcc = math.lerp(bodyDispAcc, primDisp, weightSecond);
-            }
+            if (count > 0 && rig._p0.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p0, 0, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 1 && rig._p1.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p1, 1, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 2 && rig._p2.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p2, 2, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 3 && rig._p3.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p3, 3, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 4 && rig._p4.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p4, 4, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 5 && rig._p5.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p5, 5, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 6 && rig._p6.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p6, 6, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 7 && rig._p7.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p7, 7, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 8 && rig._p8.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p8, 8, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 9 && rig._p9.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p9, 9, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 10 && rig._p10.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p10, 10, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
+            if (count > 11 && rig._p11.Type != SdfPrimitiveType.None) AccumulatePrecomputedPrimitiveEvaluate(in rig._p11, 11, wp, k, ref dAcc, ref bodyDispAcc, ref bestRawDist, ref dominantCenter, ref dominantPrimitiveIndex);
 
             if (!math.isfinite(dAcc))
             {
@@ -301,10 +587,10 @@ namespace Babinski.Physics.Collision
             double3 k4 = new double3(1.0, 1.0, 1.0);
 
             double3 grad =
-                k1 * EvaluateDistanceDouble(rig, currTau, wp + k1 * e) +
-                k2 * EvaluateDistanceDouble(rig, currTau, wp + k2 * e) +
-                k3 * EvaluateDistanceDouble(rig, currTau, wp + k3 * e) +
-                k4 * EvaluateDistanceDouble(rig, currTau, wp + k4 * e);
+                k1 * EvaluateDistanceDouble(in rig, wp + k1 * e) +
+                k2 * EvaluateDistanceDouble(in rig, wp + k2 * e) +
+                k3 * EvaluateDistanceDouble(in rig, wp + k3 * e) +
+                k4 * EvaluateDistanceDouble(in rig, wp + k4 * e);
 
             double3 fallbackNormal = NormalizeVec3Double(wp - dominantCenter, new double3(0.0, 1.0, 0.0));
             double3 normal = NormalizeVec3Double(grad, fallbackNormal);
@@ -316,6 +602,51 @@ namespace Babinski.Physics.Collision
                 BodyDisplacement = (float3)bodyDispAcc,
                 DominantPrimitiveIndex = dominantPrimitiveIndex
             };
+        }
+
+        private static void AccumulatePrecomputedPrimitiveEvaluate(
+            in EvaluatedSdfPrimitive prim,
+            int index,
+            double3 wp,
+            double k,
+            ref double dAcc,
+            ref double3 bodyDispAcc,
+            ref double bestRawDist,
+            ref double3 dominantCenter,
+            ref int dominantPrimitiveIndex)
+        {
+            double d = EvaluatePrecomputedPrimitiveDistanceDouble(in prim, wp);
+            if (d < bestRawDist)
+            {
+                bestRawDist = d;
+                dominantCenter = prim.CurrPosition;
+                dominantPrimitiveIndex = index;
+            }
+
+            double3 primDisp;
+            if (prim.HasRotationDelta == 0)
+            {
+                primDisp = prim.PositionDelta;
+            }
+            else
+            {
+                double3 relCurr = wp - prim.CurrPosition;
+                double3 rotatedRel = RotateByQuaternionDouble(prim.DeltaRot, relCurr);
+                primDisp = prim.PositionDelta + (relCurr - rotatedRel);
+            }
+
+            dAcc = PolynomialSmoothMinDouble(dAcc, d, k, out double weightSecond);
+            bodyDispAcc = math.lerp(bodyDispAcc, primDisp, weightSecond);
+        }
+
+        /// <summary>
+        /// 合成 SDF の距離・滑らかな外向き単位法線（四面体中心差分・倍精度評価）・
+        /// Smooth-Min 勾配重み付きボディ表面変位（prevTau -> currTau）を評価する（Burst 互換）。
+        /// </summary>
+        public static SdfSample Evaluate(in BodySdfRigPair rig, float prevTau, float currTau, float3 worldPos)
+        {
+            EvaluatedBodySdfRig evaluated = Precompute(in rig, prevTau, currTau);
+            return Evaluate(in evaluated, worldPos);
         }
 
         /// <summary>
