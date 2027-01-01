@@ -101,6 +101,10 @@ namespace Babinski.Physics.Solver
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
 
+        // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
+        public NativeArray<float4> SdfSafeSphereNodes;
+        public NativeArray<float4> SdfSafeSphereMidpoints;
+
         // 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック Thomas 法）用スクラッチバッファ
         public NativeArray<float3> StretchScratchDirs;
         public NativeArray<double> StretchScratchDiag;
@@ -161,6 +165,9 @@ namespace Babinski.Physics.Solver
                 SpatialHashNext = SpatialHashNext,
                 SpatialHashCellCoords = SpatialHashCellCoords,
                 SpatialHashContactCounts = SpatialHashContactCounts,
+
+                SdfSafeSphereNodes = SdfSafeSphereNodes,
+                SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,
 
                 StretchScratchDirs = StretchScratchDirs,
                 StretchScratchDiag = StretchScratchDiag,

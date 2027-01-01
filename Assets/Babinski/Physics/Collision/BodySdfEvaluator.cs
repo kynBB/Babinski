@@ -52,6 +52,7 @@ namespace Babinski.Physics.Collision
         public int PrimitiveCount;
         public float SmoothMinK;
         internal double SmoothMinKD;
+        internal double InvSafeLipschitz;
 
         internal EvaluatedSdfPrimitive _p0;
         internal EvaluatedSdfPrimitive _p1;
@@ -70,7 +71,8 @@ namespace Babinski.Physics.Collision
         {
             PrimitiveCount = 0,
             SmoothMinK = 0.03f,
-            SmoothMinKD = 0.03
+            SmoothMinKD = 0.03,
+            InvSafeLipschitz = 0.0
         };
 
         internal readonly EvaluatedSdfPrimitive GetPrimitiveOrDefault(int index)
@@ -132,19 +134,38 @@ namespace Babinski.Physics.Collision
                 return result;
             }
 
-            if (count > 0) result._p0 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(0), prevTau, currTau);
-            if (count > 1) result._p1 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(1), prevTau, currTau);
-            if (count > 2) result._p2 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(2), prevTau, currTau);
-            if (count > 3) result._p3 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(3), prevTau, currTau);
-            if (count > 4) result._p4 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(4), prevTau, currTau);
-            if (count > 5) result._p5 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(5), prevTau, currTau);
-            if (count > 6) result._p6 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(6), prevTau, currTau);
-            if (count > 7) result._p7 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(7), prevTau, currTau);
-            if (count > 8) result._p8 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(8), prevTau, currTau);
-            if (count > 9) result._p9 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(9), prevTau, currTau);
-            if (count > 10) result._p10 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(10), prevTau, currTau);
-            if (count > 11) result._p11 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(11), prevTau, currTau);
+            double maxLip = 1.0;
+            if (count > 0) { result._p0 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(0), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p0)); }
+            if (count > 1) { result._p1 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(1), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p1)); }
+            if (count > 2) { result._p2 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(2), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p2)); }
+            if (count > 3) { result._p3 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(3), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p3)); }
+            if (count > 4) { result._p4 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(4), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p4)); }
+            if (count > 5) { result._p5 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(5), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p5)); }
+            if (count > 6) { result._p6 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(6), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p6)); }
+            if (count > 7) { result._p7 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(7), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p7)); }
+            if (count > 8) { result._p8 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(8), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p8)); }
+            if (count > 9) { result._p9 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(9), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p9)); }
+            if (count > 10) { result._p10 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(10), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p10)); }
+            if (count > 11) { result._p11 = PrecomputePrimitive(rig.GetPrimitiveOrDefault(11), prevTau, currTau); maxLip = math.max(maxLip, ComputePrimitiveLipschitzUpperBound(in result._p11)); }
+            // 浮動小数点丸めに対する 2% の保守的安全マージン
+            result.InvSafeLipschitz = (math.isfinite(maxLip) && maxLip > 0.0) ? (1.0 / (maxLip * 1.02)) : 0.0;
             return result;
+        }
+
+        private static double ComputePrimitiveLipschitzUpperBound(in EvaluatedSdfPrimitive prim)
+        {
+            if (prim.Type != SdfPrimitiveType.Ellipsoid)
+            {
+                return 1.0;
+            }
+
+            // Quilez 楕円体 SDF d = k0*(k0-1)/k1 は外部 (k0 > 1) で |∇d| <= max(2, (rMax/rMin)^2) を満たす。
+            // PolynomialSmoothMin は非負重み凸結合を含むため max_i Lip(d_i) が合成 SDF の保守的 Lipschitz 上界になる。
+            double3 r = math.max(prim.CurrDims, new double3(MinDimension));
+            double rMin = math.cmin(r);
+            double rMax = math.cmax(r);
+            double rho = rMax / rMin;
+            return math.max(2.0, rho * rho);
         }
 
         private static EvaluatedSdfPrimitive PrecomputePrimitive(in BodySdfPrimitivePair prim, float prevTau, float currTau)

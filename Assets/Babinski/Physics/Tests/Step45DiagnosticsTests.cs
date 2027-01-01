@@ -2,7 +2,9 @@ using System;
 using System.Diagnostics;
 using System.Text;
 using Babinski.Physics.Character;
+using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
+using Babinski.Physics.Constraints;
 using Babinski.Physics.Data;
 using Babinski.Physics.Diagnostics;
 using Babinski.Physics.Solver;
@@ -142,6 +144,121 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(0, a2.Totals.BodySdfProjectCalls);
             Assert.AreEqual(0, a2.Totals.RepulsionProjectCalls);
             Assert.AreEqual(0, a2.Totals.CheckEarlyOutHasExcessiveOverlapCalls);
+            Assert.Greater(a1.Totals.HasExcessiveOverlapHintHits, 0, "A1 should hit O(1) repulsion overlap hint.");
+            Assert.Greater(a3.Totals.HasExcessiveOverlapHintHits, 0, "A3 should hit O(1) repulsion overlap hint.");
+            Assert.Greater(a4.Totals.HasExcessiveOverlapHintHits, 0, "A4 should hit O(1) repulsion overlap hint.");
+            Assert.Greater(a3.Totals.BodySdfSafeSphereSkippedNodes, 0, "A3 should skip safe-sphere nodes in BodySdfCollision.Project.");
+            Assert.Greater(a4.Totals.BodySdfSafeSphereSkippedNodes, 0, "A4 should skip safe-sphere nodes in BodySdfCollision.Project.");
+            Assert.Greater(a3.Totals.BodySdfEarlyOutSkippedByClean, 0, "A3 should skip redundant BodySDF early-out checks when known clean.");
+            Assert.Greater(a4.Totals.BodySdfEarlyOutSkippedByClean, 0, "A4 should skip redundant BodySDF early-out checks when known clean.");
+            Assert.AreEqual(169, a1.EndOverlapPairs, "A1 endOverlapPairs must stay bit-exact.");
+            Assert.AreEqual(66, a1.EndOverlapNodes, "A1 endOverlapNodes must stay bit-exact.");
+            Assert.AreEqual(178, a3.EndOverlapPairs, "A3 endOverlapPairs must stay bit-exact.");
+            Assert.AreEqual(63, a3.EndOverlapNodes, "A3 endOverlapNodes must stay bit-exact.");
+            Assert.AreEqual(722, a4.EndOverlapPairs, "A4 endOverlapPairs must stay bit-exact.");
+            Assert.AreEqual(228, a4.EndOverlapNodes, "A4 endOverlapNodes must stay bit-exact.");
+        }
+
+        [Test]
+        public void Step45Optimizations_SafeSpheresAndSpatialHashReuse_MatchUnoptimizedBitExact()
+        {
+            HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
+            BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
+
+            HairProfile profile = HairProfile.Default;
+            profile.RodCount = 16;
+            profile.SegmentsPerRod = 20;
+            profile.Wetness = 0.40f;
+
+            SolverConfig config = SolverConfig.Default;
+            BodyCollisionTuningProfile.Hs2ShoulderTuned.ApplyTo(ref config);
+            TieFrame initialTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(restPose, fit, 22.0f);
+
+            using var refSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            using var optSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+
+            float dt = config.FixedSubstepDt;
+            HumanoidBonePoseSnapshot prevPose = restPose;
+            TieFrame prevTie = initialTie;
+            int totalSafeNodeSkips = 0;
+            int totalSafeMidSkips = 0;
+
+            for (int f = 1; f <= 25; f++)
+            {
+                float simTime = f * FrameDt;
+                HumanoidMotionPoseDelta delta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.SuddenTurn90, simTime);
+                HumanoidBonePoseSnapshot currPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, delta);
+                TieFrame currTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(currPose, fit, 22.0f);
+
+                BodySdfRigPair sdfPair = BodySdfBoneRigBuilder.BuildRigPair(prevPose, currPose, fit);
+                EvaluatedBodySdfRig evaluatedRig = BodySdfEvaluator.Precompute(in sdfPair, 0.0f, 1.0f);
+
+                PonytailStateBuffers refBuf = refSolver.State.AsBuffers();
+                PonytailStateBuffers optBuf = optSolver.State.AsBuffers();
+                PonytailStateBuffers.InvalidateSdfSafeSpheres(ref optBuf);
+
+                // 1. BodySdfCollision.Project safe-sphere ON vs OFF 0-ULP bit-exact across 4 repeated calls per frame
+                for (int pass = 0; pass < 4; pass++)
+                {
+                    BodySdfCollision.Project(ref refBuf, in evaluatedRig, in config, useSafeSpheres: false);
+                    BodySdfProjectionResult optRes = BodySdfCollision.Project(ref optBuf, in evaluatedRig, in config, useSafeSpheres: true);
+                    totalSafeNodeSkips += optRes.SafeSphereSkippedNodes;
+                    totalSafeMidSkips += optRes.SafeSphereSkippedMidpoints;
+                    AssertBitExactStateAndSlots(refSolver.State, optSolver.State, $"BodySdfSafeSphere_f{f}_p{pass}");
+                }
+
+                // 2. RodRepulsionConstraints.HasExcessiveOverlap O(1) hint + Project(reuseSpatialHash: true) vs cold hash
+                int hintA = -1;
+                int hintB = -1;
+                bool refExcess = RodRepulsionConstraints.HasExcessiveOverlap(ref refBuf, 0.45f, 2);
+                bool optExcess = RodRepulsionConstraints.HasExcessiveOverlap(ref optBuf, 0.45f, 2, ref hintA, ref hintB, out _, out bool populated);
+                Assert.AreEqual(refExcess, optExcess, $"HasExcessiveOverlap mismatch at f={f}");
+
+                if (refExcess)
+                {
+                    int hA2 = hintA;
+                    int hB2 = hintB;
+                    bool optExcessHint = RodRepulsionConstraints.HasExcessiveOverlap(ref optBuf, 0.45f, 2, ref hA2, ref hB2, out bool usedHint, out _);
+                    Assert.IsTrue(optExcessHint);
+                    Assert.IsTrue(usedHint, $"Expected O(1) hint hit at f={f}");
+                }
+
+                bool refMoved = RodRepulsionConstraints.Project(ref refBuf, in profile, in config, dt, 0.25f, reuseSpatialHash: false);
+                bool optMoved = RodRepulsionConstraints.Project(ref optBuf, in profile, in config, dt, 0.25f, reuseSpatialHash: populated);
+                Assert.AreEqual(refMoved, optMoved, $"Repulsion Project moved mismatch at f={f}");
+                AssertBitExactStateAndSlots(refSolver.State, optSolver.State, $"RepulsionReuseHash_f{f}");
+
+                // Advance state identically using BurstJob
+                TieFramePair tiePair = new TieFramePair(prevTie, currTie);
+                refSolver.StepSubsteps(4, dt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
+                optSolver.StepSubsteps(4, dt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
+                AssertBitExactState(refSolver.State, optSolver.State, $"Advance_f{f}");
+
+                prevPose = currPose;
+                prevTie = currTie;
+            }
+
+            Assert.Greater(totalSafeNodeSkips, 0, "Expected non-zero safe-sphere node skips.");
+            Assert.Greater(totalSafeMidSkips, 0, "Expected non-zero safe-sphere midpoint skips.");
+
+            // 3. Dense 24x24 cold vs reuse hash check
+            HairProfile denseProfile = HairProfile.Default;
+            denseProfile.RodCount = 24;
+            denseProfile.SegmentsPerRod = 24;
+            denseProfile.Wetness = 0.40f;
+            using var denseRef = new PonytailSolver(denseProfile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            using var denseOpt = new PonytailSolver(denseProfile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            PonytailStateBuffers dRefBuf = denseRef.State.AsBuffers();
+            PonytailStateBuffers dOptBuf = denseOpt.State.AsBuffers();
+            int dhA = -1;
+            int dhB = -1;
+            bool dRefEx = RodRepulsionConstraints.HasExcessiveOverlap(ref dRefBuf, 0.45f, 2);
+            bool dOptEx = RodRepulsionConstraints.HasExcessiveOverlap(ref dOptBuf, 0.45f, 2, ref dhA, ref dhB, out _, out bool dPop);
+            Assert.AreEqual(dRefEx, dOptEx, "Dense24x24 HasExcessiveOverlap mismatch.");
+            bool dRefMov = RodRepulsionConstraints.Project(ref dRefBuf, in denseProfile, in config, dt, 0.25f, reuseSpatialHash: false);
+            bool dOptMov = RodRepulsionConstraints.Project(ref dOptBuf, in denseProfile, in config, dt, 0.25f, reuseSpatialHash: dPop);
+            Assert.AreEqual(dRefMov, dOptMov, "Dense24x24 Repulsion Project moved mismatch.");
+            AssertBitExactStateAndSlots(denseRef.State, denseOpt.State, "Dense24x24_RepulsionReuseHash");
         }
 
         private struct ScenarioReport
@@ -358,6 +475,14 @@ namespace Babinski.Physics.Tests
             max.BodySdfActuallyMovedCalls = math.max(max.BodySdfActuallyMovedCalls, d.BodySdfActuallyMovedCalls);
             max.BodySdfZeroMoveForcedAnyMovedCalls = math.max(max.BodySdfZeroMoveForcedAnyMovedCalls, d.BodySdfZeroMoveForcedAnyMovedCalls);
             max.BodySdfGuardZeroMoveForcedPostMovedCalls = math.max(max.BodySdfGuardZeroMoveForcedPostMovedCalls, d.BodySdfGuardZeroMoveForcedPostMovedCalls);
+            max.HasExcessiveOverlapHintHits = math.max(max.HasExcessiveOverlapHintHits, d.HasExcessiveOverlapHintHits);
+            max.RepulsionSpatialHashReused = math.max(max.RepulsionSpatialHashReused, d.RepulsionSpatialHashReused);
+            max.BodySdfEarlyOutSkippedByClean = math.max(max.BodySdfEarlyOutSkippedByClean, d.BodySdfEarlyOutSkippedByClean);
+            max.BodySdfSafeSphereSkippedNodes = math.max(max.BodySdfSafeSphereSkippedNodes, d.BodySdfSafeSphereSkippedNodes);
+            max.BodySdfSafeSphereSkippedMidpoints = math.max(max.BodySdfSafeSphereSkippedMidpoints, d.BodySdfSafeSphereSkippedMidpoints);
+            max.EarlyOutSafeSphereSkippedNodes = math.max(max.EarlyOutSafeSphereSkippedNodes, d.EarlyOutSafeSphereSkippedNodes);
+            max.EarlyOutSafeSphereSkippedMidpoints = math.max(max.EarlyOutSafeSphereSkippedMidpoints, d.EarlyOutSafeSphereSkippedMidpoints);
+            max.DeadGuardCheckSkipped = math.max(max.DeadGuardCheckSkipped, d.DeadGuardCheckSkipped);
         }
 
         private static void AppendScenarioReport(StringBuilder sb, in ScenarioReport r)
@@ -384,6 +509,8 @@ namespace Babinski.Physics.Tests
             sb.AppendLine($"    DynamicSphereProject={t.DynamicSphereProjectCalls * invFrames:F2} | {m.DynamicSphereProjectCalls} | {t.DynamicSphereProjectCalls} (ByAnyMovedOnly={t.DynamicSphereTriggeredByAnyMovedOnlyCalls}, ActuallyMoved={t.DynamicSphereActuallyMovedCalls}, ZeroMoveForcedAnyMoved={t.DynamicSphereZeroMoveForcedAnyMovedCalls})");
             sb.AppendLine($"    BodySdfProject={t.BodySdfProjectCalls * invFrames:F2} | {m.BodySdfProjectCalls} | {t.BodySdfProjectCalls} (ByAnyMovedOnly={t.BodySdfTriggeredByAnyMovedOnlyCalls * invFrames:F2} | {m.BodySdfTriggeredByAnyMovedOnlyCalls} | {t.BodySdfTriggeredByAnyMovedOnlyCalls})");
             sb.AppendLine($"    BodySdfMoved={t.BodySdfActuallyMovedCalls * invFrames:F2} | {m.BodySdfActuallyMovedCalls} | {t.BodySdfActuallyMovedCalls} (ZeroMoveForcedAnyMoved={t.BodySdfZeroMoveForcedAnyMovedCalls * invFrames:F2} | {m.BodySdfZeroMoveForcedAnyMovedCalls} | {t.BodySdfZeroMoveForcedAnyMovedCalls}, GuardZeroMoveForcedPostMoved={t.BodySdfGuardZeroMoveForcedPostMovedCalls * invFrames:F2} | {m.BodySdfGuardZeroMoveForcedPostMovedCalls} | {t.BodySdfGuardZeroMoveForcedPostMovedCalls})");
+            sb.AppendLine($"    Phase2: OverlapHintHits={t.HasExcessiveOverlapHintHits * invFrames:F2} | {m.HasExcessiveOverlapHintHits} | {t.HasExcessiveOverlapHintHits}, HashReused={t.RepulsionSpatialHashReused * invFrames:F2} | {m.RepulsionSpatialHashReused} | {t.RepulsionSpatialHashReused}, SdfEarlyOutSkipClean={t.BodySdfEarlyOutSkippedByClean * invFrames:F2} | {m.BodySdfEarlyOutSkippedByClean} | {t.BodySdfEarlyOutSkippedByClean}, DeadGuardSkip={t.DeadGuardCheckSkipped * invFrames:F2} | {m.DeadGuardCheckSkipped} | {t.DeadGuardCheckSkipped}");
+            sb.AppendLine($"    Phase2SafeSpheres: BodySdfNodeSkip={t.BodySdfSafeSphereSkippedNodes * invFrames:F2} ({t.BodySdfSafeSphereSkippedNodes}), BodySdfMidSkip={t.BodySdfSafeSphereSkippedMidpoints * invFrames:F2} ({t.BodySdfSafeSphereSkippedMidpoints}), EarlyOutNodeSkip={t.EarlyOutSafeSphereSkippedNodes * invFrames:F2} ({t.EarlyOutSafeSphereSkippedNodes}), EarlyOutMidSkip={t.EarlyOutSafeSphereSkippedMidpoints * invFrames:F2} ({t.EarlyOutSafeSphereSkippedMidpoints})");
         }
 
         private static void AssertStructuralInvariants(in Step45DiagnosticsNative d, int expectedSubsteps, int expectedFrames, string label)
@@ -434,6 +561,30 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(e.HasBodySdfViolation, a.HasBodySdfViolation, $"{label}: HasBodySdfViolation");
             Assert.AreEqual(e.HasDynamicSphereViolation, a.HasDynamicSphereViolation, $"{label}: HasDynamicSphereViolation");
             Assert.AreEqual(e.HasRepulsionViolation, a.HasRepulsionViolation, $"{label}: HasRepulsionViolation");
+        }
+
+        private static void AssertBitExactStateAndSlots(PonytailState expected, PonytailState actual, string label)
+        {
+            AssertBitExactState(expected, actual, label);
+            for (int i = 0; i < expected.TotalNodeCount; i++)
+            {
+                Assert.AreEqual(expected.BodyContactSlotCounts[i], actual.BodyContactSlotCounts[i], $"{label}: BodyContactSlotCounts[{i}] mismatch.");
+                int count = expected.BodyContactSlotCounts[i];
+                int baseIdx = i * PonytailState.MaxBodyContactSlotsPerNode;
+                for (int s = 0; s < count; s++)
+                {
+                    BodyContactFrictionSlot e = expected.BodyContactSlots[baseIdx + s];
+                    BodyContactFrictionSlot a = actual.BodyContactSlots[baseIdx + s];
+                    Assert.AreEqual(e.PrimitiveIndex, a.PrimitiveIndex, $"{label}: slot[{i},{s}].PrimitiveIndex");
+                    Assert.AreEqual(e.SubKey, a.SubKey, $"{label}: slot[{i},{s}].SubKey");
+                    Assert.AreEqual(e.ContactKind, a.ContactKind, $"{label}: slot[{i},{s}].ContactKind");
+                    Assert.AreEqual(e.ActiveInCurrentPass, a.ActiveInCurrentPass, $"{label}: slot[{i},{s}].ActiveInCurrentPass");
+                    Assert.AreEqual(math.asuint(e.AccumulatedPushout), math.asuint(a.AccumulatedPushout), $"{label}: slot[{i},{s}].AccumulatedPushout");
+                    Assert.IsTrue(math.all(math.asuint(e.AccumulatedFrictionApplied) == math.asuint(a.AccumulatedFrictionApplied)), $"{label}: slot[{i},{s}].AccumulatedFrictionApplied");
+                    Assert.IsTrue(math.all(math.asuint(e.Normal) == math.asuint(a.Normal)), $"{label}: slot[{i},{s}].Normal");
+                    Assert.IsTrue(math.all(math.asuint(e.BodyDisplacement) == math.asuint(a.BodyDisplacement)), $"{label}: slot[{i},{s}].BodyDisplacement");
+                }
+            }
         }
 
         private static string FormatCompact(in Step45DiagnosticsNative d)

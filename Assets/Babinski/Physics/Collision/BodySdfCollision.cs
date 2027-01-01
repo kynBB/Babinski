@@ -6,6 +6,17 @@ using Unity.Mathematics;
 namespace Babinski.Physics.Collision
 {
     /// <summary>
+    /// ボディ SDF 射影結果（移動有無・貫通または非有限値の検出有無・セーフスフィアスキップ数）。
+    /// </summary>
+    internal struct BodySdfProjectionResult
+    {
+        public bool AnyMoved;
+        public bool AnyPenetrationOrNonFinite;
+        public int SafeSphereSkippedNodes;
+        public int SafeSphereSkippedMidpoints;
+    }
+
+    /// <summary>
     /// 解析ボディ SDF に対する貫通押し出し＋相対ボディ変位補正付き静止／動クーロン摩擦射影。
     /// 接触面（プリミティブ ID・接触経路・正規化法線）ごとに独立した摩擦スロットを保持し、
     /// 複数接触の独立コーン維持・消滅時／法線急変時の摩擦解放・中点接触との一貫した sticky 再適用を実現する。
@@ -148,17 +159,34 @@ namespace Babinski.Physics.Collision
             in EvaluatedBodySdfRig evaluatedRig,
             in SolverConfig config)
         {
+            Project(ref buffers, in evaluatedRig, in config, useSafeSpheres: false);
+        }
+
+        internal static BodySdfProjectionResult Project(
+            ref PonytailStateBuffers buffers,
+            in EvaluatedBodySdfRig evaluatedRig,
+            in SolverConfig config,
+            bool useSafeSpheres)
+        {
+            BodySdfProjectionResult result = default;
             if (evaluatedRig.PrimitiveCount <= 0)
             {
-                ReleaseAllBodyContacts(ref buffers);
-                return;
+                result.AnyMoved = ReleaseAllBodyContacts(ref buffers);
+                return result;
             }
 
             float muStatic = config.BodyStaticFriction;
             float muDynamic = config.BodyDynamicFriction;
             float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
             bool projectMidpoints = config.EnableSegmentMidpointSdfProjection;
-            float smoothMinK = evaluatedRig.SmoothMinK;
+            double invSafeLip = evaluatedRig.InvSafeLipschitz;
+            float4 invalidSphere = new float4(0.0f, 0.0f, 0.0f, -1.0f);
+            bool canUseSafeSpheres =
+                useSafeSpheres &&
+                invSafeLip > 0.0 &&
+                buffers.SdfSafeSphereNodes.IsCreated &&
+                buffers.SdfSafeSphereNodes.Length >= buffers.TotalNodeCount &&
+                (!projectMidpoints || (buffers.SdfSafeSphereMidpoints.IsCreated && buffers.SdfSafeSphereMidpoints.Length >= buffers.TotalSegmentCount));
 
             // この Project パスでの接触消滅判定のため、既存アクティブスロットの ActiveInCurrentPass を 0 にリセット（O(アクティブ接触数)）
             for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
@@ -198,17 +226,47 @@ namespace Babinski.Physics.Collision
                         float3 xA = buffers.Positions[idxA];
                         float3 xB = buffers.Positions[idxB];
                         float3 mid = (float3)(0.5 * ((double3)xA + (double3)xB));
+                        int segIdx = buffers.GetSegmentIndex(r, i);
+                        bool noContactSlots = buffers.BodyContactSlotCounts[idxA] == 0 && buffers.BodyContactSlotCounts[idxB] == 0;
+
+                        if (canUseSafeSpheres && noContactSlots)
+                        {
+                            float4 sphere = buffers.SdfSafeSphereMidpoints[segIdx];
+                            if (sphere.w > 0.0f)
+                            {
+                                double distSq = math.lengthsq((double3)mid - (double3)sphere.xyz);
+                                double rSafe = sphere.w;
+                                if (distSq < rSafe * rSafe)
+                                {
+                                    result.SafeSphereSkippedMidpoints++;
+                                    continue;
+                                }
+                            }
+                        }
+
                         float midMargin = (float)(0.5 * ((double)buffers.CollisionRadii[idxA] + (double)buffers.CollisionRadii[idxB]) + (double)clearance);
 
                         float dMid = BodySdfEvaluator.EvaluateDistance(in evaluatedRig, mid);
                         if (!math.isfinite(dMid))
                         {
+                            result.AnyPenetrationOrNonFinite = true;
+                            if (canUseSafeSpheres)
+                            {
+                                buffers.SdfSafeSphereMidpoints[segIdx] = invalidSphere;
+                            }
+
                             continue;
                         }
 
                         float midPenEst = midMargin - dMid;
                         if (midPenEst > 0.0f)
                         {
+                            result.AnyPenetrationOrNonFinite = true;
+                            if (canUseSafeSpheres)
+                            {
+                                buffers.SdfSafeSphereMidpoints[segIdx] = invalidSphere;
+                            }
+
                             SdfSample midSample = BodySdfEvaluator.Evaluate(in evaluatedRig, mid);
                             float midPen = midMargin - midSample.Distance;
                             if (midPen <= 0.0f || !math.isfinite(midPen))
@@ -237,6 +295,10 @@ namespace Babinski.Physics.Collision
                                     pushA,
                                     muStatic,
                                     muDynamic);
+                                if (math.any(buffers.Positions[idxA] != xA))
+                                {
+                                    result.AnyMoved = true;
+                                }
                             }
 
                             if (wB > 0.0f)
@@ -255,13 +317,23 @@ namespace Babinski.Physics.Collision
                                     pushB,
                                     muStatic,
                                     muDynamic);
+                                if (math.any(buffers.Positions[idxB] != xB))
+                                {
+                                    result.AnyMoved = true;
+                                }
                             }
                         }
                         else if (((double)dMid - (double)midMargin) <= (double)SurfaceStickyToleranceMeters)
                         {
+                            if (canUseSafeSpheres)
+                            {
+                                buffers.SdfSafeSphereMidpoints[segIdx] = invalidSphere;
+                            }
+
                             // 非貫通だが中点が表面直上にある場合、ノード単体側と同等の sticky 再適用を行い接触経路間の一貫性を保つ
                             if (wA > 0.0f && buffers.BodyContactSlotCounts[idxA] > 0)
                             {
+                                float3 beforeA = buffers.Positions[idxA];
                                 ReapplyStickyContactsForQuery(
                                     ref buffers,
                                     idxA,
@@ -272,10 +344,15 @@ namespace Babinski.Physics.Collision
                                     midMargin,
                                     muStatic,
                                     muDynamic);
+                                if (math.any(buffers.Positions[idxA] != beforeA))
+                                {
+                                    result.AnyMoved = true;
+                                }
                             }
 
                             if (wB > 0.0f && buffers.BodyContactSlotCounts[idxB] > 0)
                             {
+                                float3 beforeB = buffers.Positions[idxB];
                                 ReapplyStickyContactsForQuery(
                                     ref buffers,
                                     idxB,
@@ -286,6 +363,25 @@ namespace Babinski.Physics.Collision
                                     midMargin,
                                     muStatic,
                                     muDynamic);
+                                if (math.any(buffers.Positions[idxB] != beforeB))
+                                {
+                                    result.AnyMoved = true;
+                                }
+                            }
+                        }
+                        else if (canUseSafeSpheres)
+                        {
+                            if (math.all(math.isfinite(mid)))
+                            {
+                                double excess = (double)dMid - ((double)midMargin + (double)SurfaceStickyToleranceMeters);
+                                float safeRad = (float)(excess * invSafeLip);
+                                buffers.SdfSafeSphereMidpoints[segIdx] = (math.isfinite(safeRad) && safeRad > 1.0e-6f)
+                                    ? new float4(mid, safeRad * 0.999f)
+                                    : invalidSphere;
+                            }
+                            else
+                            {
+                                buffers.SdfSafeSphereMidpoints[segIdx] = invalidSphere;
                             }
                         }
                     }
@@ -300,7 +396,24 @@ namespace Babinski.Physics.Collision
                         continue;
                     }
 
+                    int slotCountAtEntry = buffers.BodyContactSlotCounts[nodeIdx];
                     float3 x = buffers.Positions[nodeIdx];
+                    if (canUseSafeSpheres && slotCountAtEntry == 0)
+                    {
+                        float4 sphere = buffers.SdfSafeSphereNodes[nodeIdx];
+                        if (sphere.w > 0.0f)
+                        {
+                            double distSq = math.lengthsq((double3)x - (double3)sphere.xyz);
+                            double rSafe = sphere.w;
+                            if (distSq < rSafe * rSafe)
+                            {
+                                result.SafeSphereSkippedNodes++;
+                                continue;
+                            }
+                        }
+                    }
+
+                    float3 posBeforeNode = x;
                     float contactMargin = buffers.CollisionRadii[nodeIdx] + clearance;
 
                     float d = BodySdfEvaluator.EvaluateDistance(in evaluatedRig, x);
@@ -309,6 +422,12 @@ namespace Babinski.Physics.Collision
                         float penetration = contactMargin - d;
                         if (penetration > 0.0f)
                         {
+                            result.AnyPenetrationOrNonFinite = true;
+                            if (canUseSafeSpheres)
+                            {
+                                buffers.SdfSafeSphereNodes[nodeIdx] = invalidSphere;
+                            }
+
                             SdfSample sample = BodySdfEvaluator.Evaluate(in evaluatedRig, x);
                             float exactPenetration = contactMargin - sample.Distance;
                             if (exactPenetration > 0.0f && math.isfinite(exactPenetration))
@@ -344,9 +463,14 @@ namespace Babinski.Physics.Collision
                                 }
                             }
                         }
-                        else if (buffers.BodyContactSlotCounts[nodeIdx] > 0 &&
+                        else if (slotCountAtEntry > 0 &&
                                  ((double)d - (double)contactMargin) <= (double)SurfaceStickyToleranceMeters)
                         {
+                            if (canUseSafeSpheres)
+                            {
+                                buffers.SdfSafeSphereNodes[nodeIdx] = invalidSphere;
+                            }
+
                             // iter >= 1 で Stretch-Shear 後に表面直上へ留まっている粒子も、
                             // 同サブステップ内で維持されている各接触面の累積垂直抗力を忘れず静止／動摩擦コーンを再適用する
                             ReapplyStickyContactsForQuery(
@@ -360,6 +484,29 @@ namespace Babinski.Physics.Collision
                                 muStatic,
                                 muDynamic);
                         }
+                        else if (canUseSafeSpheres)
+                        {
+                            double excess = (double)d - ((double)buffers.CollisionRadii[nodeIdx] + (double)clearance + (double)SurfaceStickyToleranceMeters);
+                            if (slotCountAtEntry == 0 && excess > 0.0 && math.all(math.isfinite(x)))
+                            {
+                                float safeRad = (float)(excess * invSafeLip);
+                                buffers.SdfSafeSphereNodes[nodeIdx] = (math.isfinite(safeRad) && safeRad > 1.0e-6f)
+                                    ? new float4(x, safeRad * 0.999f)
+                                    : invalidSphere;
+                            }
+                            else
+                            {
+                                buffers.SdfSafeSphereNodes[nodeIdx] = invalidSphere;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        result.AnyPenetrationOrNonFinite = true;
+                        if (canUseSafeSpheres)
+                        {
+                            buffers.SdfSafeSphereNodes[nodeIdx] = invalidSphere;
+                        }
                     }
 
                     // 3. 今パスで消滅した接触スロットの摩擦寄与を解放し、残存アクティブ接触の摩擦コーン整合を同パス内で再検証する
@@ -367,8 +514,15 @@ namespace Babinski.Physics.Collision
                     {
                         ReleaseInactiveContactsForNode(ref buffers, nodeIdx, in evaluatedRig, contactMargin, muStatic, muDynamic);
                     }
+
+                    if (math.any(buffers.Positions[nodeIdx] != posBeforeNode))
+                    {
+                        result.AnyMoved = true;
+                    }
                 }
             }
+
+            return result;
         }
 
         /// <summary>
@@ -850,8 +1004,9 @@ namespace Babinski.Physics.Collision
             buffers.Positions[nodeIdx] = xCandidate;
         }
 
-        private static void ReleaseAllBodyContacts(ref PonytailStateBuffers buffers)
+        private static bool ReleaseAllBodyContacts(ref PonytailStateBuffers buffers)
         {
+            bool anyMoved = false;
             for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
             {
                 int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
@@ -876,9 +1031,17 @@ namespace Babinski.Physics.Collision
                 buffers.BodyContactSlotCounts[nodeIdx] = 0;
                 if (buffers.InvMasses[nodeIdx] > 0.0f && math.lengthsq(totalRelease) > ReleaseEpsilonSq)
                 {
-                    buffers.Positions[nodeIdx] += totalRelease;
+                    float3 oldPos = buffers.Positions[nodeIdx];
+                    float3 newPos = oldPos + totalRelease;
+                    buffers.Positions[nodeIdx] = newPos;
+                    if (math.any(newPos != oldPos))
+                    {
+                        anyMoved = true;
+                    }
                 }
             }
+
+            return anyMoved;
         }
 
         internal static float3 ReleaseFrictionNonPenetrating(float3 xPushed, float3 oldFriction, float3 newNormal)

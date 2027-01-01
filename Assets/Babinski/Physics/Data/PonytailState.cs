@@ -140,6 +140,16 @@ namespace Babinski.Physics.Data
         public int BodySdfZeroMoveForcedAnyMovedCalls;
         public int BodySdfGuardZeroMoveForcedPostMovedCalls;
 
+        // Phase 2 意味論不変最適化カウンタ
+        public int HasExcessiveOverlapHintHits;
+        public int RepulsionSpatialHashReused;
+        public int BodySdfEarlyOutSkippedByClean;
+        public int BodySdfSafeSphereSkippedNodes;
+        public int BodySdfSafeSphereSkippedMidpoints;
+        public int EarlyOutSafeSphereSkippedNodes;
+        public int EarlyOutSafeSphereSkippedMidpoints;
+        public int DeadGuardCheckSkipped;
+
         public void RecordMainLoopPassCount(int passCount)
         {
             switch (passCount)
@@ -215,7 +225,15 @@ namespace Babinski.Physics.Data
                 BodySdfTriggeredByAnyMovedOnlyCalls = current.BodySdfTriggeredByAnyMovedOnlyCalls - previous.BodySdfTriggeredByAnyMovedOnlyCalls,
                 BodySdfActuallyMovedCalls = current.BodySdfActuallyMovedCalls - previous.BodySdfActuallyMovedCalls,
                 BodySdfZeroMoveForcedAnyMovedCalls = current.BodySdfZeroMoveForcedAnyMovedCalls - previous.BodySdfZeroMoveForcedAnyMovedCalls,
-                BodySdfGuardZeroMoveForcedPostMovedCalls = current.BodySdfGuardZeroMoveForcedPostMovedCalls - previous.BodySdfGuardZeroMoveForcedPostMovedCalls
+                BodySdfGuardZeroMoveForcedPostMovedCalls = current.BodySdfGuardZeroMoveForcedPostMovedCalls - previous.BodySdfGuardZeroMoveForcedPostMovedCalls,
+                HasExcessiveOverlapHintHits = current.HasExcessiveOverlapHintHits - previous.HasExcessiveOverlapHintHits,
+                RepulsionSpatialHashReused = current.RepulsionSpatialHashReused - previous.RepulsionSpatialHashReused,
+                BodySdfEarlyOutSkippedByClean = current.BodySdfEarlyOutSkippedByClean - previous.BodySdfEarlyOutSkippedByClean,
+                BodySdfSafeSphereSkippedNodes = current.BodySdfSafeSphereSkippedNodes - previous.BodySdfSafeSphereSkippedNodes,
+                BodySdfSafeSphereSkippedMidpoints = current.BodySdfSafeSphereSkippedMidpoints - previous.BodySdfSafeSphereSkippedMidpoints,
+                EarlyOutSafeSphereSkippedNodes = current.EarlyOutSafeSphereSkippedNodes - previous.EarlyOutSafeSphereSkippedNodes,
+                EarlyOutSafeSphereSkippedMidpoints = current.EarlyOutSafeSphereSkippedMidpoints - previous.EarlyOutSafeSphereSkippedMidpoints,
+                DeadGuardCheckSkipped = current.DeadGuardCheckSkipped - previous.DeadGuardCheckSkipped
             };
         }
 
@@ -267,7 +285,15 @@ namespace Babinski.Physics.Data
                    BodySdfTriggeredByAnyMovedOnlyCalls == other.BodySdfTriggeredByAnyMovedOnlyCalls &&
                    BodySdfActuallyMovedCalls == other.BodySdfActuallyMovedCalls &&
                    BodySdfZeroMoveForcedAnyMovedCalls == other.BodySdfZeroMoveForcedAnyMovedCalls &&
-                   BodySdfGuardZeroMoveForcedPostMovedCalls == other.BodySdfGuardZeroMoveForcedPostMovedCalls;
+                   BodySdfGuardZeroMoveForcedPostMovedCalls == other.BodySdfGuardZeroMoveForcedPostMovedCalls &&
+                   HasExcessiveOverlapHintHits == other.HasExcessiveOverlapHintHits &&
+                   RepulsionSpatialHashReused == other.RepulsionSpatialHashReused &&
+                   BodySdfEarlyOutSkippedByClean == other.BodySdfEarlyOutSkippedByClean &&
+                   BodySdfSafeSphereSkippedNodes == other.BodySdfSafeSphereSkippedNodes &&
+                   BodySdfSafeSphereSkippedMidpoints == other.BodySdfSafeSphereSkippedMidpoints &&
+                   EarlyOutSafeSphereSkippedNodes == other.EarlyOutSafeSphereSkippedNodes &&
+                   EarlyOutSafeSphereSkippedMidpoints == other.EarlyOutSafeSphereSkippedMidpoints &&
+                   DeadGuardCheckSkipped == other.DeadGuardCheckSkipped;
         }
     }
 
@@ -321,6 +347,10 @@ namespace Babinski.Physics.Data
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
+
+        // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
+        public NativeArray<float4> SdfSafeSphereNodes;
+        public NativeArray<float4> SdfSafeSphereMidpoints;
 
         // 1D 三重対角直接法用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）
         public NativeArray<float3> StretchScratchDirs;
@@ -393,6 +423,29 @@ namespace Babinski.Physics.Data
 
                 buffers.SpatialHashContactCounts[i] = 0;
                 buffers.StrictDistancePositionDeltas[i] = float3.zero;
+            }
+        }
+
+        /// <summary>
+        /// サブステップ内のボディ SDF セーフスフィアキャッシュを全無効化する（w = -1）。
+        /// </summary>
+        internal static void InvalidateSdfSafeSpheres(ref PonytailStateBuffers buffers)
+        {
+            float4 invalid = new float4(0.0f, 0.0f, 0.0f, -1.0f);
+            if (buffers.SdfSafeSphereNodes.IsCreated)
+            {
+                for (int i = 0; i < buffers.SdfSafeSphereNodes.Length; i++)
+                {
+                    buffers.SdfSafeSphereNodes[i] = invalid;
+                }
+            }
+
+            if (buffers.SdfSafeSphereMidpoints.IsCreated)
+            {
+                for (int j = 0; j < buffers.SdfSafeSphereMidpoints.Length; j++)
+                {
+                    buffers.SdfSafeSphereMidpoints[j] = invalid;
+                }
             }
         }
     }
@@ -472,6 +525,10 @@ namespace Babinski.Physics.Data
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
 
+        // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
+        public NativeArray<float4> SdfSafeSphereNodes;
+        public NativeArray<float4> SdfSafeSphereMidpoints;
+
         /// <summary>
         /// 1D 三重対角直接法（軸伸縮スカラー Thomas 法・曲げねじれ＆根元 3x3 ブロック対称 SPD Thomas 法）用 Zero-GC スクラッチバッファ（長さ: SegmentsPerRod）。
         /// 単一スレッドのロッド逐次ループ共有バッファのため、将来ロッド並列 Job 化する際はロッド別／Job ローカルへ分離すること。
@@ -544,6 +601,9 @@ namespace Babinski.Physics.Data
                 SpatialHashNext = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SpatialHashCellCoords = new NativeArray<int3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SpatialHashContactCounts = new NativeArray<int>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+
+                SdfSafeSphereNodes = new NativeArray<float4>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
+                SdfSafeSphereMidpoints = new NativeArray<float4>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
 
                 StretchScratchDirs = new NativeArray<float3>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
                 StretchScratchDiag = new NativeArray<double>(SegmentsPerRod, allocator, NativeArrayOptions.ClearMemory);
@@ -782,6 +842,15 @@ namespace Babinski.Physics.Data
             ClearGrabPinSlipFlags();
             LastFinalViolationsBuffer[0] = default;
             Step45DiagnosticsBuffer[0] = default;
+            float4 invalidSphere = new float4(0.0f, 0.0f, 0.0f, -1.0f);
+            for (int i = 0; i < SdfSafeSphereNodes.Length; i++)
+            {
+                SdfSafeSphereNodes[i] = invalidSphere;
+            }
+            for (int j = 0; j < SdfSafeSphereMidpoints.Length; j++)
+            {
+                SdfSafeSphereMidpoints[j] = invalidSphere;
+            }
         }
 
         /// <summary>
@@ -839,6 +908,9 @@ namespace Babinski.Physics.Data
                 SpatialHashNext = SpatialHashNext,
                 SpatialHashCellCoords = SpatialHashCellCoords,
                 SpatialHashContactCounts = SpatialHashContactCounts,
+
+                SdfSafeSphereNodes = SdfSafeSphereNodes,
+                SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,
 
                 StretchScratchDirs = StretchScratchDirs,
                 StretchScratchDiag = StretchScratchDiag,
@@ -932,6 +1004,9 @@ namespace Babinski.Physics.Data
             if (SpatialHashNext.IsCreated) SpatialHashNext.Dispose();
             if (SpatialHashCellCoords.IsCreated) SpatialHashCellCoords.Dispose();
             if (SpatialHashContactCounts.IsCreated) SpatialHashContactCounts.Dispose();
+
+            if (SdfSafeSphereNodes.IsCreated) SdfSafeSphereNodes.Dispose();
+            if (SdfSafeSphereMidpoints.IsCreated) SdfSafeSphereMidpoints.Dispose();
 
             if (StretchScratchDirs.IsCreated) StretchScratchDirs.Dispose();
             if (StretchScratchDiag.IsCreated) StretchScratchDiag.Dispose();
