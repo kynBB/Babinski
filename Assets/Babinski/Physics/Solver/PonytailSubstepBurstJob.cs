@@ -74,7 +74,11 @@ namespace Babinski.Physics.Solver
         public NativeArray<float3> StrictDistancePositionDeltas;
         [WriteOnly] public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
         public byte EnableStep45Diagnostics;
-        public NativeArray<Step45DiagnosticsNative> Step45DiagnosticsBuffer;
+        // 診断カウンタの累積シード。バッファ本体は書き込み専用とし、Job は読み戻さない。
+        // 累積の継続は呼び出し側（PonytailSolver.CreateSubstepBurstJob）が現在の累積値を
+        // この値型フィールドへ渡すことで担保する（PonytailState の「累積バッファ」契約と整合）。
+        public Step45DiagnosticsNative Step45DiagnosticsSeed;
+        [WriteOnly] public NativeArray<Step45DiagnosticsNative> Step45DiagnosticsBuffer;
 
         // セグメント SoA バッファ
         public NativeArray<quaternion> Orientations;
@@ -214,7 +218,7 @@ namespace Babinski.Physics.Solver
             };
 
             bool collectDiag = EnableStep45Diagnostics != 0 && Step45DiagnosticsBuffer.IsCreated && Step45DiagnosticsBuffer.Length > 0;
-            Step45DiagnosticsNative step45Diag = collectDiag ? Step45DiagnosticsBuffer[0] : default;
+            Step45DiagnosticsNative step45Diag = Step45DiagnosticsSeed;
 
             for (int k = 1; k <= SubstepCount; k++)
             {

@@ -433,6 +433,9 @@ namespace Babinski.Physics.Solver
                 StrictDistancePositionDeltas = State.StrictDistancePositionDeltas,
                 LastFinalViolationsBuffer = State.LastFinalViolationsBuffer,
                 EnableStep45Diagnostics = EnableStep45Diagnostics ? (byte)1 : (byte)0,
+                Step45DiagnosticsSeed = State.Step45DiagnosticsBuffer.IsCreated && State.Step45DiagnosticsBuffer.Length > 0
+                    ? State.Step45DiagnosticsBuffer[0]
+                    : default,
                 Step45DiagnosticsBuffer = State.Step45DiagnosticsBuffer,
 
                 Orientations = State.Orientations,
@@ -1907,7 +1910,7 @@ namespace Babinski.Physics.Solver
             int nodeCount = buffers.TotalNodeCount;
             for (int i = 0; i < nodeCount; i++)
             {
-                if (math.any(buffers.Positions[i] != buffers.Step45SplitImpulseBeforePositions[i]))
+                if (math.any(math.asuint(buffers.Positions[i]) != math.asuint(buffers.Step45SplitImpulseBeforePositions[i])))
                 {
                     return true;
                 }

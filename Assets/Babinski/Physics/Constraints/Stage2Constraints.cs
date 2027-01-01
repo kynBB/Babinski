@@ -323,7 +323,7 @@ namespace Babinski.Physics.Constraints
                                 muStatic,
                                 muDynamic);
                             buffers.Positions[idxA] = newA;
-                            if (math.any(newA != oldA))
+                            if (math.any(math.asuint(newA) != math.asuint(oldA)))
                             {
                                 anyMoved = true;
                             }
@@ -347,7 +347,7 @@ namespace Babinski.Physics.Constraints
                                 muStatic,
                                 muDynamic);
                             buffers.Positions[idxB] = newB;
-                            if (math.any(newB != oldB))
+                            if (math.any(math.asuint(newB) != math.asuint(oldB)))
                             {
                                 anyMoved = true;
                             }
@@ -390,7 +390,7 @@ namespace Babinski.Physics.Constraints
                             muStatic,
                             muDynamic);
                         buffers.Positions[nodeIdx] = newPos;
-                        if (math.any(newPos != oldPos))
+                        if (math.any(math.asuint(newPos) != math.asuint(oldPos)))
                         {
                             anyMoved = true;
                         }

@@ -295,7 +295,7 @@ namespace Babinski.Physics.Collision
                                     pushA,
                                     muStatic,
                                     muDynamic);
-                                if (math.any(buffers.Positions[idxA] != xA))
+                                if (math.any(math.asuint(buffers.Positions[idxA]) != math.asuint(xA)))
                                 {
                                     result.AnyMoved = true;
                                 }
@@ -317,7 +317,7 @@ namespace Babinski.Physics.Collision
                                     pushB,
                                     muStatic,
                                     muDynamic);
-                                if (math.any(buffers.Positions[idxB] != xB))
+                                if (math.any(math.asuint(buffers.Positions[idxB]) != math.asuint(xB)))
                                 {
                                     result.AnyMoved = true;
                                 }
@@ -344,7 +344,7 @@ namespace Babinski.Physics.Collision
                                     midMargin,
                                     muStatic,
                                     muDynamic);
-                                if (math.any(buffers.Positions[idxA] != beforeA))
+                                if (math.any(math.asuint(buffers.Positions[idxA]) != math.asuint(beforeA)))
                                 {
                                     result.AnyMoved = true;
                                 }
@@ -363,7 +363,7 @@ namespace Babinski.Physics.Collision
                                     midMargin,
                                     muStatic,
                                     muDynamic);
-                                if (math.any(buffers.Positions[idxB] != beforeB))
+                                if (math.any(math.asuint(buffers.Positions[idxB]) != math.asuint(beforeB)))
                                 {
                                     result.AnyMoved = true;
                                 }
@@ -515,7 +515,7 @@ namespace Babinski.Physics.Collision
                         ReleaseInactiveContactsForNode(ref buffers, nodeIdx, in evaluatedRig, contactMargin, muStatic, muDynamic);
                     }
 
-                    if (math.any(buffers.Positions[nodeIdx] != posBeforeNode))
+                    if (math.any(math.asuint(buffers.Positions[nodeIdx]) != math.asuint(posBeforeNode)))
                     {
                         result.AnyMoved = true;
                     }
@@ -1034,7 +1034,7 @@ namespace Babinski.Physics.Collision
                     float3 oldPos = buffers.Positions[nodeIdx];
                     float3 newPos = oldPos + totalRelease;
                     buffers.Positions[nodeIdx] = newPos;
-                    if (math.any(newPos != oldPos))
+                    if (math.any(math.asuint(newPos) != math.asuint(oldPos)))
                     {
                         anyMoved = true;
                     }
