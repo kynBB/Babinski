@@ -35,9 +35,9 @@ namespace Babinski.Unity.Rendering
         [Range(16, 128)]
         [SerializeField] private int _fallbackScalpSampleCount = 96;
         [Range(500, 4000)]
-        [SerializeField] private int _baseHairStrandCount = 3600;
+        [SerializeField] private int _baseHairStrandCount = 3800;
         [Range(0, 2400)]
-        [SerializeField] private int _frontBangsStrandCount = 1400;
+        [SerializeField] private int _frontBangsStrandCount = 1800;
         [Range(0.001f, 0.015f)]
         [SerializeField] private float _surfaceLoftMeters = 0.0028f;
         [Range(0.0f, 0.012f)]

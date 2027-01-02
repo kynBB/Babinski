@@ -285,7 +285,7 @@ namespace Babinski.Unity.Character
                 1.0f);
 
             Color hueTint = new Color(baseSrgb.r / maxBase, baseSrgb.g / maxBase, baseSrgb.b / maxBase, 1.0f);
-            float primarySpecScale = Mathf.Lerp(0.34f, 0.82f, Mathf.Clamp01(maxBase));
+            float primarySpecScale = Mathf.Lerp(0.52f, 0.88f, Mathf.Clamp01(maxBase));
             float chromaSpecScale = Mathf.Lerp(0.55f, 0.92f, Mathf.Clamp01(maxBase));
 
             Color primarySpec = Color.Lerp(Color.white, hueTint, 0.52f) * primarySpecScale;
@@ -295,11 +295,20 @@ namespace Babinski.Unity.Character
             Color transmission = Color.Lerp(Color.white, hueTint, 0.92f) * chromaSpecScale;
             transmission.a = 1.0f;
 
-            Color hairTie = new Color(
-                Mathf.Clamp01(baseSrgb.r * 0.55f + 0.08f),
-                Mathf.Clamp01(baseSrgb.g * 0.58f + 0.09f),
-                Mathf.Clamp01(baseSrgb.b * 0.72f + 0.14f),
-                1.0f);
+            // 髪色に埋没せず品よく映えるサテン調コントラストヘアゴム色
+            Color hairTie;
+            if (maxBase < 0.55f && baseSrgb.b >= baseSrgb.r * 1.15f)
+            {
+                hairTie = new Color(0.26f, 0.58f, 0.84f, 1.0f);
+            }
+            else if (maxBase < 0.55f)
+            {
+                hairTie = new Color(0.68f, 0.24f, 0.32f, 1.0f);
+            }
+            else
+            {
+                hairTie = new Color(0.18f, 0.22f, 0.36f, 1.0f);
+            }
 
             return new StudioHairAppearancePreset
             {

@@ -634,5 +634,101 @@ namespace Babinski.Unity.Tests
                 }
             }
         }
+
+        [Test]
+        public void ProceduralBangsGenerator_V6Framing_SweepsAsymmetricallyReachesJawlineAndTapersFinely()
+        {
+            float3 headCenter = new float3(0.0f, 0.1320f, -0.0036f);
+            float3 headRadii = new float3(0.1143f, 0.1138f, 0.1261f);
+            const int nodesPerCurve = 21;
+
+            BaseHairGuideNode[] buffer = new BaseHairGuideNode[ProceduralBangsGenerator.DefaultBangsCurveCount * nodesPerCurve];
+            int count = ProceduralBangsGenerator.GenerateHeadLocalBangsCurves(headCenter, headRadii, nodesPerCurve, buffer);
+            Assert.AreEqual(ProceduralBangsGenerator.DefaultBangsCurveCount, count);
+
+            // 前髪14本: 全束が眉ライン域へ届き、繊細な先細り（< 35%）および頭楕円球クリアランス >= 0.0025m を満たすこと
+            for (int c = 0; c < ProceduralBangsGenerator.FrontBangsCurveCount; c++)
+            {
+                int baseIdx = c * nodesPerCurve;
+                BaseHairGuideNode root = buffer[baseIdx];
+                BaseHairGuideNode tip = buffer[baseIdx + nodesPerCurve - 1];
+
+                Assert.Less(tip.Radius, root.Radius * 0.35f, $"Front bang curve {c} must taper finely (contract: tipRadius < 0.35 * rootRadius).");
+                Assert.Less(tip.LocalPosition.y, headCenter.y - 0.14f * headRadii.y, $"Front bang curve {c} must drape down toward brow/upper-lash line (endY <= -0.14).");
+
+                for (int k = 0; k < nodesPerCurve; k++)
+                {
+                    float dist = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(buffer[baseIdx + k].LocalPosition, headCenter, headRadii);
+                    Assert.GreaterOrEqual(dist, 0.0025f - 1e-5f, $"Front bang node ({c},{k}) violates 0.0025m minimum clearance.");
+                }
+            }
+
+            // 厳密な 6:4 分け目（PartCenterNormX = 0.14 on [-0.70, +0.70]）: ミラー対 c=5（流し側）vs c=8（分け目側）で高さ非対称を示すこと
+            BaseHairGuideNode leftMirrorTip = buffer[5 * nodesPerCurve + nodesPerCurve - 1];
+            BaseHairGuideNode rightPartTip = buffer[8 * nodesPerCurve + nodesPerCurve - 1];
+            Assert.Greater(
+                rightPartTip.LocalPosition.y - leftMirrorTip.LocalPosition.y,
+                0.03f * headRadii.y,
+                "Front bangs should open slightly higher near the 6:4 part (c=8) than the mirrored left sweep (c=5).");
+
+            // サイドロック8本: 全束で厳格なクリアランス >= 0.0075m・繊細な先細り（< 35%）、主役触角ペア2（s=4,5）が顎ライン（< -0.85 Ry）へ到達すること
+            for (int s = 0; s < ProceduralBangsGenerator.SideLockCurveCount; s++)
+            {
+                int curveIdx = ProceduralBangsGenerator.FrontBangsCurveCount + s;
+                int baseIdx = curveIdx * nodesPerCurve;
+                BaseHairGuideNode root = buffer[baseIdx];
+                BaseHairGuideNode tip = buffer[baseIdx + nodesPerCurve - 1];
+
+                Assert.Less(tip.Radius, root.Radius * 0.35f, $"Side lock curve {s} must taper finely (contract: tipRadius < 0.35 * rootRadius).");
+
+                // pairIdx == 2（s=4 左, s=5 右）が顎ライン到達の主役触角
+                if (s == 4 || s == 5)
+                {
+                    Assert.Less(tip.LocalPosition.y, headCenter.y - 0.85f * headRadii.y, $"Jawline side-lock curve {s} must reach cheek/jawline below -0.85 * headRadii.y.");
+                }
+
+                for (int k = 0; k < nodesPerCurve; k++)
+                {
+                    float dist = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(buffer[baseIdx + k].LocalPosition, headCenter, headRadii);
+                    Assert.GreaterOrEqual(dist, 0.0075f - 1e-5f, $"Side lock node ({s},{k}) violates 0.0075m minimum clearance.");
+                }
+            }
+        }
+
+        [Test]
+        public void CharacterHairColorMatcher_BuildMatchedHairAppearance_SelectsContrastingHairTieAcrossHairTones()
+        {
+            // 暗めの寒色インディゴ → 明るいスカイアジュール系アクセント（RGB 距離 >= 0.35 で髪色に埋没しない）
+            StudioHairAppearancePreset indigo = CharacterHairColorMatcher.BuildMatchedHairAppearance(
+                new Color(0.065f, 0.093f, 0.145f, 1.0f),
+                new Color(0.166f, 0.140f, 0.287f, 1.0f),
+                hasShadeColor: true);
+            Assert.Greater(ColorDistanceRgb(indigo.BaseColor, indigo.HairTieColor), 0.35f, "Indigo hair tie must stand out cleanly.");
+            Assert.Greater(indigo.HairTieColor.B, indigo.HairTieColor.R, "Indigo hair tie should stay cool-toned.");
+
+            // 暗めの黒／暖色 → 温かみのあるクリムゾンベリー系アクセント（RGB 距離 >= 0.35）
+            StudioHairAppearancePreset darkWarm = CharacterHairColorMatcher.BuildMatchedHairAppearance(
+                new Color(0.09f, 0.065f, 0.055f, 1.0f),
+                new Color(0.09f, 0.065f, 0.055f, 1.0f),
+                hasShadeColor: false);
+            Assert.Greater(ColorDistanceRgb(darkWarm.BaseColor, darkWarm.HairTieColor), 0.35f, "Dark warm hair tie must stand out cleanly.");
+            Assert.Greater(darkWarm.HairTieColor.R, darkWarm.HairTieColor.B, "Dark warm hair tie should be warm-toned.");
+
+            // 明るいブロンド → 引き締まった寒色ネイビー系アクセント（RGB 距離 >= 0.45 かつ B > R）
+            StudioHairAppearancePreset blonde = CharacterHairColorMatcher.BuildMatchedHairAppearance(
+                new Color(0.90f, 0.72f, 0.36f, 1.0f),
+                new Color(0.90f, 0.72f, 0.36f, 1.0f),
+                hasShadeColor: false);
+            Assert.Greater(ColorDistanceRgb(blonde.BaseColor, blonde.HairTieColor), 0.45f, "Blonde hair tie must contrast deeply.");
+            Assert.Greater(blonde.HairTieColor.B, blonde.HairTieColor.R, "Blonde hair tie should be cool navy-toned.");
+        }
+
+        private static float ColorDistanceRgb(PresetColorRgba a, PresetColorRgba b)
+        {
+            float dr = a.R - b.R;
+            float dg = a.G - b.G;
+            float db = a.B - b.B;
+            return math.sqrt(dr * dr + dg * dg + db * db);
+        }
     }
 }

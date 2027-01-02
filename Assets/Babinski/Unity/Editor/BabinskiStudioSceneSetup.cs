@@ -301,19 +301,19 @@ namespace Babinski.Unity.Editor
             rimLight.shadows = LightShadows.None;
             rimLightGo.transform.rotation = Quaternion.Euler(20.0f, -35.0f, 0.0f);
 
-            // 3.25 Fill Directional Light（暗部の立体感を保つソフト補助光）
+            // 3.25 Fill Directional Light（暗部の立体感を保ちつつ髪の明暗コントラストを残す補助光）
             GameObject fillLightGo = new GameObject("Fill Directional Light");
             Light fillLight = fillLightGo.AddComponent<Light>();
             fillLight.type = LightType.Directional;
-            fillLight.intensity = 0.26f;
+            fillLight.intensity = 0.18f;
             fillLight.color = new Color(0.76f, 0.80f, 0.88f, 1.0f);
             fillLight.shadows = LightShadows.None;
             fillLightGo.transform.rotation = Quaternion.Euler(18.0f, -145.0f, 0.0f);
 
-            // 3.5 スタジオ環境光（MToon10 顔・白シャツの過露光を防ぎつつ暗髪へ立体感を出す Trilight 設定）
+            // 3.5 スタジオ環境光（MToon10 顔・白シャツの過露光を防ぎつつ暗髪の艶・陰影を引き締める Trilight 設定）
             RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
-            RenderSettings.ambientSkyColor = new Color(0.22f, 0.24f, 0.29f, 1.0f);
-            RenderSettings.ambientEquatorColor = new Color(0.15f, 0.16f, 0.20f, 1.0f);
+            RenderSettings.ambientSkyColor = new Color(0.19f, 0.21f, 0.26f, 1.0f);
+            RenderSettings.ambientEquatorColor = new Color(0.13f, 0.14f, 0.18f, 1.0f);
             RenderSettings.ambientGroundColor = new Color(0.09f, 0.10f, 0.13f, 1.0f);
 
             // 4. BabinskiStudio ブートストラップと GPU パイプラインアセットの自動配線
@@ -335,11 +335,11 @@ namespace Babinski.Unity.Editor
                     result.HasLocalCharacter = true;
                     result.LocalCharacterAssetPath = charAssetPath;
 
-                    // キャラの頭部中心を基準に、顔の両目・前髪・ヘアゴム・ポニーテール全体が映る前斜め 3/4 ポートレート画角へ調整
-                    Vector3 charTargetPos = headWorldPos + new Vector3(0.0f, 0.02f, -0.05f);
-                    const float charYaw = 136.0f;
+                    // キャラの頭部中心を基準に、顔の両目・前髪・ヘアゴム・ポニーテール全体（動作中の振り上げ含む）が収まる前斜め 3/4 ポートレート画角へ調整
+                    Vector3 charTargetPos = headWorldPos + new Vector3(0.0f, 0.04f, -0.06f);
+                    const float charYaw = 132.0f;
                     const float charPitch = 6.0f;
-                    const float charDistance = 1.22f;
+                    const float charDistance = 1.32f;
                     Quaternion charViewRot = Quaternion.Euler(charPitch, charYaw, 0.0f);
                     camGo.transform.position = charTargetPos + charViewRot * new Vector3(0.0f, 0.0f, -charDistance);
                     camGo.transform.LookAt(charTargetPos, Vector3.up);
