@@ -125,6 +125,7 @@ namespace Babinski.Unity.Rendering
         private Texture2D _highlightCurveLutTex;
         private Color[] _highlightCurveScratchPixels;
         private bool _highlightCurveDirty = true;
+        private bool _mpbHasSpineBuffer;
         private HairHighlightCurvePreset _lastValidatedPreset = HairHighlightCurvePreset.LegacyDefault;
 
         public StrandExpandController ExpandController => _expandController;
@@ -578,6 +579,16 @@ namespace Babinski.Unity.Rendering
                 _propertyBlock = new MaterialPropertyBlock();
             }
 
+            GraphicsBuffer spineBuffer = _expandController.BundleSpineBuffer;
+            int spineCount = _expandController.BundleSpineNodeCount;
+            bool hasSpine = spineBuffer != null && spineBuffer.IsValid() && spineCount >= 2;
+            if (!hasSpine && _mpbHasSpineBuffer)
+            {
+                // BundleSpine が無効化されたときのみ MPB をクリアし、解放済みバッファ参照の残留を防ぐ
+                _propertyBlock.Clear();
+                _mpbHasSpineBuffer = false;
+            }
+
             _propertyBlock.SetBuffer(RibbonPointsId, ribbonBuffer);
             _propertyBlock.SetInt(PointsPerStrandId, ptsPerStrand);
             _propertyBlock.SetInt(SegmentsPerStrandId, segs);
@@ -602,15 +613,16 @@ namespace Babinski.Unity.Rendering
                 _propertyBlock.SetInt(GuideNodesPerRodId, guideNodesPerRod);
             }
 
-            // _BabinskiHasBundleSpine=0 のときシェーダ側で _BabinskiBundleSpine の参照自体をスキップする
-            GraphicsBuffer spineBuffer = _expandController.BundleSpineBuffer;
-            int spineCount = _expandController.BundleSpineNodeCount;
-            bool hasSpine = spineBuffer != null && spineBuffer.IsValid() && spineCount >= 2;
             _propertyBlock.SetInt(HasBundleSpineId, hasSpine ? 1 : 0);
             if (hasSpine)
             {
                 _propertyBlock.SetBuffer(BundleSpineId, spineBuffer);
                 _propertyBlock.SetInt(BundleSpineCountId, spineCount);
+                _mpbHasSpineBuffer = true;
+            }
+            else
+            {
+                _propertyBlock.SetInt(BundleSpineCountId, 0);
             }
 
             float3 headCenterWs = float3.zero;
@@ -639,16 +651,17 @@ namespace Babinski.Unity.Rendering
                     QualitySettings.activeColorSpace);
                 _propertyBlock.SetFloat(MinPixelWidthId, _minPixelWidth);
                 _propertyBlock.SetFloat(OpacityId, _opacity);
+                HairHighlightCurveConfig hlCfg = GetCurrentHighlightCurveConfig();
                 _propertyBlock.SetFloat(BundleNormalCohesionId, _bundleNormalCohesion);
                 _propertyBlock.SetFloat(CardSurfaceAlignId, _cardSurfaceAlign);
-                _propertyBlock.SetFloat(HighlightCurveBlendId, _highlightCurveBlend);
-                _propertyBlock.SetFloat(HighlightPositionOffsetId, _highlightPositionOffset);
-                _propertyBlock.SetFloat(HighlightBandWidthId, _highlightBandWidth);
-                _propertyBlock.SetFloat(HighlightSoftnessId, _highlightSoftness);
-                _propertyBlock.SetFloat(HighlightIntensityScaleId, _highlightIntensityScale);
-                _propertyBlock.SetFloat(HighlightSecondaryCurveMixId, _highlightSecondaryCurveMix);
+                _propertyBlock.SetFloat(HighlightCurveBlendId, hlCfg.Blend);
+                _propertyBlock.SetFloat(HighlightPositionOffsetId, hlCfg.PositionOffset);
+                _propertyBlock.SetFloat(HighlightBandWidthId, hlCfg.BandWidth);
+                _propertyBlock.SetFloat(HighlightSoftnessId, hlCfg.Softness);
+                _propertyBlock.SetFloat(HighlightIntensityScaleId, hlCfg.IntensityScale);
+                _propertyBlock.SetFloat(HighlightSecondaryCurveMixId, hlCfg.SecondaryCurveMix);
 
-                bool useLut = _highlightCurveBlend > 1e-4f && _useHighlightCurveTex && _highlightCurve != null && _highlightCurve.length > 0;
+                bool useLut = hlCfg.Blend > 1e-4f && _useHighlightCurveTex && _highlightCurve != null && _highlightCurve.length > 0;
                 if (useLut)
                 {
                     EnsureAndUpdateHighlightCurveLut();

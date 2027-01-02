@@ -932,6 +932,12 @@ namespace Babinski.Unity.Editor
             for (int i = 0; i < _report.Shots.Count; i++)
             {
                 RenderComparisonShotRecord s = _report.Shots[i];
+                if (s == null || string.IsNullOrEmpty(s.ShotId))
+                {
+                    failures.Add($"Shot entry at index {i} has a null or empty ShotId.");
+                    continue;
+                }
+
                 if (!seen.Add(s.ShotId)) failures.Add($"Duplicate shot id '{s.ShotId}'.");
                 if (!s.Captured || !string.IsNullOrEmpty(s.Warning)) failures.Add($"Shot '{s.ShotId}' failed/warned: {s.Warning}");
 
@@ -941,6 +947,14 @@ namespace Babinski.Unity.Editor
                     {
                         failures.Add("Missing legacy equivalence diff metrics.");
                     }
+                    else if (!float.IsFinite(s.DiffVsLegacy.MeanAbsDiffNormalized) ||
+                             s.DiffVsLegacy.MeanAbsDiffNormalized < 0.0f ||
+                             s.DiffVsLegacy.MeanAbsDiffNormalized > 1.0f ||
+                             s.DiffVsLegacy.MaxChannelDiff < 0 ||
+                             s.DiffVsLegacy.MaxChannelDiff > 255)
+                    {
+                        failures.Add($"Legacy equivalence diff metrics invalid: maxChDiff={s.DiffVsLegacy.MaxChannelDiff}, meanAbs={s.DiffVsLegacy.MeanAbsDiffNormalized}.");
+                    }
                     // GPU ドライバ間の 1-LSB 丸め差は許容しつつ、実シェーダ分岐ズレは即座に検知する閾値
                     else if (s.DiffVsLegacy.MaxChannelDiff > 1 || s.DiffVsLegacy.MeanAbsDiffNormalized >= 0.0005f)
                     {
@@ -949,11 +963,25 @@ namespace Babinski.Unity.Editor
                 }
                 else if (s.ShotId.StartsWith("highlight_", StringComparison.Ordinal) && s.ShotId != "highlight_0_legacy_default")
                 {
-                    if (s.DiffVsLegacy == null || s.DiffVsLegacy.ChangedPixelRatio <= 0.005f)
+                    if (s.DiffVsLegacy == null ||
+                        !float.IsFinite(s.DiffVsLegacy.ChangedPixelRatio) ||
+                        s.DiffVsLegacy.ChangedPixelRatio < 0.0f ||
+                        s.DiffVsLegacy.ChangedPixelRatio > 1.0f)
                     {
-                        float ratio = s.DiffVsLegacy != null ? s.DiffVsLegacy.ChangedPixelRatio : 0.0f;
-                        failures.Add($"Highlight curve shot '{s.ShotId}' did not produce visible change (changedRatio={ratio:P3}).");
+                        failures.Add($"Highlight curve shot '{s.ShotId}' produced invalid ChangedPixelRatio.");
                     }
+                    else if (s.DiffVsLegacy.ChangedPixelRatio <= 0.005f)
+                    {
+                        failures.Add($"Highlight curve shot '{s.ShotId}' did not produce visible change (changedRatio={s.DiffVsLegacy.ChangedPixelRatio:P3}).");
+                    }
+                }
+            }
+
+            for (int i = 0; i < Shots.Length; i++)
+            {
+                if (!seen.Contains(Shots[i].ShotId))
+                {
+                    failures.Add($"Required comparison shot '{Shots[i].ShotId}' is missing.");
                 }
             }
 

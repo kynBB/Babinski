@@ -382,11 +382,13 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
             float spineSpread;
             SampleBundleSpine(uGuide, spineCenter, spineRadius, spineTangent, spineSpread);
 
+            // basePos は根元ではなく現在の弧長 uGuide 上で SampleGuideRod した評価点
+            // 肩などで逆向きに大きく分岐したロッドは無理に引っ張らず身体貫通を防止
+            float3 guidePosAtU = basePos;
             float3 rodTan = QuatRotate(baseRot, float3(0.0, 0.0, 1.0));
-            float3 toSpine = spineCenter - basePos;
+            float3 toSpine = spineCenter - guidePosAtU;
             float distToSpine = length(toSpine);
 
-            // 肩などで逆向きに大きく分岐したロッドは無理に引っ張らず身体貫通を防止
             float safeGate = smoothstep(0.20, 0.72, dot(rodTan, spineTangent)) * (1.0 - smoothstep(0.085, 0.175, distToSpine));
             float motionBoost = lerp(1.0, 1.38, saturate(spineSpread));
             float cohesionEnvelope = smoothstep(0.08, 0.46, u);
@@ -405,11 +407,14 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
             {
                 // 外殻カードをうろこ状にわずかに外側へ浮かせて Z-fighting と平坦な縁を防止
                 float3 preWorldOffset = QuatRotate(baseRot, float3(localOffset2D.x + waveLocal.x, localOffset2D.y + waveLocal.y, 0.0));
-                float3 radialFromSpine = (basePos + bundleDeltaWS + preWorldOffset) - spineCenter;
+                float3 radialFromSpine = (guidePosAtU + bundleDeltaWS + preWorldOffset) - spineCenter;
                 radialFromSpine -= spineTangent * dot(radialFromSpine, spineTangent);
                 float3 outwardDir = SafeNormalize(radialFromSpine, QuatRotate(baseRot, float3(0.0, 1.0, 0.0)));
                 bundleDeltaWS += outwardDir * (u * 0.0012 * safeGate);
             }
+
+            // 未使用警告回避（SampleBundleSpine の outRadius は将来半径制限用に保持）
+            (void)spineRadius;
         }
 
         // 5. 役割別の幅・テーパ造形（中腹で面を作り、毛先は白濁せず繊細に収束）
