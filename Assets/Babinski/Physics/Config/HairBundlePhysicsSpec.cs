@@ -27,10 +27,17 @@ namespace Babinski.Physics.Config
         /// <summary>毛先端での線密度比（根元 1.0 に対する比、既定: 0.25）。</summary>
         public float MassTipRatio;
 
-        /// <summary>毛束全体の根元曲げ剛性 EI_total,root [N*m^2]（16 本時の 1.2e-3 N*m^2 × 16 = 0.0192）。</summary>
+        /// <summary>
+        /// 毛束全体の根元曲げ剛性 EI_total,root [N*m^2]。
+        /// Issue #114 校正: 旧 1.92e-2 の 1/4（16 本時 3.0e-4 N*m^2/rod、合計 4.8e-3 N*m^2）。
+        /// 人毛単繊維（E ≈ 3.5 GPa, d ≈ 75 µm, N ≈ 80k）の実効束剛性および動的 whip 顔貫通抑止・Test4 共振のパレート最適値。
+        /// </summary>
         public float TotalBendingStiffnessRoot;
 
-        /// <summary>毛束全体の毛先曲げ剛性 EI_total,tip [N*m^2]（16 本時の 3.0e-5 N*m^2 × 16 = 4.8e-4）。</summary>
+        /// <summary>
+        /// 毛束全体の毛先曲げ剛性 EI_total,tip [N*m^2]。
+        /// Issue #114 校正: 旧 4.8e-4 の 2/3（16 本時 2.0e-5 N*m^2/rod、合計 3.2e-4 N*m^2）。
+        /// </summary>
         public float TotalBendingStiffnessTip;
 
         /// <summary>硬さスライダー倍率（0.2x - 3.0x、既定: 1.0）。</summary>
@@ -59,6 +66,7 @@ namespace Babinski.Physics.Config
 
         /// <summary>
         /// 束全体の等価根元姿勢コンプライアンス [1 / (N*m)]。
+        /// Issue #114 校正: 旧剛結合 6.25e-7 から弾性ヘアゴム相当 6.0 (N*m)^-1 へ緩和（+22° 結び目の噴水状アーチを解消）。
         /// 1 ロッドあたり値 = BundleRootOrientationCompliance * R（+Infinity 自由ヒンジは保持）。
         /// </summary>
         public float BundleRootOrientationCompliance;
@@ -73,8 +81,8 @@ namespace Babinski.Physics.Config
         {
             TotalMassKg = 0.090f,
             MassTipRatio = 0.25f,
-            TotalBendingStiffnessRoot = 1.2e-3f * ReferenceRodCount,
-            TotalBendingStiffnessTip = 3.0e-5f * ReferenceRodCount,
+            TotalBendingStiffnessRoot = 3.0e-4f * ReferenceRodCount,
+            TotalBendingStiffnessTip = 2.0e-5f * ReferenceRodCount,
             StiffnessScale = 1.0f,
             StiffnessDecayLength = 0.22f,
             TwistToBendRatio = 0.60f,
@@ -83,7 +91,7 @@ namespace Babinski.Physics.Config
             EffectiveBundleRadiusTipMeters = 0.0032f * 4.0f,
             TieDiskRadiusMeters = 0.012f,
             RestDarbouxCurvature = float3.zero,
-            BundleRootOrientationCompliance = 1.0e-5f / ReferenceRodCount,
+            BundleRootOrientationCompliance = 6.0f,
             BundleRodRepulsionCompliance = 5.0e-4f / ReferenceRodCount
         };
 
