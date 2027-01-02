@@ -532,6 +532,295 @@ namespace Babinski.Physics.Tests
             }
         }
 
+        [Test]
+        public void SolveTridiagonal_UsesDisjointPerRodScratchSlicesAndFallsBackConsistentlyOnShortScratch()
+        {
+            const int rodCount = 4;
+            const int segsPerRod = 8;
+            const float segLen = 0.02f;
+            float dt = SolverConfig.Default.FixedSubstepDt;
+            TieFrame tie = new TieFrame(new float3(0.0f, 1.50f, 0.0f), quaternion.identity);
+
+            HairProfile multiProfile = HairProfile.Default;
+            multiProfile.RodCount = rodCount;
+            multiProfile.SegmentsPerRod = segsPerRod;
+            multiProfile.LengthMeters = segsPerRod * segLen;
+
+            HairProfile singleProfile = multiProfile;
+            singleProfile.RodCount = 1;
+            singleProfile.TotalMassKg = multiProfile.TotalMassKg / rodCount;
+
+            using var multiState = new PonytailState(multiProfile, Allocator.Temp);
+            using var singleState = new PonytailState(singleProfile, Allocator.Temp);
+
+            // 1. 全 10 本のスクラッチバッファ長が TotalSegmentCount であること
+            int expectedLen = multiState.TotalSegmentCount;
+            Assert.AreEqual(rodCount * segsPerRod, expectedLen);
+            Assert.AreEqual(expectedLen, multiState.StretchScratchDirs.Length);
+            Assert.AreEqual(expectedLen, multiState.StretchScratchDiag.Length);
+            Assert.AreEqual(expectedLen, multiState.StretchScratchUpper.Length);
+            Assert.AreEqual(expectedLen, multiState.StretchScratchRhs.Length);
+            Assert.AreEqual(expectedLen, multiState.BendScratchLower.Length);
+            Assert.AreEqual(expectedLen, multiState.BendScratchDiag.Length);
+            Assert.AreEqual(expectedLen, multiState.BendScratchUpper.Length);
+            Assert.AreEqual(expectedLen, multiState.BendScratchRhs.Length);
+            Assert.AreEqual(expectedLen, multiState.BendScratchRefRotations.Length);
+            Assert.AreEqual(expectedLen, multiState.BendScratchDeltaThetas.Length);
+
+            // 2. 各ロッドへ異なる初期伸長・3D 曲げねじれを設定し、ロッド別スライス非干渉と単一ロッド 0-ULP 一致を検証
+            multiState.ResetPose(tie);
+            for (int r = 0; r < rodCount; r++)
+            {
+                float stretchFactor = 1.08f + r * 0.04f;
+                int baseNode = multiState.GetNodeIndex(r, 0);
+                float3 rootPos = multiState.Positions[baseNode];
+                for (int i = 1; i <= segsPerRod; i++)
+                {
+                    multiState.Positions[baseNode + i] = rootPos + new float3(r * 0.001f * i, 0.0f, i * segLen * stretchFactor);
+                }
+
+                for (int j = 0; j < segsPerRod; j++)
+                {
+                    int segIdx = multiState.GetSegmentIndex(r, j);
+                    quaternion q = math.normalizesafe(math.mul(
+                        quaternion.RotateX(math.radians(3.0f + r * 5.0f + j * 1.8f)),
+                        math.mul(
+                            quaternion.RotateY(math.radians(r * 2.0f + j * 0.7f)),
+                            quaternion.RotateZ(math.radians(r * 3.0f + j * 2.1f)))));
+                    multiState.Orientations[segIdx] = q;
+                    multiState.PrevOrientations[segIdx] = q;
+                }
+            }
+
+            // ロッド 0 実行後にそのスクラッチスライスを退避し、ロッド 1..3 実行後も 0-ULP 不変か確認する
+            CosseratRodConstraints.SolveAxialStretchTridiagonal(multiState, 0);
+            CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                multiState, 0, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.024f, dt);
+
+            var rod0StretchDirs = new float3[segsPerRod];
+            var rod0StretchDiag = new double[segsPerRod];
+            var rod0StretchUpper = new double[segsPerRod];
+            var rod0StretchRhs = new double[segsPerRod];
+            var rod0BendLower = new double3x3[segsPerRod];
+            var rod0BendDiag = new double3x3[segsPerRod];
+            var rod0BendUpper = new double3x3[segsPerRod];
+            var rod0BendRhs = new double3[segsPerRod];
+            var rod0BendRef = new quaternion[segsPerRod];
+            var rod0BendDelta = new float3[segsPerRod];
+
+            for (int j = 0; j < segsPerRod; j++)
+            {
+                rod0StretchDirs[j] = multiState.StretchScratchDirs[j];
+                rod0StretchDiag[j] = multiState.StretchScratchDiag[j];
+                rod0StretchUpper[j] = multiState.StretchScratchUpper[j];
+                rod0StretchRhs[j] = multiState.StretchScratchRhs[j];
+                rod0BendLower[j] = multiState.BendScratchLower[j];
+                rod0BendDiag[j] = multiState.BendScratchDiag[j];
+                rod0BendUpper[j] = multiState.BendScratchUpper[j];
+                rod0BendRhs[j] = multiState.BendScratchRhs[j];
+                rod0BendRef[j] = multiState.BendScratchRefRotations[j];
+                rod0BendDelta[j] = multiState.BendScratchDeltaThetas[j];
+            }
+
+            for (int r = 1; r < rodCount; r++)
+            {
+                CosseratRodConstraints.SolveAxialStretchTridiagonal(multiState, r);
+                CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                    multiState, r, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.024f, dt);
+            }
+
+            for (int j = 0; j < segsPerRod; j++)
+            {
+                Assert.IsTrue(math.all(math.asuint(rod0StretchDirs[j]) == math.asuint(multiState.StretchScratchDirs[j])));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0StretchDiag[j]), BitConverter.DoubleToInt64Bits(multiState.StretchScratchDiag[j]));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0StretchUpper[j]), BitConverter.DoubleToInt64Bits(multiState.StretchScratchUpper[j]));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0StretchRhs[j]), BitConverter.DoubleToInt64Bits(multiState.StretchScratchRhs[j]));
+                Assert.IsTrue(math.all(math.asuint(rod0BendDelta[j]) == math.asuint(multiState.BendScratchDeltaThetas[j])));
+                Assert.IsTrue(math.all(math.asuint(rod0BendRef[j].value) == math.asuint(multiState.BendScratchRefRotations[j].value)));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0BendRhs[j].x), BitConverter.DoubleToInt64Bits(multiState.BendScratchRhs[j].x));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0BendRhs[j].y), BitConverter.DoubleToInt64Bits(multiState.BendScratchRhs[j].y));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0BendRhs[j].z), BitConverter.DoubleToInt64Bits(multiState.BendScratchRhs[j].z));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0BendLower[j].c0.x), BitConverter.DoubleToInt64Bits(multiState.BendScratchLower[j].c0.x));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0BendDiag[j].c0.x), BitConverter.DoubleToInt64Bits(multiState.BendScratchDiag[j].c0.x));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(rod0BendUpper[j].c0.x), BitConverter.DoubleToInt64Bits(multiState.BendScratchUpper[j].c0.x));
+            }
+
+            // 独立単一ロッド版（長さ SegmentsPerRod）との 0-ULP ビット一致を検証
+            for (int r = 0; r < rodCount; r++)
+            {
+                singleState.ResetPose(tie);
+                float stretchFactor = 1.08f + r * 0.04f;
+                int multiBaseNode = multiState.GetNodeIndex(r, 0);
+                float3 rootPos = multiState.Positions[multiBaseNode];
+                singleState.Positions[0] = rootPos;
+                singleState.PrevPositions[0] = rootPos;
+                for (int i = 1; i <= segsPerRod; i++)
+                {
+                    singleState.Positions[i] = rootPos + new float3(r * 0.001f * i, 0.0f, i * segLen * stretchFactor);
+                }
+
+                for (int j = 0; j < segsPerRod; j++)
+                {
+                    quaternion q = math.normalizesafe(math.mul(
+                        quaternion.RotateX(math.radians(3.0f + r * 5.0f + j * 1.8f)),
+                        math.mul(
+                            quaternion.RotateY(math.radians(r * 2.0f + j * 0.7f)),
+                            quaternion.RotateZ(math.radians(r * 3.0f + j * 2.1f)))));
+                    singleState.Orientations[j] = q;
+                    singleState.PrevOrientations[j] = q;
+                }
+
+                CosseratRodConstraints.SolveAxialStretchTridiagonal(singleState, 0);
+                CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                    singleState, 0, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.024f, dt);
+
+                for (int i = 0; i <= segsPerRod; i++)
+                {
+                    Assert.IsTrue(
+                        math.all(math.asuint(singleState.Positions[i]) == math.asuint(multiState.Positions[multiBaseNode + i])),
+                        $"Rod {r} node {i} position diverged from single-rod execution.");
+                }
+
+                for (int j = 0; j < segsPerRod; j++)
+                {
+                    int multiSeg = multiState.GetSegmentIndex(r, j);
+                    Assert.IsTrue(
+                        math.all(math.asuint(singleState.Orientations[j].value) == math.asuint(multiState.Orientations[multiSeg].value)),
+                        $"Rod {r} seg {j} orientation diverged from single-rod execution.");
+                    Assert.IsTrue(
+                        math.all(math.asuint(singleState.LambdaStretchShear[j]) == math.asuint(multiState.LambdaStretchShear[multiSeg])),
+                        $"Rod {r} seg {j} LambdaStretchShear diverged from single-rod execution.");
+                    Assert.IsTrue(
+                        math.all(math.asuint(singleState.LambdaBendTwist[j]) == math.asuint(multiState.LambdaBendTwist[multiSeg])),
+                        $"Rod {r} seg {j} LambdaBendTwist diverged from single-rod execution.");
+                }
+
+                Assert.IsTrue(
+                    math.all(math.asuint(singleState.LambdaRootOrientation[0]) == math.asuint(multiState.LambdaRootOrientation[r])),
+                    $"Rod {r} LambdaRootOrientation diverged from single-rod execution.");
+            }
+
+            // 3. RodCount > 1 で旧サイズ SegmentsPerRod の短いスクラッチが渡された場合、rodIndex = 0 を含む全ロッドで
+            //    未確保スクラッチ（default）による GS フォールバックと 0-ULP ビット完全一致し、誤差が厳密減少すること
+            using var gsRefState = new PonytailState(multiProfile, Allocator.Temp);
+            multiState.ResetPose(tie);
+            gsRefState.ResetPose(tie);
+            for (int r = 0; r < rodCount; r++)
+            {
+                int baseNode = multiState.GetNodeIndex(r, 0);
+                float3 rootPos = multiState.Positions[baseNode];
+                for (int i = 1; i <= segsPerRod; i++)
+                {
+                    float3 stretched = rootPos + new float3(0.0f, 0.0f, i * segLen * 1.20f);
+                    multiState.Positions[baseNode + i] = stretched;
+                    gsRefState.Positions[baseNode + i] = stretched;
+                }
+
+                for (int j = 0; j < segsPerRod; j++)
+                {
+                    int segIdx = multiState.GetSegmentIndex(r, j);
+                    multiState.BendCompliances[segIdx] = 1.0e-7f;
+                    multiState.TwistCompliances[segIdx] = 1.0e-7f;
+                    gsRefState.BendCompliances[segIdx] = 1.0e-7f;
+                    gsRefState.TwistCompliances[segIdx] = 1.0e-7f;
+                    quaternion q = quaternion.RotateX(math.radians(15.0f + j * 2.0f));
+                    multiState.Orientations[segIdx] = q;
+                    multiState.PrevOrientations[segIdx] = q;
+                    gsRefState.Orientations[segIdx] = q;
+                    gsRefState.PrevOrientations[segIdx] = q;
+                }
+            }
+
+            float[] stretchErrBefore = new float[rodCount];
+            float[] bendErrBefore = new float[rodCount];
+            for (int r = 0; r < rodCount; r++)
+            {
+                int baseNode = multiState.GetNodeIndex(r, 0);
+                stretchErrBefore[r] = math.abs(math.distance(multiState.Positions[baseNode], multiState.Positions[baseNode + segsPerRod]) - multiProfile.LengthMeters);
+                bendErrBefore[r] = ComputeTotalDarbouxErrorNorm(multiState, r, tie.Rotation);
+            }
+
+            NativeArray<double> savedRefStretchDiag = gsRefState.StretchScratchDiag;
+            NativeArray<double3x3> savedRefBendUpper = gsRefState.BendScratchUpper;
+            try
+            {
+                gsRefState.StretchScratchDiag = default;
+                gsRefState.BendScratchUpper = default;
+                for (int r = 0; r < rodCount; r++)
+                {
+                    CosseratRodConstraints.SolveAxialStretchTridiagonal(gsRefState, r);
+                    CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                        gsRefState, r, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.0f, dt);
+                }
+            }
+            finally
+            {
+                gsRefState.StretchScratchDiag = savedRefStretchDiag;
+                gsRefState.BendScratchUpper = savedRefBendUpper;
+            }
+
+            NativeArray<double> savedStretchDiag = multiState.StretchScratchDiag;
+            NativeArray<double3x3> savedBendUpper = multiState.BendScratchUpper;
+            var shortStretchDiag = new NativeArray<double>(segsPerRod, Allocator.Temp);
+            var shortBendUpper = new NativeArray<double3x3>(segsPerRod, Allocator.Temp);
+            try
+            {
+                multiState.StretchScratchDiag = shortStretchDiag;
+                multiState.BendScratchUpper = shortBendUpper;
+
+                for (int r = 0; r < rodCount; r++)
+                {
+                    int rod = r;
+                    Assert.DoesNotThrow(() => CosseratRodConstraints.SolveAxialStretchTridiagonal(multiState, rod));
+                    Assert.DoesNotThrow(() => CosseratRodConstraints.SolveBendTwistAndRootTridiagonal(
+                        multiState, rod, tie.Rotation, tie.Rotation, SolverConfig.Default.RootOrientationCompliance, 0.0f, dt));
+                }
+            }
+            finally
+            {
+                multiState.StretchScratchDiag = savedStretchDiag;
+                multiState.BendScratchUpper = savedBendUpper;
+                shortStretchDiag.Dispose();
+                shortBendUpper.Dispose();
+            }
+
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(multiState));
+            for (int r = 0; r < rodCount; r++)
+            {
+                int baseNode = multiState.GetNodeIndex(r, 0);
+                for (int i = 0; i <= segsPerRod; i++)
+                {
+                    int idx = baseNode + i;
+                    Assert.IsTrue(
+                        math.all(math.asuint(gsRefState.Positions[idx]) == math.asuint(multiState.Positions[idx])),
+                        $"Short scratch fallback diverged from default-scratch GS fallback on rod {r} node {i}.");
+                }
+
+                for (int j = 0; j < segsPerRod; j++)
+                {
+                    int segIdx = multiState.GetSegmentIndex(r, j);
+                    Assert.IsTrue(
+                        math.all(math.asuint(gsRefState.Orientations[segIdx].value) == math.asuint(multiState.Orientations[segIdx].value)),
+                        $"Short scratch fallback orientation diverged on rod {r} seg {j}.");
+                    Assert.IsTrue(
+                        math.all(math.asuint(gsRefState.LambdaStretchShear[segIdx]) == math.asuint(multiState.LambdaStretchShear[segIdx])),
+                        $"Short scratch fallback LambdaStretchShear diverged on rod {r} seg {j}.");
+                    Assert.IsTrue(
+                        math.all(math.asuint(gsRefState.LambdaBendTwist[segIdx]) == math.asuint(multiState.LambdaBendTwist[segIdx])),
+                        $"Short scratch fallback LambdaBendTwist diverged on rod {r} seg {j}.");
+                }
+
+                Assert.IsTrue(
+                    math.all(math.asuint(gsRefState.LambdaRootOrientation[r]) == math.asuint(multiState.LambdaRootOrientation[r])),
+                    $"Short scratch fallback LambdaRootOrientation diverged on rod {r}.");
+
+                float stretchAfter = math.abs(math.distance(multiState.Positions[baseNode], multiState.Positions[baseNode + segsPerRod]) - multiProfile.LengthMeters);
+                float bendAfter = ComputeTotalDarbouxErrorNorm(multiState, r, tie.Rotation);
+                Assert.Less(stretchAfter, stretchErrBefore[r], $"Short stretch scratch GS fallback must reduce error on rod {r}.");
+                Assert.Less(bendAfter, bendErrBefore[r], $"Short bend scratch GS fallback must reduce error on rod {r}.");
+            }
+        }
+
         private static float ComputeTotalDarbouxErrorNorm(PonytailState state, int rodIndex, quaternion tieRot)
         {
             float sum = math.length(CosseratMath.ComputeDarbouxError(tieRot, state.Orientations[state.GetSegmentIndex(rodIndex, 0)], 0.0f, float3.zero));
