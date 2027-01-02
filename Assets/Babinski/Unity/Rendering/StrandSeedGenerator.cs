@@ -318,6 +318,67 @@ namespace Babinski.Unity.Rendering
             }
         }
 
+        /// <summary>
+        /// 前髪・サイドバング（RegionScalpBase | FlagBangs）用の StrandSeedGpu を出力配列スライスへ決定論的に生成する。
+        /// 毛束間の空間をまたぐ補間膜が出ないよう PrimaryGuideId == SecondaryGuideId（GuideBlend = 0）で各束に独立配置する。
+        /// </summary>
+        public static void GenerateFrontBangsSeedsSlice(
+            NativeArray<StrandSeedGpu> outputSeeds,
+            int startIndex,
+            int count,
+            int bangsGuideStartId,
+            int bangsCurveCount,
+            uint seedSalt = 0xB4A95001u)
+        {
+            if (!outputSeeds.IsCreated || count <= 0 || bangsCurveCount <= 0 ||
+                startIndex < 0 || startIndex > outputSeeds.Length || count > outputSeeds.Length - startIndex)
+            {
+                return;
+            }
+
+            int strandsPerLock = (count + bangsCurveCount - 1) / bangsCurveCount;
+            for (int s = 0; s < count; s++)
+            {
+                int lockLocal = s % bangsCurveCount;
+                int layer = s / bangsCurveCount;
+                uint guideId = (uint)(bangsGuideStartId + lockLocal);
+
+                uint h0 = Hash((uint)s ^ seedSalt);
+                uint h1 = Hash(h0 ^ 0x9E3779B9u);
+                uint h2 = Hash(h1 ^ 0x85EBCA6Bu);
+                uint h3 = Hash(h2 ^ 0xC2B2AE35u);
+
+                float u0 = HashToUnitFloat(h0);
+                float u1 = HashToUnitFloat(h1);
+                float u2 = HashToUnitFloat(h2);
+                float u3 = HashToUnitFloat(h3);
+
+                // 層化横分布で束幅内を均一に埋め、厚み方向（Y）は薄く丸みを持たせる
+                float stratumX = ((layer + u0) / math.max(1, strandsPerLock)) * 2.0f - 1.0f;
+                float edgeSoften = 1.0f - 0.14f * stratumX * stratumX;
+                float yArch = math.sqrt(math.max(0.0f, 1.0f - stratumX * stratumX)) * 0.55f + (u1 - 0.5f) * 0.50f;
+                float2 localOffset = new float2(stratumX * edgeSoften, math.clamp(yArch, -0.45f, 1.0f));
+
+                float lengthScale = math.lerp(0.86f, 1.04f, u2) - math.abs(stratumX) * 0.05f;
+                lengthScale = math.clamp(lengthScale, 0.82f, 1.04f);
+
+                outputSeeds[startIndex + s] = new StrandSeedGpu
+                {
+                    PrimaryGuideId = guideId,
+                    SecondaryGuideId = guideId,
+                    GuideBlend = 0.0f,
+                    LengthScale = lengthScale,
+                    RootLocalOffset = localOffset,
+                    ClumpWeight = math.lerp(0.85f, 1.35f, u3),
+                    FrizzPhase = u1 * TwoPi,
+                    FrizzAmp = math.lerp(0.25f, 0.70f, u0),
+                    RegionFlag = StrandSeedGpu.RegionScalpBase,
+                    StrandFlags = StrandSeedGpu.FlagBangs,
+                    WidthScale = math.lerp(0.85f, 1.15f, u3)
+                };
+            }
+        }
+
         private static uint Hash(uint x)
         {
             x ^= x >> 16;

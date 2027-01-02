@@ -33,6 +33,7 @@ namespace Babinski.Unity.Rendering
         public const uint RegionPonytail = 0u;
         public const uint RegionScalpBase = 1u;
         public const uint FlagFlyaway = 1u << 0;
+        public const uint FlagBangs = 1u << 1;
 
         /// <summary>主ガイドロッド ID。</summary>
         public uint PrimaryGuideId;

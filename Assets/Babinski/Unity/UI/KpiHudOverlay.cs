@@ -1380,6 +1380,7 @@ namespace Babinski.Unity.UI
             if (_baseHairController != null)
             {
                 _baseHairController.EnableBaseHair = GUILayout.Toggle(_baseHairController.EnableBaseHair, "Scalp Base Hair (Unified Ribbon)");
+                _baseHairController.EnableFrontBangs = GUILayout.Toggle(_baseHairController.EnableFrontBangs, "Front Bangs & Side Locks");
             }
 
             if (_hairTieRenderer != null)

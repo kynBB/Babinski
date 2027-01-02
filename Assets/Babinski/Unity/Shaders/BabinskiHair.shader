@@ -5,30 +5,30 @@ Shader "Babinski/URP/HairRibbon"
         [Header(Base Albedo)]
         _BaseColor ("Root / Base Color", Color) = (0.09, 0.065, 0.055, 1.0)
         _TipColor ("Tip Color", Color) = (0.14, 0.095, 0.075, 1.0)
-        _DiffuseWrap ("Diffuse Wrap", Range(0.0, 1.0)) = 0.35
+        _DiffuseWrap ("Diffuse Wrap", Range(0.0, 1.0)) = 0.22
 
         [Header(Kajiya Kay Dual Specular)]
         _PrimarySpecColor ("Primary Specular Color (White)", Color) = (0.95, 0.96, 1.0, 1.0)
-        _PrimarySpecShift ("Primary Tangent Shift", Range(-0.5, 0.5)) = -0.06
-        _PrimarySpecExponent ("Primary Specular Exponent", Range(8.0, 256.0)) = 144.0
-        _PrimarySpecIntensity ("Primary Specular Intensity", Range(0.0, 2.0)) = 0.14
+        _PrimarySpecShift ("Primary Tangent Shift", Range(-0.5, 0.5)) = -0.08
+        _PrimarySpecExponent ("Primary Specular Exponent", Range(8.0, 256.0)) = 148.0
+        _PrimarySpecIntensity ("Primary Specular Intensity", Range(0.0, 2.0)) = 0.28
 
         _SecondarySpecColor ("Secondary Specular Tint", Color) = (0.85, 0.62, 0.48, 1.0)
-        _SecondarySpecShift ("Secondary Tangent Shift", Range(-0.5, 0.5)) = 0.14
-        _SecondarySpecExponent ("Secondary Specular Exponent", Range(4.0, 128.0)) = 28.0
-        _SecondarySpecIntensity ("Secondary Specular Intensity", Range(0.0, 2.0)) = 0.18
-        _SpecShiftJitter ("Per Strand Shift Jitter", Range(0.0, 0.25)) = 0.08
+        _SecondarySpecShift ("Secondary Tangent Shift", Range(-0.5, 0.5)) = 0.12
+        _SecondarySpecExponent ("Secondary Specular Exponent", Range(4.0, 128.0)) = 48.0
+        _SecondarySpecIntensity ("Secondary Specular Intensity", Range(0.0, 2.0)) = 0.16
+        _SpecShiftJitter ("Per Strand Shift Jitter", Range(0.0, 0.25)) = 0.015
 
         [Header(Marschner TT Backlight Transmission)]
         _TransmissionColor ("Transmission Tint", Color) = (0.95, 0.58, 0.36, 1.0)
         _TransmissionPower ("Transmission Focus Power", Range(1.0, 16.0)) = 4.5
-        _TransmissionIntensity ("Transmission Intensity", Range(0.0, 2.0)) = 0.22
+        _TransmissionIntensity ("Transmission Intensity", Range(0.0, 2.0)) = 0.20
 
         [Header(Self Occlusion and Wetness)]
-        _RootOcclusion ("Root Occlusion", Range(0.0, 1.0)) = 0.42
-        _RootOcclusionLength ("Root Occlusion Length (v)", Range(0.02, 0.6)) = 0.22
-        _InnerOcclusion ("Inner Strand Occlusion", Range(0.2, 1.0)) = 0.62
-        _AmbientFill ("Ambient Color Fill", Range(0.0, 0.5)) = 0.14
+        _RootOcclusion ("Root Occlusion", Range(0.0, 1.0)) = 0.46
+        _RootOcclusionLength ("Root Occlusion Length (v)", Range(0.02, 0.6)) = 0.20
+        _InnerOcclusion ("Inner Strand Occlusion", Range(0.2, 1.0)) = 0.56
+        _AmbientFill ("Ambient Color Fill", Range(0.0, 0.5)) = 0.03
         _Wetness ("Wetness", Range(0.0, 1.0)) = 0.0
 
         [Header(Ribbon Anti Aliasing and Coverage)]
@@ -62,12 +62,40 @@ Shader "Babinski/URP/HairRibbon"
             float vCoord;
         };
 
+        struct GuideNodeGpu
+        {
+            float3 position;
+            float radius;
+            float4 rotation;
+        };
+
+        struct StrandSeedGpu
+        {
+            uint primaryGuideId;
+            uint secondaryGuideId;
+            float guideBlend;
+            float lengthScale;
+            float2 rootLocalOffset;
+            float clumpWeight;
+            float frizzPhase;
+            float frizzAmp;
+            uint regionFlag;
+            uint strandFlags;
+            float widthScale;
+        };
+
         // Compute Shader (StrandExpand.compute) 出力バッファと描画パラメータ（MaterialPropertyBlock バインド）
         StructuredBuffer<RibbonPointGpu> _BabinskiRibbonPoints;
+        StructuredBuffer<StrandSeedGpu> _BabinskiStrandSeeds;
+        StructuredBuffer<GuideNodeGpu> _BabinskiGuideNodes;
         uint _BabinskiPointsPerStrand;
         uint _BabinskiSegmentsPerStrand;
         uint _BabinskiStrandStartOffset;
         uint _BabinskiActiveStrandCount;
+        uint _BabinskiGuideRodCount;
+        uint _BabinskiGuideNodesPerRod;
+        uint _BabinskiHasStrandMeta;
+        float4 _BabinskiHeadCenterWS;
 
         // グローバル検証フラグ（Shader.SetGlobalFloat("_BabinskiSilhouetteMode", 1.0) で即座に白黒シルエット化）
         float _BabinskiSilhouetteMode;
@@ -111,11 +139,14 @@ Shader "Babinski/URP/HairRibbon"
             float3 tangentWS;
             float3 sideWS;
             float3 faceNormalWS;
+            float3 macroNormalWS;
             float vCoord;
             float uAcross;
             float coverageFade;
             float strandHash;
-            float strandRadialProxy;
+            float realRadial;
+            float clumpHash;
+            float regionKind; // 0: ponytail, 1: scalp cap, 2: bangs/side locks
         };
 
         float3 SafeNormalize3(float3 v, float3 fallback)
@@ -157,11 +188,14 @@ Shader "Babinski/URP/HairRibbon"
                 degenerate.tangentWS = float3(0.0, -1.0, 0.0);
                 degenerate.sideWS = float3(1.0, 0.0, 0.0);
                 degenerate.faceNormalWS = float3(0.0, 0.0, 1.0);
+                degenerate.macroNormalWS = float3(0.0, 0.0, 1.0);
                 degenerate.vCoord = 0.0;
                 degenerate.uAcross = 0.5;
                 degenerate.coverageFade = 0.0;
                 degenerate.strandHash = 0.0;
-                degenerate.strandRadialProxy = 0.0;
+                degenerate.realRadial = 0.0;
+                degenerate.clumpHash = 0.0;
+                degenerate.regionKind = 0.0;
                 return degenerate;
             }
 
@@ -221,25 +255,95 @@ Shader "Babinski/URP/HairRibbon"
                 clampedWidth = max(physicalWidth, 0.0010);
             }
 
+            float strandHash = HashUintToFloat(strandIdx ^ 0xA341316Cu);
+            float realRadial = HashUintToFloat(strandIdx ^ 0xC8013EA4u);
+            float clumpHash = strandHash;
+            float regionKind = 0.0;
+            float3 macroNormalWS = faceNormalWS;
+
+            if (_BabinskiHasStrandMeta > 0u)
+            {
+                StrandSeedGpu seed = _BabinskiStrandSeeds[strandIdx];
+                bool isScalp = (seed.regionFlag == 1u);
+                bool isBangs = isScalp && ((seed.strandFlags & 2u) != 0u);
+                regionKind = isBangs ? 2.0 : (isScalp ? 1.0 : 0.0);
+
+                if (isScalp)
+                {
+                    realRadial = saturate(seed.rootLocalOffset.y * 0.5 + 0.55);
+                    float3 headRadial = centerWS - _BabinskiHeadCenterWS.xyz;
+                    macroNormalWS = SafeNormalize3(headRadial, faceNormalWS);
+                    clumpHash = HashUintToFloat((seed.primaryGuideId * 2654435761u) ^ 0x51A7D00Du);
+                }
+                else if (_BabinskiGuideRodCount > 0u && _BabinskiGuideNodesPerRod >= 2u)
+                {
+                    realRadial = saturate(length(seed.rootLocalOffset));
+                    float subIdx = min(floor(frac(seed.frizzPhase * 0.4774648) * 3.0), 2.0);
+                    clumpHash = HashUintToFloat((seed.primaryGuideId * 73856093u) ^ ((uint)subIdx * 19349663u));
+
+                    uint maxRod = _BabinskiGuideRodCount - 1u;
+                    uint safeRod = min(seed.primaryGuideId, maxRod);
+                    uint lastLocal = _BabinskiGuideNodesPerRod - 1u;
+                    float f = saturate(pt.vCoord * seed.lengthScale) * (float)lastLocal;
+                    uint i1 = min((uint)floor(f), lastLocal - 1u);
+                    uint i2 = i1 + 1u;
+                    float localT = saturate(f - (float)i1);
+                    uint rodBase = safeRod * _BabinskiGuideNodesPerRod;
+                    float3 guidePos = lerp(
+                        _BabinskiGuideNodes[rodBase + i1].position,
+                        _BabinskiGuideNodes[rodBase + i2].position,
+                        localT);
+                    float3 fromGuide = centerWS - guidePos;
+                    if (dot(fromGuide, fromGuide) > 1e-8)
+                    {
+                        macroNormalWS = SafeNormalize3(fromGuide, faceNormalWS);
+                    }
+                    else
+                    {
+                        macroNormalWS = SafeNormalize3(centerWS - _BabinskiHeadCenterWS.xyz, faceNormalWS);
+                    }
+                }
+                else
+                {
+                    realRadial = saturate(length(seed.rootLocalOffset));
+                    macroNormalWS = SafeNormalize3(centerWS - _BabinskiHeadCenterWS.xyz, faceNormalWS);
+                }
+
+                // 接線と直交化して滑らかな 3D マクロボリューム法線にする
+                float3 orthoMacro = macroNormalWS - tangentWS * dot(macroNormalWS, tangentWS);
+                macroNormalWS = SafeNormalize3(orthoMacro, faceNormalWS);
+            }
+
             ExpandedRibbonVertex result = (ExpandedRibbonVertex)0;
             result.positionWS = centerWS + sideWS * (sideSign * clampedWidth * 0.5);
             result.tangentWS = tangentWS;
             result.sideWS = sideWS;
             result.faceNormalWS = faceNormalWS;
+            result.macroNormalWS = macroNormalWS;
             result.vCoord = pt.vCoord;
             result.uAcross = sideSign * 0.5 + 0.5;
             result.coverageFade = coverageFade;
-            result.strandHash = HashUintToFloat(strandIdx ^ 0xA341316Cu);
-            result.strandRadialProxy = HashUintToFloat(strandIdx ^ 0xC8013EA4u);
+            result.strandHash = strandHash;
+            result.realRadial = realRadial;
+            result.clumpHash = clumpHash;
+            result.regionKind = regionKind;
             return result;
         }
 
-        half ComputeStrandCoverageAlpha(float coverageFade, float uAcross, float vCoord)
+        half ComputeStrandCoverageAlpha(float coverageFade, float uAcross, float vCoord, float regionKind)
         {
-            float crossOffset = uAcross * 2.0 - 1.0;
-            float edgeProfile = saturate(1.0 - crossOffset * crossOffset * 0.28);
+            // 退化／範囲外リボン（coverageFade <= 0）は必ず alpha = 0 を返して破綻三角形を完全破棄する
+            if (coverageFade <= 0.0)
+            {
+                return (half)0.0;
+            }
+
+            float absCross = abs(uAcross * 2.0 - 1.0);
+            float edgeProfile = 1.0 - smoothstep(0.68, 1.0, absCross) * 0.25;
+            float stableFade = lerp(1.0, coverageFade, 0.25);
             float tipFade = smoothstep(1.0, 0.94, vCoord);
-            return saturate((half)(coverageFade * edgeProfile * tipFade) * _Opacity);
+            float rootFade = (regionKind > 0.5) ? smoothstep(0.0, 0.03, vCoord) : 1.0;
+            return saturate((half)(stableFade * edgeProfile * tipFade * rootFade) * _Opacity);
         }
 
         // リボン幅方向 uAcross in [0, 1] から疑似円柱法線を復元する（ForwardLit / DepthNormals 共通）
@@ -283,8 +387,10 @@ Shader "Babinski/URP/HairRibbon"
                 float3 tangentWS : TEXCOORD1;
                 float3 sideWS : TEXCOORD2;
                 float3 faceNormalWS : TEXCOORD3;
-                float4 uvFadeHash : TEXCOORD4; // x: uAcross, y: vCoord, z: coverageFade, w: strandHash
-                float2 radialFog : TEXCOORD5;  // x: strandRadialProxy, y: fogFactor
+                float4 uvFadeHash : TEXCOORD4;       // x: uAcross, y: vCoord, z: coverageFade, w: strandHash
+                float2 radialFog : TEXCOORD5;        // x: realRadial, y: fogFactor
+                float4 macroNormalClump : TEXCOORD6; // xyz: macroNormalWS, w: clumpHash
+                float regionKind : TEXCOORD7;
             };
 
             VaryingsForward VertForward(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
@@ -298,7 +404,9 @@ Shader "Babinski/URP/HairRibbon"
                 o.sideWS = v.sideWS;
                 o.faceNormalWS = v.faceNormalWS;
                 o.uvFadeHash = float4(v.uAcross, v.vCoord, v.coverageFade, v.strandHash);
-                o.radialFog = float2(v.strandRadialProxy, ComputeFogFactor(o.positionCS.z));
+                o.radialFog = float2(v.realRadial, ComputeFogFactor(o.positionCS.z));
+                o.macroNormalClump = float4(v.macroNormalWS, v.clumpHash);
+                o.regionKind = v.regionKind;
                 return o;
             }
 
@@ -312,7 +420,7 @@ Shader "Babinski/URP/HairRibbon"
                 float3 halfVec = SafeNormalize3(lightDir + viewDir, viewDir);
                 float dotTH = dot(shiftedTangent, halfVec);
                 float sinTH = sqrt(saturate(1.0 - dotTH * dotTH));
-                float dirAtten = smoothstep(-1.0, 0.0, dotTH);
+                float dirAtten = smoothstep(-0.35, 0.15, dotTH);
                 return dirAtten * pow(max(sinTH, 1e-4), exponent);
             }
 
@@ -320,10 +428,11 @@ Shader "Babinski/URP/HairRibbon"
                 Light light,
                 half3 baseAlbedo,
                 float3 tangentWS,
-                float3 cylNormalWS,
+                float3 shadingNormalWS,
+                float3 specNormalWS,
                 float3 viewDirWS,
                 float vCoord,
-                float strandHash,
+                float clumpHash,
                 half wetness,
                 half occlusion)
             {
@@ -331,38 +440,47 @@ Shader "Babinski/URP/HairRibbon"
                 half shadowAtten = light.distanceAttenuation * light.shadowAttenuation;
                 half3 radiance = light.color * shadowAtten;
 
-                // 1. Kajiya-Kay 拡散反射（sin(T, L) ＋ラップ拡散）
+                // 1. 3D マクロ法線ベースの滑らかな拡散陰影＋多重散乱シャドウ彩度維持
                 float dotTL = dot(tangentWS, L);
                 float sinTL = sqrt(saturate(1.0 - dotTL * dotTL));
-                float wrapNdotL = saturate((dot(cylNormalWS, L) + _DiffuseWrap) / (1.0 + _DiffuseWrap));
-                half diffuseTerm = (half)lerp(wrapNdotL, sinTL, 0.55);
-                half3 diffuse = baseAlbedo * diffuseTerm * radiance * occlusion;
+                float ndotl = dot(shadingNormalWS, L);
+                float halfLambert = saturate(ndotl * 0.5 + 0.5);
+                float wrapNdotL = saturate((ndotl + _DiffuseWrap) / (1.0 + _DiffuseWrap));
+                float diffuseTerm = lerp(wrapNdotL, sinTL * lerp(0.32, 1.0, halfLambert), 0.28);
 
-                // 2. Kajiya-Kay Dual Specular（プライマリ白色＋セカンダリ毛髪色シフト、湿り気で艶を強調）
-                float jitter = (strandHash - 0.5) * _SpecShiftJitter;
-                float3 tPrimary = BabinskiShiftTangent(tangentWS, cylNormalWS, _PrimarySpecShift + jitter);
-                float3 tSecondary = BabinskiShiftTangent(tangentWS, cylNormalWS, _SecondarySpecShift + jitter * 1.25);
+                half3 richShadowAlbedo = pow(max(baseAlbedo, (half3)1e-4), (half)1.28) * (half)1.15;
+                half3 diffuseAlbedo = lerp(richShadowAlbedo, baseAlbedo, (half)smoothstep(0.12, 0.78, diffuseTerm));
+                half3 diffuse = diffuseAlbedo * (half)diffuseTerm * radiance * occlusion;
 
-                float wetSpecBoost = lerp(1.0, 1.65, wetness);
-                float wetExpBoost = lerp(1.0, 1.45, wetness);
+                // 2. Kajiya-Kay Dual Specular（滑らかな天使の輪＋毛束単位の微シフト）
+                float jitter = (clumpHash - 0.5) * _SpecShiftJitter;
+                float3 tPrimary = BabinskiShiftTangent(tangentWS, specNormalWS, _PrimarySpecShift + jitter);
+                float3 tSecondary = BabinskiShiftTangent(tangentWS, specNormalWS, _SecondarySpecShift + jitter * 1.15);
+
+                float wetSpecBoost = lerp(1.0, 1.60, wetness);
+                float wetExpBoost = lerp(1.0, 1.40, wetness);
 
                 float specPrimary = KajiyaKaySpecular(tPrimary, viewDirWS, L, _PrimarySpecExponent * wetExpBoost);
                 float specSecondary = KajiyaKaySpecular(tSecondary, viewDirWS, L, _SecondarySpecExponent);
 
                 half3 scatterTint = lerp(baseAlbedo, sqrt(max(baseAlbedo, (half3)1e-4)), (half)0.45);
                 half3 primaryColor = _PrimarySpecColor.rgb * (_PrimarySpecIntensity * wetSpecBoost);
-                half3 secondaryColor = (_SecondarySpecColor.rgb * scatterTint) * (_SecondarySpecIntensity * lerp(1.0, 0.75, wetness));
-                half specAtten = (half)(sinTL * saturate(dot(cylNormalWS, L) * 0.65 + 0.35));
-                half3 specular = (primaryColor * (half)specPrimary + secondaryColor * (half)specSecondary) * radiance * lerp(occlusion, (half)1.0, (half)0.35) * specAtten;
+                half3 secondaryColor = (_SecondarySpecColor.rgb * scatterTint) * (_SecondarySpecIntensity * lerp(1.0, 0.78, wetness));
+                half specAtten = (half)(sinTL * smoothstep(-0.18, 0.52, dot(specNormalWS, L)));
+                half3 specular = (primaryColor * (half)specPrimary + secondaryColor * (half)specSecondary) * radiance * lerp(occlusion, (half)1.0, (half)0.45) * specAtten;
 
-                // 3. Marschner 近似 透過（TT）バックライト項（逆光時の透け感）
+                // 3. Marschner 近似 透過（TT）バックライト項＋微細なフレネルリム分離
                 float backAlign = saturate(dot(viewDirWS, -L));
                 float ttLobe = pow(max(backAlign, 1e-4), _TransmissionPower) * lerp(0.35, 1.0, sinTL);
                 float tipTransmission = lerp(0.55, 1.0, smoothstep(0.25, 0.95, vCoord));
                 half3 transRadiance = light.color * light.distanceAttenuation * lerp((half)0.28, (half)1.0, light.shadowAttenuation);
                 half3 transmission = (_TransmissionColor.rgb * scatterTint) * (_TransmissionIntensity * (half)(ttLobe * tipTransmission)) * transRadiance;
 
-                return diffuse + specular + transmission;
+                float ndotv = saturate(dot(shadingNormalWS, viewDirWS));
+                float fresnelRim = pow(max(1.0 - ndotv, 1e-4), 3.6) * smoothstep(-0.25, 0.65, -ndotl);
+                half3 rimGlow = lerp(scatterTint, _PrimarySpecColor.rgb, (half)0.35) * (half)(fresnelRim * 0.22) * transRadiance;
+
+                return diffuse + specular + transmission + rimGlow;
             }
 
             half4 FragForward(VaryingsForward input) : SV_Target
@@ -371,9 +489,12 @@ Shader "Babinski/URP/HairRibbon"
                 float vCoord = input.uvFadeHash.y;
                 float coverageFade = input.uvFadeHash.z;
                 float strandHash = input.uvFadeHash.w;
-                float strandRadial = input.radialFog.x;
+                float realRadial = input.radialFog.x;
+                float3 macroNormalWS = SafeNormalize3(input.macroNormalClump.xyz, SafeNormalize3(input.faceNormalWS, float3(0.0, 0.0, 1.0)));
+                float clumpHash = input.macroNormalClump.w;
+                float regionKind = input.regionKind;
 
-                half alpha = ComputeStrandCoverageAlpha(coverageFade, uAcross, vCoord);
+                half alpha = ComputeStrandCoverageAlpha(coverageFade, uAcross, vCoord, regionKind);
                 // 検証用・白黒シルエットモード（AlphaToMask 4x MSAA でのグレー帯化を防ぐため、閾値クリップ後に alpha=1.0 の完全黒出力）
                 if (_BabinskiSilhouetteMode > 0.5)
                 {
@@ -389,20 +510,24 @@ Shader "Babinski/URP/HairRibbon"
                 float3 sideWS = SafeNormalize3(input.sideWS, float3(1.0, 0.0, 0.0));
                 float3 faceNormalWS = SafeNormalize3(input.faceNormalWS, viewDirWS);
 
-                // リボン幅方向へ疑似円柱法線を復元し、陰影の立体感と DepthNormals パスの法線を一致させる
+                // リボン疑似円柱法線と 3D マクロボリューム法線を融合し、ちらつきを抑えつつ立体的な艶・陰影を生成
                 float3 cylNormalWS = ComputeCylindricalNormalWS(sideWS, faceNormalWS, uAcross);
+                float3 shadingNormalWS = SafeNormalize3(lerp(cylNormalWS, macroNormalWS, 0.84), cylNormalWS);
+                float3 specNormalWS = SafeNormalize3(lerp(cylNormalWS, macroNormalWS, 0.90), macroNormalWS);
 
                 half wetness = saturate(_Wetness);
 
-                // 根元→毛先グラデーション＋ストランド微個体差＋湿り気暗化
+                // 根元→毛先グラデーション＋毛束コヒーレントな微個体差＋湿り気暗化（砂嵐ノイズを除去）
                 half3 rawAlbedo = lerp(_BaseColor.rgb, _TipColor.rgb, (half)smoothstep(0.25, 1.0, vCoord));
-                half strandTint = (half)lerp(0.88, 1.12, strandHash);
+                half strandTint = (half)(lerp(0.92, 1.08, clumpHash) * lerp(0.96, 1.04, strandHash));
                 half wetDarken = (half)lerp(1.0, 0.58, wetness);
                 half3 baseAlbedo = rawAlbedo * strandTint * wetDarken;
 
-                // 根元オクルージョン＋内側ストランド簡易セルフオクルージョン
-                half rootAo = (half)lerp(_RootOcclusion, 1.0, smoothstep(0.0, max(_RootOcclusionLength, 0.01), vCoord));
-                half innerAo = (half)lerp(_InnerOcclusion, 1.0, strandRadial);
+                // 根元オクルージョン＋実半径ベースの内側セルフオクルージョン
+                half rootAo = (regionKind > 0.5)
+                    ? (half)lerp(0.76, 1.0, smoothstep(0.0, 0.22, vCoord))
+                    : (half)lerp(_RootOcclusion, 1.0, smoothstep(0.0, max(_RootOcclusionLength, 0.01), vCoord));
+                half innerAo = (half)lerp(_InnerOcclusion, 1.0, smoothstep(0.10, 0.92, realRadial));
                 half occlusion = rootAo * innerAo;
 
                 // URP メインライト＋シャドウマップ受信（Cascade / ScreenSpace 両対応）
@@ -417,10 +542,11 @@ Shader "Babinski/URP/HairRibbon"
                     mainLight,
                     baseAlbedo,
                     tangentWS,
-                    cylNormalWS,
+                    shadingNormalWS,
+                    specNormalWS,
                     viewDirWS,
                     vCoord,
-                    strandHash,
+                    clumpHash,
                     wetness,
                     occlusion);
 
@@ -434,23 +560,28 @@ Shader "Babinski/URP/HairRibbon"
                         addLight,
                         baseAlbedo,
                         tangentWS,
-                        cylNormalWS,
+                        shadingNormalWS,
+                        specNormalWS,
                         viewDirWS,
                         vCoord,
-                        strandHash,
+                        clumpHash,
                         wetness,
                         occlusion);
                 }
                 #endif
 
-                // 環境光（SH アンビエント＋色潰れ防止フィル × 根元＆内側 AO）
-                half3 ambient = (SampleSH(cylNormalWS) + (half3)_AmbientFill) * baseAlbedo * lerp((half)0.62, (half)1.0, occlusion);
+                // 環境光（SH アンビエント＋最小限の色潰れ防止フィル × 根元＆内側 AO）
+                half3 ambient = (SampleSH(shadingNormalWS) + (half3)_AmbientFill) * baseAlbedo * lerp((half)0.58, (half)1.0, occlusion);
                 color += ambient;
 
                 color = MixFog(color, input.radialFog.y);
-                float ign = frac(52.9829189 * frac(dot(input.positionCS.xy, float2(0.06711056, 0.00583715))));
-                half dither = (half)((frac(ign + strandHash) - 0.5) * 0.12);
-                half ditheredAlpha = saturate(alpha + dither);
+                half ditheredAlpha = alpha;
+                if (alpha < (half)0.95)
+                {
+                    float ign = frac(52.9829189 * frac(dot(input.positionCS.xy, float2(0.06711056, 0.00583715))));
+                    half dither = (half)((frac(ign + clumpHash) - 0.5) * 0.04);
+                    ditheredAlpha = saturate(alpha + dither);
+                }
                 return half4(color, ditheredAlpha);
             }
             ENDHLSL
@@ -480,7 +611,7 @@ Shader "Babinski/URP/HairRibbon"
             struct VaryingsShadow
             {
                 float4 positionCS : SV_POSITION;
-                float3 uvFade : TEXCOORD0; // x: uAcross, y: vCoord, z: coverageFade
+                float4 uvFade : TEXCOORD0; // x: uAcross, y: vCoord, z: coverageFade, w: regionKind
             };
 
             VaryingsShadow VertShadow(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
@@ -502,13 +633,13 @@ Shader "Babinski/URP/HairRibbon"
 
                 VaryingsShadow o;
                 o.positionCS = posCS;
-                o.uvFade = float3(v.uAcross, v.vCoord, v.coverageFade);
+                o.uvFade = float4(v.uAcross, v.vCoord, v.coverageFade, v.regionKind);
                 return o;
             }
 
             half4 FragShadow(VaryingsShadow input) : SV_Target
             {
-                half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y);
+                half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y, input.uvFade.w);
                 clip(alpha - _AlphaCutoff);
                 return 0;
             }
@@ -532,7 +663,7 @@ Shader "Babinski/URP/HairRibbon"
             struct VaryingsDepth
             {
                 float4 positionCS : SV_POSITION;
-                float3 uvFade : TEXCOORD0;
+                float4 uvFade : TEXCOORD0;
             };
 
             VaryingsDepth VertDepth(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
@@ -540,13 +671,13 @@ Shader "Babinski/URP/HairRibbon"
                 ExpandedRibbonVertex v = ExpandRibbonVertex(vertexID, instanceID, float3(0.0, 0.0, 0.0), false);
                 VaryingsDepth o;
                 o.positionCS = TransformWorldToHClip(v.positionWS);
-                o.uvFade = float3(v.uAcross, v.vCoord, v.coverageFade);
+                o.uvFade = float4(v.uAcross, v.vCoord, v.coverageFade, v.regionKind);
                 return o;
             }
 
             half FragDepth(VaryingsDepth input) : SV_Target
             {
-                half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y);
+                half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y, input.uvFade.w);
                 clip(alpha - _AlphaCutoff);
                 return 0;
             }
@@ -571,7 +702,7 @@ Shader "Babinski/URP/HairRibbon"
                 float4 positionCS : SV_POSITION;
                 float3 sideWS : TEXCOORD0;
                 float3 faceNormalWS : TEXCOORD1;
-                float3 uvFade : TEXCOORD2;
+                float4 uvFade : TEXCOORD2;
             };
 
             VaryingsDepthNormals VertDepthNormals(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
@@ -581,13 +712,13 @@ Shader "Babinski/URP/HairRibbon"
                 o.positionCS = TransformWorldToHClip(v.positionWS);
                 o.sideWS = v.sideWS;
                 o.faceNormalWS = v.faceNormalWS;
-                o.uvFade = float3(v.uAcross, v.vCoord, v.coverageFade);
+                o.uvFade = float4(v.uAcross, v.vCoord, v.coverageFade, v.regionKind);
                 return o;
             }
 
             half4 FragDepthNormals(VaryingsDepthNormals input) : SV_Target
             {
-                half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y);
+                half alpha = ComputeStrandCoverageAlpha(input.uvFade.z, input.uvFade.x, input.uvFade.y, input.uvFade.w);
                 clip(alpha - _AlphaCutoff);
                 // ForwardLit と共通の疑似円柱法線を出力し、SSAO 等の画面空間エフェクトとの法線整合性を保つ
                 float3 cylNormalWS = ComputeCylindricalNormalWS(input.sideWS, input.faceNormalWS, input.uvFade.x);

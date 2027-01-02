@@ -22,6 +22,12 @@ namespace Babinski.Unity.Rendering
 
         private static readonly int SilhouetteModeGlobalId = Shader.PropertyToID(GlobalSilhouettePropertyName);
         private static readonly int RibbonPointsId = Shader.PropertyToID("_BabinskiRibbonPoints");
+        private static readonly int StrandSeedsId = Shader.PropertyToID("_BabinskiStrandSeeds");
+        private static readonly int GuideNodesId = Shader.PropertyToID("_BabinskiGuideNodes");
+        private static readonly int GuideRodCountId = Shader.PropertyToID("_BabinskiGuideRodCount");
+        private static readonly int GuideNodesPerRodId = Shader.PropertyToID("_BabinskiGuideNodesPerRod");
+        private static readonly int HasStrandMetaId = Shader.PropertyToID("_BabinskiHasStrandMeta");
+        private static readonly int HeadCenterWsId = Shader.PropertyToID("_BabinskiHeadCenterWS");
         private static readonly int PointsPerStrandId = Shader.PropertyToID("_BabinskiPointsPerStrand");
         private static readonly int SegmentsPerStrandId = Shader.PropertyToID("_BabinskiSegmentsPerStrand");
         private static readonly int StrandStartOffsetId = Shader.PropertyToID("_BabinskiStrandStartOffset");
@@ -391,6 +397,37 @@ namespace Babinski.Unity.Rendering
             _propertyBlock.SetInt(StrandStartOffsetId, strandStartOffset);
             _propertyBlock.SetInt(ActiveStrandCountId, activeStrands);
             _propertyBlock.SetFloat(WetnessId, Wetness);
+
+            GraphicsBuffer seedBuffer = _expandController.StrandSeedBuffer;
+            GraphicsBuffer guideBuffer = _expandController.GuideNodeBuffer;
+            int guideRodCount = _expandController.GuideRodCount;
+            int guideNodesPerRod = _expandController.GuideNodesPerRod;
+            bool hasMeta = seedBuffer != null && seedBuffer.IsValid() &&
+                           guideBuffer != null && guideBuffer.IsValid() &&
+                           guideRodCount > 0 && guideNodesPerRod >= 2;
+
+            _propertyBlock.SetInt(HasStrandMetaId, hasMeta ? 1 : 0);
+            if (hasMeta)
+            {
+                _propertyBlock.SetBuffer(StrandSeedsId, seedBuffer);
+                _propertyBlock.SetBuffer(GuideNodesId, guideBuffer);
+                _propertyBlock.SetInt(GuideRodCountId, guideRodCount);
+                _propertyBlock.SetInt(GuideNodesPerRodId, guideNodesPerRod);
+            }
+
+            float3 headCenterWs = float3.zero;
+            if (_expandController.BaseHairController != null &&
+                _expandController.BaseHairController.TryGetHeadCenterWorld(out float3 resolvedHeadCenter))
+            {
+                headCenterWs = resolvedHeadCenter;
+            }
+            else
+            {
+                Vector3 boundsCenter = _expandController.WorldBounds.center;
+                headCenterWs = new float3(boundsCenter.x, boundsCenter.y, boundsCenter.z);
+            }
+
+            _propertyBlock.SetVector(HeadCenterWsId, new Vector4(headCenterWs.x, headCenterWs.y, headCenterWs.z, 1.0f));
 
             if (_hairMaterialOverride == null)
             {

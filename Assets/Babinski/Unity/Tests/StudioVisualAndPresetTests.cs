@@ -504,5 +504,135 @@ namespace Babinski.Unity.Tests
                 UnityEngine.Object.DestroyImmediate(tex);
             }
         }
+
+        [Test]
+        public void ProceduralBangsGenerator_ProducesValidCurvesStrictlyOutsideHeadEllipsoid()
+        {
+            float3 headCenter = new float3(0.0f, 0.1320f, -0.0036f);
+            float3 headRadii = new float3(0.1143f, 0.1138f, 0.1261f);
+            const int nodesPerCurve = 21;
+
+            BaseHairGuideNode[] buffer = new BaseHairGuideNode[ProceduralBangsGenerator.DefaultBangsCurveCount * nodesPerCurve];
+            int count = ProceduralBangsGenerator.GenerateHeadLocalBangsCurves(
+                headCenter,
+                headRadii,
+                nodesPerCurve,
+                buffer);
+
+            Assert.AreEqual(ProceduralBangsGenerator.DefaultBangsCurveCount, count);
+
+            int totalNodes = count * nodesPerCurve;
+            for (int i = 0; i < totalNodes; i++)
+            {
+                BaseHairGuideNode node = buffer[i];
+                Assert.IsTrue(math.all(math.isfinite(node.LocalPosition)), $"Non-finite position at node {i}.");
+                Assert.IsTrue(math.all(math.isfinite(node.LocalRotation.value)), $"Non-finite rotation at node {i}.");
+                Assert.AreEqual(1.0f, math.length(node.LocalRotation.value), 1e-3f, $"Non-unit quaternion at node {i}.");
+                Assert.Greater(node.Radius, 0.0f);
+
+                float dist = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(node.LocalPosition, headCenter, headRadii);
+                Assert.GreaterOrEqual(dist, 0.0020f, $"Bangs node {i} violates minimum head ellipsoid clearance.");
+            }
+
+            // バッファ容量不足時も例外や範囲外アクセスなく安全に切り詰めること
+            BaseHairGuideNode[] smallBuf = new BaseHairGuideNode[3 * nodesPerCurve];
+            int truncated = ProceduralBangsGenerator.GenerateHeadLocalBangsCurves(headCenter, headRadii, nodesPerCurve, smallBuf);
+            Assert.AreEqual(3, truncated);
+
+            Assert.AreEqual(0, ProceduralBangsGenerator.GenerateHeadLocalBangsCurves(headCenter, headRadii, nodesPerCurve, null));
+            Assert.AreEqual(0, ProceduralBangsGenerator.GenerateHeadLocalBangsCurves(headCenter, headRadii, nodesPerCurve, smallBuf, outputNodeOffset: -1));
+        }
+
+        [Test]
+        public void StrandSeedGenerator_GenerateFrontBangsSeedsSlice_SetsFlagBangsAndZeroCrossLockBlend()
+        {
+            const int bangsCount = 1400;
+            const int bangsGuideStart = 112;
+            const int bangsCurves = ProceduralBangsGenerator.DefaultBangsCurveCount;
+
+            NativeArray<StrandSeedGpu> seeds = new NativeArray<StrandSeedGpu>(bangsCount, Allocator.Temp);
+            try
+            {
+                StrandSeedGenerator.GenerateFrontBangsSeedsSlice(seeds, 0, bangsCount, bangsGuideStart, bangsCurves);
+                HashSet<uint> seenGuides = new HashSet<uint>();
+                for (int i = 0; i < bangsCount; i++)
+                {
+                    StrandSeedGpu s = seeds[i];
+                    Assert.AreEqual(StrandSeedGpu.RegionScalpBase, s.RegionFlag);
+                    Assert.AreEqual(StrandSeedGpu.FlagBangs, s.StrandFlags & StrandSeedGpu.FlagBangs);
+                    Assert.AreEqual(s.PrimaryGuideId, s.SecondaryGuideId, "Bangs must not blend across separate locks.");
+                    Assert.AreEqual(0.0f, s.GuideBlend, 1e-6f);
+                    Assert.GreaterOrEqual(s.PrimaryGuideId, (uint)bangsGuideStart);
+                    Assert.Less(s.PrimaryGuideId, (uint)(bangsGuideStart + bangsCurves));
+                    seenGuides.Add(s.PrimaryGuideId);
+                }
+
+                Assert.AreEqual(bangsCurves, seenGuides.Count);
+            }
+            finally
+            {
+                if (seeds.IsCreated)
+                {
+                    seeds.Dispose();
+                }
+            }
+        }
+
+        [Test]
+        public void ScalpBaseHairController_EnableFrontBangsToggle_RebuildsOnToggleAndIgnoresVolumeSweep()
+        {
+            GameObject go = new GameObject("Babinski_FrontBangsToggleTest");
+            PonytailSimulationRunner runner = null;
+            StrandExpandController expand = null;
+            try
+            {
+                StandardMotionDriver motionDriver = go.AddComponent<StandardMotionDriver>();
+                runner = go.AddComponent<PonytailSimulationRunner>();
+                ScalpBaseHairController baseHair = go.AddComponent<ScalpBaseHairController>();
+                expand = go.AddComponent<StrandExpandController>();
+
+                runner.SetMotionDriver(motionDriver);
+                runner.ResetSimulation();
+                baseHair.Configure(runner);
+                expand.Configure(runner, null, baseHair);
+
+                int nodesPerRod = runner.State.NodesPerRod;
+
+                baseHair.EnableFrontBangs = true;
+                int curvesWithBangs = baseHair.EnsureGuideCurvesUpToDate(nodesPerRod);
+                int rebuilds1 = baseHair.CurveRebuildCount;
+                Assert.AreEqual(ProceduralBangsGenerator.DefaultBangsCurveCount, baseHair.FrontBangsCurveCount);
+                Assert.AreEqual(baseHair.ScalpCapCurveCount + ProceduralBangsGenerator.DefaultBangsCurveCount, curvesWithBangs);
+                Assert.Greater(baseHair.FrontBangsStrandCount, 0);
+
+                // 毛量変更でガイド再計算ゼロ
+                expand.ActiveStrandCount = 4000;
+                Assert.AreEqual(curvesWithBangs, baseHair.EnsureGuideCurvesUpToDate(nodesPerRod));
+                Assert.AreEqual(rebuilds1, baseHair.CurveRebuildCount);
+                expand.ActiveStrandCount = 12000;
+                Assert.AreEqual(curvesWithBangs, baseHair.EnsureGuideCurvesUpToDate(nodesPerRod));
+                Assert.AreEqual(rebuilds1, baseHair.CurveRebuildCount);
+
+                // 前髪トグル OFF で再構築され、前髪ガイド・本数が 0 になること
+                baseHair.EnableFrontBangs = false;
+                int curvesNoBangs = baseHair.EnsureGuideCurvesUpToDate(nodesPerRod);
+                Assert.AreEqual(rebuilds1 + 1, baseHair.CurveRebuildCount);
+                Assert.AreEqual(0, baseHair.FrontBangsCurveCount);
+                Assert.AreEqual(0, baseHair.FrontBangsStrandCount);
+                Assert.AreEqual(baseHair.ScalpCapCurveCount, curvesNoBangs);
+            }
+            finally
+            {
+                try
+                {
+                    if (expand != null) expand.ReleaseBuffers();
+                }
+                finally
+                {
+                    if (runner != null && runner.Solver != null) runner.Solver.Dispose();
+                    UnityEngine.Object.DestroyImmediate(go);
+                }
+            }
+        }
     }
 }
