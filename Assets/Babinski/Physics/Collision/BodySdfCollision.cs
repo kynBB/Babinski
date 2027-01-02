@@ -175,6 +175,32 @@ namespace Babinski.Physics.Collision
                 return result;
             }
 
+            for (int r = 0; r < buffers.RodCount; r++)
+            {
+                BodySdfProjectionResult rodRes = ProjectRod(ref buffers, r, in evaluatedRig, in config, useSafeSpheres);
+                result.AnyMoved |= rodRes.AnyMoved;
+                result.AnyPenetrationOrNonFinite |= rodRes.AnyPenetrationOrNonFinite;
+                result.SafeSphereSkippedNodes += rodRes.SafeSphereSkippedNodes;
+                result.SafeSphereSkippedMidpoints += rodRes.SafeSphereSkippedMidpoints;
+            }
+
+            return result;
+        }
+
+        internal static BodySdfProjectionResult ProjectRod(
+            ref PonytailStateBuffers buffers,
+            int r,
+            in EvaluatedBodySdfRig evaluatedRig,
+            in SolverConfig config,
+            bool useSafeSpheres)
+        {
+            BodySdfProjectionResult result = default;
+            if (evaluatedRig.PrimitiveCount <= 0)
+            {
+                result.AnyMoved = ReleaseAllBodyContactsForRod(ref buffers, r);
+                return result;
+            }
+
             float muStatic = config.BodyStaticFriction;
             float muDynamic = config.BodyDynamicFriction;
             float clearance = math.max(0.0f, config.BodySurfaceClearanceMeters);
@@ -188,8 +214,10 @@ namespace Babinski.Physics.Collision
                 buffers.SdfSafeSphereNodes.Length >= buffers.TotalNodeCount &&
                 (!projectMidpoints || (buffers.SdfSafeSphereMidpoints.IsCreated && buffers.SdfSafeSphereMidpoints.Length >= buffers.TotalSegmentCount));
 
-            // この Project パスでの接触消滅判定のため、既存アクティブスロットの ActiveInCurrentPass を 0 にリセット（O(アクティブ接触数)）
-            for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
+            // この ProjectRod パスでの接触消滅判定のため、自ロッドの既存アクティブスロットの ActiveInCurrentPass を 0 にリセット
+            int nodeStart = r * buffers.NodesPerRod;
+            int nodeEnd = nodeStart + buffers.NodesPerRod;
+            for (int nodeIdx = nodeStart; nodeIdx < nodeEnd; nodeIdx++)
             {
                 int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
                 if (slotCount <= 0)
@@ -206,10 +234,8 @@ namespace Babinski.Physics.Collision
                 }
             }
 
-            for (int r = 0; r < buffers.RodCount; r++)
-            {
-                // 1. セグメント中点の事前押し出し＋接触面別摩擦（鎖骨・肩の曲面稜線への弦食い込み防止、任意有効）
-                if (projectMidpoints)
+            // 1. セグメント中点の事前押し出し＋接触面別摩擦（鎖骨・肩の曲面稜線への弦食い込み防止、任意有効）
+            if (projectMidpoints)
                 {
                     for (int i = 0; i < buffers.SegmentsPerRod; i++)
                     {
@@ -520,7 +546,6 @@ namespace Babinski.Physics.Collision
                         result.AnyMoved = true;
                     }
                 }
-            }
 
             return result;
         }
@@ -1007,7 +1032,20 @@ namespace Babinski.Physics.Collision
         private static bool ReleaseAllBodyContacts(ref PonytailStateBuffers buffers)
         {
             bool anyMoved = false;
-            for (int nodeIdx = 0; nodeIdx < buffers.TotalNodeCount; nodeIdx++)
+            for (int r = 0; r < buffers.RodCount; r++)
+            {
+                anyMoved |= ReleaseAllBodyContactsForRod(ref buffers, r);
+            }
+
+            return anyMoved;
+        }
+
+        private static bool ReleaseAllBodyContactsForRod(ref PonytailStateBuffers buffers, int rodIndex)
+        {
+            bool anyMoved = false;
+            int nodeStart = rodIndex * buffers.NodesPerRod;
+            int nodeEnd = nodeStart + buffers.NodesPerRod;
+            for (int nodeIdx = nodeStart; nodeIdx < nodeEnd; nodeIdx++)
             {
                 int slotCount = buffers.BodyContactSlotCounts[nodeIdx];
                 if (slotCount <= 0)

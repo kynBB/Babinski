@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
 using Unity.Collections;
 using Unity.Mathematics;
@@ -80,6 +81,29 @@ namespace Babinski.Physics.Data
             HasBodySdfViolation == 0 &&
             HasDynamicSphereViolation == 0 &&
             HasRepulsionViolation == 0;
+    }
+
+    /// <summary>
+    /// IJobParallelFor 分割サブステップ間で共有する事前評価キャッシュ（完全 blittable / 1要素バッファ）。
+    /// </summary>
+    internal struct SubstepEvalCacheNative
+    {
+        public TieFrame PrevTie;
+        public TieFrame CurrTie;
+        public EvaluatedBodySdfRig EvaluatedBodySdf;
+        public float EffectiveDampingBeta;
+        public byte HasBodySdf;
+    }
+
+    /// <summary>
+    /// ロッド並列 Step 4 ボディ SDF 射影のロッド単位結果（完全 blittable）。
+    /// </summary>
+    internal struct BodySdfRodResultNative
+    {
+        public byte AnyMoved;
+        public byte AnyPenetrationOrNonFinite;
+        public int SafeSphereSkippedNodes;
+        public int SafeSphereSkippedMidpoints;
     }
 
     /// <summary>
@@ -386,27 +410,29 @@ namespace Babinski.Physics.Data
         }
 
         /// <summary>
-        /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする共通カーネル（Burst 互換）。
+        /// 指定ロッドに閉じたラグランジュ乗数（<c>LambdaStretchShear</c> / <c>LambdaBendTwist</c> / <c>LambdaRootOrientation[rodIndex]</c>）および
+        /// ボディ接触累積履歴・空間ハッシュ接触数・厳格距離デルタを Zero-GC でゼロクリアする共通カーネル（Burst 互換 / 並列安全）。
+        /// クロスロッド・グローバルな乗数（<c>LambdaGrabPin</c> および <c>LambdaRootOrientation[RodCount..Length)</c> の末尾領域）は
+        /// <see cref="ClearGlobalLagrangeMultipliers"/> で直列にクリアする。
         /// </summary>
-        internal static void ClearLagrangeMultipliers(ref PonytailStateBuffers buffers)
+        internal static void ClearRodLagrangeMultipliers(ref PonytailStateBuffers buffers, int rodIndex)
         {
-            for (int i = 0; i < buffers.TotalSegmentCount; i++)
+            int segStart = rodIndex * buffers.SegmentsPerRod;
+            int segEnd = segStart + buffers.SegmentsPerRod;
+            for (int j = segStart; j < segEnd; j++)
             {
-                buffers.LambdaStretchShear[i] = float3.zero;
-                buffers.LambdaBendTwist[i] = float3.zero;
+                buffers.LambdaStretchShear[j] = float3.zero;
+                buffers.LambdaBendTwist[j] = float3.zero;
             }
 
-            for (int i = 0; i < buffers.LambdaRootOrientation.Length; i++)
+            if (rodIndex >= 0 && rodIndex < buffers.LambdaRootOrientation.Length)
             {
-                buffers.LambdaRootOrientation[i] = float3.zero;
+                buffers.LambdaRootOrientation[rodIndex] = float3.zero;
             }
 
-            for (int i = 0; i < buffers.LambdaGrabPin.Length; i++)
-            {
-                buffers.LambdaGrabPin[i] = 0.0f;
-            }
-
-            for (int i = 0; i < buffers.TotalNodeCount; i++)
+            int nodeStart = rodIndex * buffers.NodesPerRod;
+            int nodeEnd = nodeStart + buffers.NodesPerRod;
+            for (int i = nodeStart; i < nodeEnd; i++)
             {
                 int activeCount = buffers.BodyContactSlotCounts[i];
                 if (activeCount > 0)
@@ -423,6 +449,70 @@ namespace Babinski.Physics.Data
 
                 buffers.SpatialHashContactCounts[i] = 0;
                 buffers.StrictDistancePositionDeltas[i] = float3.zero;
+            }
+        }
+
+        /// <summary>
+        /// ロッド並列処理外（サブステップ前段の直列処理）で、グローバル・クロスロッドなラグランジュ乗数
+        /// （<c>LambdaRootOrientation[RodCount..Length)</c> の末尾領域および <c>LambdaGrabPin</c> 全要素）をゼロクリアする共通カーネル。
+        /// </summary>
+        internal static void ClearGlobalLagrangeMultipliers(ref PonytailStateBuffers buffers)
+        {
+            if (buffers.LambdaRootOrientation.IsCreated)
+            {
+                int start = math.max(0, buffers.RodCount);
+                for (int r = start; r < buffers.LambdaRootOrientation.Length; r++)
+                {
+                    buffers.LambdaRootOrientation[r] = float3.zero;
+                }
+            }
+
+            if (buffers.LambdaGrabPin.IsCreated)
+            {
+                for (int i = 0; i < buffers.LambdaGrabPin.Length; i++)
+                {
+                    buffers.LambdaGrabPin[i] = 0.0f;
+                }
+            }
+        }
+
+        /// <summary>
+        /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする共通カーネル（Burst 互換）。
+        /// </summary>
+        internal static void ClearLagrangeMultipliers(ref PonytailStateBuffers buffers)
+        {
+            for (int r = 0; r < buffers.RodCount; r++)
+            {
+                ClearRodLagrangeMultipliers(ref buffers, r);
+            }
+
+            ClearGlobalLagrangeMultipliers(ref buffers);
+        }
+
+        /// <summary>
+        /// 指定ロッドのサブステップ内ボディ SDF セーフスフィアキャッシュを無効化する（w = -1 / 並列安全）。
+        /// </summary>
+        internal static void InvalidateRodSdfSafeSpheres(ref PonytailStateBuffers buffers, int rodIndex)
+        {
+            float4 invalid = new float4(0.0f, 0.0f, 0.0f, -1.0f);
+            int nodeStart = rodIndex * buffers.NodesPerRod;
+            int nodeEnd = nodeStart + buffers.NodesPerRod;
+            if (buffers.SdfSafeSphereNodes.IsCreated && nodeEnd <= buffers.SdfSafeSphereNodes.Length)
+            {
+                for (int i = nodeStart; i < nodeEnd; i++)
+                {
+                    buffers.SdfSafeSphereNodes[i] = invalid;
+                }
+            }
+
+            int segStart = rodIndex * buffers.SegmentsPerRod;
+            int segEnd = segStart + buffers.SegmentsPerRod;
+            if (buffers.SdfSafeSphereMidpoints.IsCreated && segEnd <= buffers.SdfSafeSphereMidpoints.Length)
+            {
+                for (int j = segStart; j < segEnd; j++)
+                {
+                    buffers.SdfSafeSphereMidpoints[j] = invalid;
+                }
             }
         }
 
@@ -494,6 +584,9 @@ namespace Babinski.Physics.Data
         public NativeArray<FinalConstraintViolationsNative> LastFinalViolationsBuffer;
         // Step 4.5 共存保証ループ診断カウンタ累積バッファ（1要素・読み書き）
         public NativeArray<Step45DiagnosticsNative> Step45DiagnosticsBuffer;
+        // IJobParallelFor 分割サブステップ間で共有する事前評価キャッシュ（1要素）とロッド別 Step 4 SDF 結果（長さ: RodCount）
+        internal NativeArray<SubstepEvalCacheNative> SubstepEvalCacheBuffer;
+        internal NativeArray<BodySdfRodResultNative> PerRodBodySdfResults;
 
         // セグメント配列（長さ: TotalSegmentCount）
         public NativeArray<quaternion> Orientations;
@@ -569,6 +662,8 @@ namespace Babinski.Physics.Data
                 StrictDistancePositionDeltas = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 LastFinalViolationsBuffer = new NativeArray<FinalConstraintViolationsNative>(1, allocator, NativeArrayOptions.ClearMemory);
                 Step45DiagnosticsBuffer = new NativeArray<Step45DiagnosticsNative>(1, allocator, NativeArrayOptions.ClearMemory);
+                SubstepEvalCacheBuffer = new NativeArray<SubstepEvalCacheNative>(1, allocator, NativeArrayOptions.ClearMemory);
+                PerRodBodySdfResults = new NativeArray<BodySdfRodResultNative>(RodCount, allocator, NativeArrayOptions.ClearMemory);
 
                 Orientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
                 PrevOrientations = new NativeArray<quaternion>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
@@ -842,6 +937,11 @@ namespace Babinski.Physics.Data
             ClearGrabPinSlipFlags();
             LastFinalViolationsBuffer[0] = default;
             Step45DiagnosticsBuffer[0] = default;
+            SubstepEvalCacheBuffer[0] = default;
+            for (int r = 0; r < PerRodBodySdfResults.Length; r++)
+            {
+                PerRodBodySdfResults[r] = default;
+            }
             float4 invalidSphere = new float4(0.0f, 0.0f, 0.0f, -1.0f);
             for (int i = 0; i < SdfSafeSphereNodes.Length; i++)
             {
@@ -980,6 +1080,8 @@ namespace Babinski.Physics.Data
             if (StrictDistancePositionDeltas.IsCreated) StrictDistancePositionDeltas.Dispose();
             if (LastFinalViolationsBuffer.IsCreated) LastFinalViolationsBuffer.Dispose();
             if (Step45DiagnosticsBuffer.IsCreated) Step45DiagnosticsBuffer.Dispose();
+            if (SubstepEvalCacheBuffer.IsCreated) SubstepEvalCacheBuffer.Dispose();
+            if (PerRodBodySdfResults.IsCreated) PerRodBodySdfResults.Dispose();
 
             if (Orientations.IsCreated) Orientations.Dispose();
             if (PrevOrientations.IsCreated) PrevOrientations.Dispose();

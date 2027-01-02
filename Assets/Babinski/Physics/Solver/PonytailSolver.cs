@@ -53,6 +53,16 @@ namespace Babinski.Physics.Solver
     }
 
     /// <summary>
+    /// <see cref="SolverExecutionMode.BurstParallelFor"/> 実行時に選択されたディスパッチ経路（境界・フォールバック検証用）。
+    /// </summary>
+    internal enum BurstParallelDispatchPath : byte
+    {
+        None = 0,
+        SingleJobFallback = 1,
+        ParallelFor = 2
+    }
+
+    /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
     /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
     /// 既定で <see cref="SolverExecutionMode.BurstJob"/>（<see cref="PonytailSubstepBurstJob"/>）を使用し、
@@ -69,6 +79,8 @@ namespace Babinski.Physics.Solver
         private const float FinalDynamicSphereViolationToleranceMeters = 5.0e-4f;
         private const float FinalRepulsionMaxOverlapRatio = 0.45f;
         private const int MaxFinalCoexistencePasses = 4;
+        internal const int MinParallelForRodCount = 4;
+        private const int MaxQueuedSubstepsPerFlush = 16;
 
         private readonly Allocator _allocator;
 
@@ -78,6 +90,12 @@ namespace Babinski.Physics.Solver
 
         /// <summary>サブステップの実行バックエンド（既定: BurstCompile 対応 IJob）。</summary>
         public SolverExecutionMode ExecutionMode { get; set; }
+
+        /// <summary><see cref="SolverExecutionMode.BurstParallelFor"/> 実行時の innerloopBatchCount（既定: 1）。</summary>
+        public int ParallelForBatchCount { get; set; } = 1;
+
+        /// <summary>直近の <see cref="StepSubsteps"/> で選択された BurstParallelFor ディスパッチ経路（テスト監査用）。</summary>
+        internal BurstParallelDispatchPath LastBurstParallelDispatchPath { get; private set; }
 
         /// <summary>固定サブステップ用の時間アキュムレータ [s]。</summary>
         public float TimeAccumulator { get; private set; }
@@ -164,6 +182,7 @@ namespace Babinski.Physics.Solver
                 LastSubstepCount = 0;
                 LastEvaluatedTieFrame = frame;
                 LastFinalViolations = default;
+                LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
                 State.ResetPose(frame);
             }
             else
@@ -187,6 +206,7 @@ namespace Babinski.Physics.Solver
             LastSubstepCount = 0;
             LastEvaluatedTieFrame = tieFrame;
             LastFinalViolations = default;
+            LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
             State.ResetPose(tieFrame, customRootOffsets);
         }
 
@@ -258,6 +278,7 @@ namespace Babinski.Physics.Solver
             if (substepCount <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
                 LastSubstepCount = 0;
+                LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
                 return;
             }
 
@@ -265,6 +286,7 @@ namespace Babinski.Physics.Solver
 
             if (ExecutionMode == SolverExecutionMode.BurstJob)
             {
+                LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
                 PonytailSubstepBurstJob job = CreateSubstepBurstJob(
                     substepCount,
                     dt,
@@ -285,6 +307,242 @@ namespace Babinski.Physics.Solver
                 return;
             }
 
+            if (ExecutionMode == SolverExecutionMode.BurstParallelFor)
+            {
+                if (State.RodCount < MinParallelForRodCount)
+                {
+                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.SingleJobFallback;
+                    PonytailSubstepBurstJob fallbackJob = CreateSubstepBurstJob(
+                        substepCount,
+                        dt,
+                        tieFramePair,
+                        bodySdfRigPair,
+                        windField,
+                        stage2Input);
+
+                    fallbackJob.Run();
+                }
+                else
+                {
+                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.ParallelFor;
+                    ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
+                    NativeArray<float3> rootOffsets = ResolveJobSafeRootOffsets(tieFramePair.RodRootOffsets);
+                    int batchCount = math.clamp(ParallelForBatchCount, 1, State.RodCount);
+                    int iterations = Config.ConstraintIterations;
+                    float repulsionRelaxation = iterations > 1 ? 0.5f : 1.0f;
+                    byte collectDiagByte = EnableStep45Diagnostics ? (byte)1 : (byte)0;
+                    HairProfile pfProfile = Profile;
+                    SolverConfig pfConfig = Config;
+                    JobHandle handle = default;
+
+                    for (int k = 1; k <= substepCount; k++)
+                    {
+                        float prevTau = (float)(k - 1) / substepCount;
+                        float currTau = (float)k / substepCount;
+                        float substepTimeOffset = (k - 1) * dt;
+                        byte recordFinalByte = (k == substepCount) ? (byte)1 : (byte)0;
+
+                        handle = new PonytailSubstepPrepJob
+                        {
+                            RodCount = State.RodCount,
+                            PrevTau = prevTau,
+                            CurrTau = currTau,
+                            Profile = pfProfile,
+                            Config = pfConfig,
+                            TiePrevPosition = tieFramePair.PrevPosition,
+                            TieCurrPosition = tieFramePair.CurrPosition,
+                            TiePrevRotation = tieFramePair.PrevRotation,
+                            TieCurrRotation = tieFramePair.CurrRotation,
+                            BodySdfRigPair = bodySdfRigPair,
+                            Stage2Input = stage2Input,
+                            EvalCache = State.SubstepEvalCacheBuffer,
+                            LambdaRootOrientation = State.LambdaRootOrientation,
+                            LambdaGrabPin = State.LambdaGrabPin,
+                            GrabPinTensionsNewtons = State.GrabPinTensionsNewtons,
+                            GrabPinSlipped = State.GrabPinSlipped
+                        }.Schedule(handle);
+
+                        handle = new PonytailSubstepClearAndPredictParallelJob
+                        {
+                            RodCount = State.RodCount,
+                            SegmentsPerRod = State.SegmentsPerRod,
+                            NodesPerRod = State.NodesPerRod,
+                            TotalNodeCount = State.TotalNodeCount,
+                            TotalSegmentCount = State.TotalSegmentCount,
+                            Dt = dt,
+                            SubstepTimeOffset = substepTimeOffset,
+                            Profile = pfProfile,
+                            Config = pfConfig,
+                            WindField = windField,
+                            EvalCache = State.SubstepEvalCacheBuffer,
+                            InvMasses = State.InvMasses,
+                            RodRootOffsets = rootOffsets,
+                            Positions = State.Positions,
+                            PrevPositions = State.PrevPositions,
+                            Velocities = State.Velocities,
+                            StrictDistancePositionDeltas = State.StrictDistancePositionDeltas,
+                            Orientations = State.Orientations,
+                            PrevOrientations = State.PrevOrientations,
+                            AngularVelocities = State.AngularVelocities,
+                            LambdaStretchShear = State.LambdaStretchShear,
+                            LambdaBendTwist = State.LambdaBendTwist,
+                            LambdaRootOrientation = State.LambdaRootOrientation,
+                            BodyContactSlots = State.BodyContactSlots,
+                            BodyContactSlotCounts = State.BodyContactSlotCounts,
+                            SpatialHashContactCounts = State.SpatialHashContactCounts,
+                            SdfSafeSphereNodes = State.SdfSafeSphereNodes,
+                            SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints
+                        }.Schedule(State.RodCount, batchCount, handle);
+
+                        for (int iter = 0; iter < iterations; iter++)
+                        {
+                            handle = new PonytailSubstepCrossRodConstraintsJob
+                            {
+                                RodCount = State.RodCount,
+                                SegmentsPerRod = State.SegmentsPerRod,
+                                NodesPerRod = State.NodesPerRod,
+                                TotalNodeCount = State.TotalNodeCount,
+                                TotalSegmentCount = State.TotalSegmentCount,
+                                MaxCollisionRadius = State.MaxCollisionRadius,
+                                Dt = dt,
+                                CurrTau = currTau,
+                                RepulsionRelaxation = repulsionRelaxation,
+                                Profile = pfProfile,
+                                Config = pfConfig,
+                                Stage2Input = stage2Input,
+                                Positions = State.Positions,
+                                PrevPositions = State.PrevPositions,
+                                InvMasses = State.InvMasses,
+                                CollisionRadii = State.CollisionRadii,
+                                LambdaGrabPin = State.LambdaGrabPin,
+                                GrabPinTensionsNewtons = State.GrabPinTensionsNewtons,
+                                GrabPinSlipped = State.GrabPinSlipped,
+                                SpatialHashHeads = State.SpatialHashHeads,
+                                SpatialHashNext = State.SpatialHashNext,
+                                SpatialHashCellCoords = State.SpatialHashCellCoords,
+                                SpatialHashContactCounts = State.SpatialHashContactCounts
+                            }.Schedule(handle);
+
+                            handle = new PonytailSubstepRodConstraintsParallelJob
+                            {
+                                RodCount = State.RodCount,
+                                SegmentsPerRod = State.SegmentsPerRod,
+                                NodesPerRod = State.NodesPerRod,
+                                TotalNodeCount = State.TotalNodeCount,
+                                TotalSegmentCount = State.TotalSegmentCount,
+                                SegmentLength = State.SegmentLength,
+                                Dt = dt,
+                                PrevTau = prevTau,
+                                CurrTau = currTau,
+                                ElasticSubIterations = ElasticSubIterationsPerConstraintIteration,
+                                Config = pfConfig,
+                                Stage2Input = stage2Input,
+                                EvalCache = State.SubstepEvalCacheBuffer,
+                                PrevPositions = State.PrevPositions,
+                                InvMasses = State.InvMasses,
+                                CollisionRadii = State.CollisionRadii,
+                                PrevOrientations = State.PrevOrientations,
+                                RestDarboux = State.RestDarboux,
+                                InvInertias = State.InvInertias,
+                                BendCompliances = State.BendCompliances,
+                                TwistCompliances = State.TwistCompliances,
+                                Positions = State.Positions,
+                                Orientations = State.Orientations,
+                                LambdaStretchShear = State.LambdaStretchShear,
+                                LambdaBendTwist = State.LambdaBendTwist,
+                                LambdaRootOrientation = State.LambdaRootOrientation,
+                                BodyContactSlots = State.BodyContactSlots,
+                                BodyContactSlotCounts = State.BodyContactSlotCounts,
+                                SdfSafeSphereNodes = State.SdfSafeSphereNodes,
+                                SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints,
+                                StretchScratchDirs = State.StretchScratchDirs,
+                                StretchScratchDiag = State.StretchScratchDiag,
+                                StretchScratchUpper = State.StretchScratchUpper,
+                                StretchScratchRhs = State.StretchScratchRhs,
+                                BendScratchLower = State.BendScratchLower,
+                                BendScratchDiag = State.BendScratchDiag,
+                                BendScratchUpper = State.BendScratchUpper,
+                                BendScratchRhs = State.BendScratchRhs,
+                                BendScratchRefRotations = State.BendScratchRefRotations,
+                                BendScratchDeltaThetas = State.BendScratchDeltaThetas,
+                                PerRodBodySdfResults = State.PerRodBodySdfResults
+                            }.Schedule(State.RodCount, batchCount, handle);
+                        }
+
+                        handle = new PonytailSubstepStep45CoexistenceJob
+                        {
+                            RodCount = State.RodCount,
+                            SegmentsPerRod = State.SegmentsPerRod,
+                            NodesPerRod = State.NodesPerRod,
+                            TotalNodeCount = State.TotalNodeCount,
+                            TotalSegmentCount = State.TotalSegmentCount,
+                            SegmentLength = State.SegmentLength,
+                            MaxCollisionRadius = State.MaxCollisionRadius,
+                            Dt = dt,
+                            PrevTau = prevTau,
+                            CurrTau = currTau,
+                            RecordFinalViolations = recordFinalByte,
+                            EnableStep45Diagnostics = collectDiagByte,
+                            Profile = pfProfile,
+                            Config = pfConfig,
+                            Stage2Input = stage2Input,
+                            EvalCache = State.SubstepEvalCacheBuffer,
+                            PerRodBodySdfResults = State.PerRodBodySdfResults,
+                            InvMasses = State.InvMasses,
+                            CollisionRadii = State.CollisionRadii,
+                            Orientations = State.Orientations,
+                            Positions = State.Positions,
+                            PrevPositions = State.PrevPositions,
+                            Step45SplitImpulseBeforePositions = State.Step45SplitImpulseBeforePositions,
+                            StrictDistancePositionDeltas = State.StrictDistancePositionDeltas,
+                            BodyContactSlots = State.BodyContactSlots,
+                            BodyContactSlotCounts = State.BodyContactSlotCounts,
+                            SpatialHashHeads = State.SpatialHashHeads,
+                            SpatialHashNext = State.SpatialHashNext,
+                            SpatialHashCellCoords = State.SpatialHashCellCoords,
+                            SpatialHashContactCounts = State.SpatialHashContactCounts,
+                            SdfSafeSphereNodes = State.SdfSafeSphereNodes,
+                            SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints,
+                            LastFinalViolationsBuffer = State.LastFinalViolationsBuffer,
+                            Step45DiagnosticsBuffer = State.Step45DiagnosticsBuffer
+                        }.Schedule(handle);
+
+                        handle = new PonytailSubstepVelocityUpdateParallelJob
+                        {
+                            SegmentsPerRod = State.SegmentsPerRod,
+                            NodesPerRod = State.NodesPerRod,
+                            Dt = dt,
+                            Config = pfConfig,
+                            Positions = State.Positions,
+                            PrevPositions = State.PrevPositions,
+                            PrevOrientations = State.PrevOrientations,
+                            Velocities = State.Velocities,
+                            Orientations = State.Orientations,
+                            AngularVelocities = State.AngularVelocities
+                        }.Schedule(State.RodCount, batchCount, handle);
+
+                        if ((k % MaxQueuedSubstepsPerFlush) == 0 || k == substepCount)
+                        {
+                            handle.Complete();
+                            handle = default;
+                        }
+                    }
+                }
+
+                // Step 4.5 最終共存保証ループはサブステップループ内の PonytailSubstepStep45CoexistenceJob が
+                // ExecuteStep45Coexistence をそのまま呼ぶため、ループ外の追加ポストパスは存在しない。
+                // また TotalSimulatedTime は Managed / BurstJob と同じ丸め順序（毎サブステップ += dt）で加算し 0-ULP 一致を維持する。
+                LastFinalViolations = ConvertFromNative(State.LastFinalViolationsBuffer[0]);
+                LastEvaluatedTieFrame = tieFramePair.Evaluate(1.0f);
+                for (int k = 0; k < substepCount; k++)
+                {
+                    TotalSimulatedTime += dt;
+                }
+
+                return;
+            }
+
+            LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
             // Managed / BurstJob ともに同一の非例外共通カーネル ExecuteSingleSubstep を呼ぶため、
             // 事前検証で NaN / -Infinity コンプライアンスに対する ArgumentException 契約を維持する。
             ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
@@ -379,28 +637,7 @@ namespace Babinski.Physics.Solver
                 ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
             }
 
-            // 呼び出し側が Allocator.Temp のカスタムオフセットを渡した場合でも Job 安全に実行できるよう、
-            // State 所有の Job 安全な WorkingRodRootOffsets へ Zero-GC コピーする。
-            NativeArray<float3> rootOffsets;
-            if (tieFramePair.RodRootOffsets.IsCreated)
-            {
-                int copyCount = math.min(State.RodCount, tieFramePair.RodRootOffsets.Length);
-                for (int r = 0; r < copyCount; r++)
-                {
-                    State.WorkingRodRootOffsets[r] = tieFramePair.RodRootOffsets[r];
-                }
-
-                for (int r = copyCount; r < State.RodCount; r++)
-                {
-                    State.WorkingRodRootOffsets[r] = State.DefaultRodRootOffsets[r];
-                }
-
-                rootOffsets = State.WorkingRodRootOffsets;
-            }
-            else
-            {
-                rootOffsets = State.DefaultRodRootOffsets;
-            }
+            NativeArray<float3> rootOffsets = ResolveJobSafeRootOffsets(tieFramePair.RodRootOffsets);
 
             return new PonytailSubstepBurstJob
             {
@@ -581,6 +818,52 @@ namespace Babinski.Physics.Solver
                 Stage2Constraints.ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
                 lastStep4Sdf = BodySdfCollision.Project(ref buffers, in evaluatedBodySdf, in config, useSafeSpheres: true);
             }
+
+            // Step 4.5: 最終状態共存保証ループ（非伸縮・ボディ SDF 非貫通・動的球非貫通・ロッド間反発）
+            ExecuteStep45Coexistence(
+                ref buffers,
+                in profile,
+                in config,
+                in evaluatedBodySdf,
+                hasBodySdf,
+                in stage2Input,
+                dt,
+                prevTau,
+                currTau,
+                in lastStep4Sdf,
+                recordFinalViolations,
+                collectStep45Diagnostics,
+                ref step45Diag,
+                out finalViolations);
+
+            // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
+            for (int r = 0; r < buffers.RodCount; r++)
+            {
+                UpdateRodVelocities(ref buffers, r, in config, dt);
+            }
+        }
+
+        /// <summary>
+        /// Step 4.5 最終状態共存保証ループおよび最終制約違反計測を実行する共通カーネル（Burst 互換 / 単一ソース）。
+        /// </summary>
+        internal static void ExecuteStep45Coexistence(
+            ref PonytailStateBuffers buffers,
+            in HairProfile profile,
+            in SolverConfig config,
+            in EvaluatedBodySdfRig evaluatedBodySdf,
+            bool hasBodySdf,
+            in Stage2Input stage2Input,
+            float dt,
+            float prevTau,
+            float currTau,
+            in BodySdfProjectionResult lastStep4Sdf,
+            bool recordFinalViolations,
+            bool collectStep45Diagnostics,
+            ref Step45DiagnosticsNative step45Diag,
+            out FinalConstraintViolationsNative finalViolations)
+        {
+            finalViolations = default;
+            int iterations = config.ConstraintIterations;
 
             // Step 4.5: 最終状態共存保証ループ（非伸縮・ボディ SDF 非貫通・動的球非貫通・ロッド間反発）
             // 途中判定は各制約カテゴリで最初の閾値超過を発見した時点で打ち切る early-out 経路（FinalConstraintViolationFlags）を使用し、
@@ -1233,21 +1516,33 @@ namespace Babinski.Physics.Solver
                     hasRodRepulsion,
                     currTau);
             }
+        }
 
-            // Step 5: 並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）
-            // Step 4.5 の厳格非伸縮ポリッシュおよび幾何共存用ロッド間反発による位置補正は
-            // 呼び出しごとに PrevPositions へ即時 Split-Impulse 分離済みのため、
-            // Positions - PrevPositions は後段の非厳格補正の有無・向き・大きさによらず
-            // Split-Impulse 分のみを厳密除外した純物理変位となる。
+        /// <summary>
+        /// Step 5: 指定ロッドの並進速度・角速度確定（クォータニオン最短経路符号整合＋上限クランプ）。
+        /// Step 4.5 の厳格非伸縮ポリッシュおよび幾何共存用ロッド間反発による位置補正は
+        /// 呼び出しごとに PrevPositions へ即時 Split-Impulse 分離済みのため、
+        /// Positions - PrevPositions は Split-Impulse 分のみを厳密除外した純物理変位となる。
+        /// </summary>
+        internal static void UpdateRodVelocities(
+            ref PonytailStateBuffers buffers,
+            int rodIndex,
+            in SolverConfig config,
+            float dt)
+        {
             float invDt = 1.0f / dt;
             double invDtD = 1.0 / (double)dt;
-            for (int i = 0; i < nodeCount; i++)
+            int nodeStart = rodIndex * buffers.NodesPerRod;
+            int nodeEnd = nodeStart + buffers.NodesPerRod;
+            for (int i = nodeStart; i < nodeEnd; i++)
             {
                 float3 vel = (float3)(((double3)buffers.Positions[i] - (double3)buffers.PrevPositions[i]) * invDtD);
                 buffers.Velocities[i] = CosseratMath.ClampMagnitude(vel, config.MaxLinearSpeed);
             }
 
-            for (int j = 0; j < segCount; j++)
+            int segStart = rodIndex * buffers.SegmentsPerRod;
+            int segEnd = segStart + buffers.SegmentsPerRod;
+            for (int j = segStart; j < segEnd; j++)
             {
                 quaternion prevQ = buffers.PrevOrientations[j];
                 quaternion alignedQ = CosseratMath.AlignHemisphere(prevQ, buffers.Orientations[j]);
@@ -1256,6 +1551,29 @@ namespace Babinski.Physics.Solver
                 float3 omega = CosseratMath.ExtractWorldAngularVelocity(prevQ, alignedQ, invDt);
                 buffers.AngularVelocities[j] = CosseratMath.ClampMagnitude(omega, config.MaxAngularSpeed);
             }
+        }
+
+        private NativeArray<float3> ResolveJobSafeRootOffsets(NativeArray<float3> customRootOffsets)
+        {
+            // 呼び出し側が Allocator.Temp のカスタムオフセットを渡した場合でも Job 安全に実行できるよう、
+            // State 所有の Job 安全な WorkingRodRootOffsets へ Zero-GC コピーする。
+            if (customRootOffsets.IsCreated)
+            {
+                int copyCount = math.min(State.RodCount, customRootOffsets.Length);
+                for (int r = 0; r < copyCount; r++)
+                {
+                    State.WorkingRodRootOffsets[r] = customRootOffsets[r];
+                }
+
+                for (int r = copyCount; r < State.RodCount; r++)
+                {
+                    State.WorkingRodRootOffsets[r] = State.DefaultRodRootOffsets[r];
+                }
+
+                return State.WorkingRodRootOffsets;
+            }
+
+            return State.DefaultRodRootOffsets;
         }
 
         public void Dispose()

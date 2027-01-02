@@ -16,7 +16,10 @@ namespace Babinski.Physics.Solver
         Managed = 0,
 
         /// <summary>Unity.Burst コンパイル済み IJob によるネイティブ高速実行経路（既定）。</summary>
-        BurstJob = 1
+        BurstJob = 1,
+
+        /// <summary>Unity.Burst コンパイル済み IJobParallelFor によるロッド単位並列実行経路（BurstJob と 0-ULP ビット完全一致）。</summary>
+        BurstParallelFor = 2
     }
 
     /// <summary>
