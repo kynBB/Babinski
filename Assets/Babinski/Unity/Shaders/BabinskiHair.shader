@@ -39,6 +39,10 @@ Shader "Babinski/URP/HairRibbon"
         // AlphaToMask 無効の DepthOnly / ShadowCaster / DepthNormals は硬い輪郭抜けを防ぐため _AlphaCutoff（既定 0.28）を用いる。
         _ForwardAlphaCutoff ("Forward Alpha-to-Coverage Cutoff", Range(0.0, 0.5)) = 0.02
         _AlphaCutoff ("Depth / Shadow Alpha Cutoff", Range(0.01, 0.9)) = 0.28
+
+        [Header(Unified Bundle Card Shaping)]
+        _BundleNormalCohesion ("Bundle Macro Normal Cohesion", Range(0.0, 1.0)) = 0.78
+        _CardSurfaceAlign ("Shell Card Surface Alignment", Range(0.0, 1.0)) = 0.72
     }
 
     SubShader
@@ -84,10 +88,19 @@ Shader "Babinski/URP/HairRibbon"
             float widthScale;
         };
 
+        struct BundleSpineNodeGpu
+        {
+            float3 center;
+            float radius;
+            float3 tangent;
+            float spread;
+        };
+
         // Compute Shader (StrandExpand.compute) 出力バッファと描画パラメータ（MaterialPropertyBlock バインド）
         StructuredBuffer<RibbonPointGpu> _BabinskiRibbonPoints;
         StructuredBuffer<StrandSeedGpu> _BabinskiStrandSeeds;
         StructuredBuffer<GuideNodeGpu> _BabinskiGuideNodes;
+        StructuredBuffer<BundleSpineNodeGpu> _BabinskiBundleSpine;
         uint _BabinskiPointsPerStrand;
         uint _BabinskiSegmentsPerStrand;
         uint _BabinskiStrandStartOffset;
@@ -95,6 +108,8 @@ Shader "Babinski/URP/HairRibbon"
         uint _BabinskiGuideRodCount;
         uint _BabinskiGuideNodesPerRod;
         uint _BabinskiHasStrandMeta;
+        uint _BabinskiHasBundleSpine;
+        uint _BabinskiBundleSpineCount;
         float4 _BabinskiHeadCenterWS;
 
         // グローバル検証フラグ（Shader.SetGlobalFloat("_BabinskiSilhouetteMode", 1.0) で即座に白黒シルエット化）
@@ -131,6 +146,8 @@ Shader "Babinski/URP/HairRibbon"
             half _Opacity;
             half _ForwardAlphaCutoff;
             half _AlphaCutoff;
+            half _BundleNormalCohesion;
+            half _CardSurfaceAlign;
         CBUFFER_END
 
         struct ExpandedRibbonVertex
@@ -281,6 +298,9 @@ Shader "Babinski/URP/HairRibbon"
                     float subIdx = min(floor(frac(seed.frizzPhase * 0.4774648) * 3.0), 2.0);
                     clumpHash = HashUintToFloat((seed.primaryGuideId * 73856093u) ^ ((uint)subIdx * 19349663u));
 
+                    bool isShellCard = (seed.strandFlags & 4u) != 0u;
+                    bool isCoreBridge = (seed.strandFlags & 8u) != 0u;
+
                     uint maxRod = _BabinskiGuideRodCount - 1u;
                     uint safeRod = min(seed.primaryGuideId, maxRod);
                     uint lastLocal = _BabinskiGuideNodesPerRod - 1u;
@@ -294,13 +314,52 @@ Shader "Babinski/URP/HairRibbon"
                         _BabinskiGuideNodes[rodBase + i2].position,
                         localT);
                     float3 fromGuide = centerWS - guidePos;
-                    if (dot(fromGuide, fromGuide) > 1e-8)
+                    float3 localRodNormalWS = (dot(fromGuide, fromGuide) > 1e-8)
+                        ? SafeNormalize3(fromGuide, faceNormalWS)
+                        : SafeNormalize3(centerWS - _BabinskiHeadCenterWS.xyz, faceNormalWS);
+
+                    macroNormalWS = localRodNormalWS;
+
+                    if (_BabinskiHasBundleSpine > 0u && _BabinskiBundleSpineCount >= 2u)
                     {
-                        macroNormalWS = SafeNormalize3(fromGuide, faceNormalWS);
-                    }
-                    else
-                    {
-                        macroNormalWS = SafeNormalize3(centerWS - _BabinskiHeadCenterWS.xyz, faceNormalWS);
+                        uint spineLast = _BabinskiBundleSpineCount - 1u;
+                        float sf = saturate(pt.vCoord * seed.lengthScale) * (float)spineLast;
+                        uint si1 = min((uint)floor(sf), spineLast - 1u);
+                        uint si2 = si1 + 1u;
+                        float st = saturate(sf - (float)si1);
+                        float3 spineCenter = lerp(_BabinskiBundleSpine[si1].center, _BabinskiBundleSpine[si2].center, st);
+                        float spineRadius = max(lerp(_BabinskiBundleSpine[si1].radius, _BabinskiBundleSpine[si2].radius, st), 0.015);
+
+                        float3 rawOut = centerWS - spineCenter;
+                        float3 orthoOut = rawOut - tangentWS * dot(rawOut, tangentWS);
+                        float outLen = length(orthoOut);
+                        float3 bundleOutwardWS = outLen > 1e-5 ? (orthoOut / outLen) : localRodNormalWS;
+
+                        float roleFactor = isShellCard ? 1.08 : (isCoreBridge ? 0.85 : 0.92);
+                        float normBlend = saturate(_BundleNormalCohesion * roleFactor);
+                        macroNormalWS = SafeNormalize3(lerp(localRodNormalWS, bundleOutwardWS, normBlend), bundleOutwardWS);
+
+                        float bundleRadial = saturate(outLen / spineRadius);
+                        realRadial = lerp(realRadial, bundleRadial, saturate(_BundleNormalCohesion));
+
+                        // 外殻カードは束表面接線方向へ部分整列させ、カード1枚1枚のビルボード感・切れ目を抑える
+                        if (isShellCard && !useOrientOverride)
+                        {
+                            float3 bundleSideWS = SafeNormalize3(cross(tangentWS, bundleOutwardWS), sideWS);
+                            if (dot(bundleSideWS, sideWS) < 0.0)
+                            {
+                                bundleSideWS = -bundleSideWS;
+                            }
+
+                            float facing = smoothstep(0.18, 0.60, abs(dot(bundleOutwardWS, viewDirWS)));
+                            float alignBlend = saturate(_CardSurfaceAlign) * facing;
+                            sideWS = SafeNormalize3(lerp(sideWS, bundleSideWS, alignBlend), sideWS);
+                            faceNormalWS = SafeNormalize3(cross(sideWS, tangentWS), viewDirWS);
+                            if (dot(faceNormalWS, viewDirWS) < 0.0)
+                            {
+                                faceNormalWS = -faceNormalWS;
+                            }
+                        }
                     }
                 }
                 else
@@ -339,9 +398,13 @@ Shader "Babinski/URP/HairRibbon"
             }
 
             float absCross = abs(uAcross * 2.0 - 1.0);
-            float edgeProfile = 1.0 - smoothstep(0.82, 1.0, absCross) * 0.16;
+            float edgeProfile = (regionKind > 0.5)
+                ? (1.0 - smoothstep(0.82, 1.0, absCross) * 0.16)
+                : (1.0 - smoothstep(0.56, 1.0, absCross) * 0.40);
             float stableFade = lerp(1.0, coverageFade, 0.12);
-            float tipFade = smoothstep(1.0, 0.96, vCoord);
+            float tipFade = (regionKind > 0.5)
+                ? smoothstep(1.0, 0.96, vCoord)
+                : smoothstep(1.0, 0.94, vCoord);
             float rootFade = (regionKind > 1.5)
                 ? smoothstep(0.0, 0.18, vCoord)
                 : ((regionKind > 0.5) ? smoothstep(0.0, 0.04, vCoord) : 1.0);

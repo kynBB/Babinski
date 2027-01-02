@@ -60,27 +60,40 @@ namespace Babinski.Unity.Rendering
             float clampedFlyawayRatio = math.clamp(flyawayRatio, 0.03f, 0.06f);
             bool hasRootOffsets = rodRootOffsets.IsCreated && rodRootOffsets.Length >= safeRodCount;
 
-            // 各ガイドロッドに最も近い隣接ガイドロッド（補間用）を事前決定（NativeArray<int> Temp で Zero-GC）
-            NativeArray<int> nearestNeighbor = new NativeArray<int>(safeRodCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+            // 各ガイドロッドに最も近い隣接ガイドロッド 2 本（両側補間・統合カード架橋用）を事前決定
+            NativeArray<int> nearestNeighbors = new NativeArray<int>(safeRodCount * 2, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
             try
             {
                 for (int r = 0; r < safeRodCount; r++)
                 {
+                    int rowBase = r * 2;
                     if (safeRodCount == 1)
                     {
-                        nearestNeighbor[r] = 0;
+                        nearestNeighbors[rowBase + 0] = 0;
+                        nearestNeighbors[rowBase + 1] = 0;
+                        continue;
+                    }
+
+                    if (safeRodCount == 2)
+                    {
+                        int other = 1 - r;
+                        nearestNeighbors[rowBase + 0] = other;
+                        nearestNeighbors[rowBase + 1] = other;
                         continue;
                     }
 
                     if (!hasRootOffsets)
                     {
-                        nearestNeighbor[r] = (r + 1) % safeRodCount;
+                        nearestNeighbors[rowBase + 0] = (r + 1) % safeRodCount;
+                        nearestNeighbors[rowBase + 1] = (r + safeRodCount - 1) % safeRodCount;
                         continue;
                     }
 
                     float3 origin = rodRootOffsets[r];
-                    int bestIdx = (r + 1) % safeRodCount;
-                    float bestDistSq = float.PositiveInfinity;
+                    int bestIdx0 = (r + 1) % safeRodCount;
+                    int bestIdx1 = (r + safeRodCount - 1) % safeRodCount;
+                    float bestDistSq0 = float.PositiveInfinity;
+                    float bestDistSq1 = float.PositiveInfinity;
 
                     for (int other = 0; other < safeRodCount; other++)
                     {
@@ -90,14 +103,22 @@ namespace Babinski.Unity.Rendering
                         }
 
                         float distSq = math.lengthsq(rodRootOffsets[other] - origin);
-                        if (distSq < bestDistSq)
+                        if (distSq < bestDistSq0)
                         {
-                            bestDistSq = distSq;
-                            bestIdx = other;
+                            bestDistSq1 = bestDistSq0;
+                            bestIdx1 = bestIdx0;
+                            bestDistSq0 = distSq;
+                            bestIdx0 = other;
+                        }
+                        else if (distSq < bestDistSq1)
+                        {
+                            bestDistSq1 = distSq;
+                            bestIdx1 = other;
                         }
                     }
 
-                    nearestNeighbor[r] = bestIdx;
+                    nearestNeighbors[rowBase + 0] = bestIdx0;
+                    nearestNeighbors[rowBase + 1] = bestIdx1;
                 }
 
                 // 層化ラウンドロビンで先頭 N 本（2,000〜12,000）を常に均等分布させる
@@ -111,7 +132,8 @@ namespace Babinski.Unity.Rendering
 
                     // 層ごとに開始ロッドを互いに素なオフセットでずらし、先頭切り出しの空間バイアスを抑える
                     int primaryRod = (rodSlot + layerIndex * 7) % safeRodCount;
-                    int secondaryRod = nearestNeighbor[primaryRod];
+                    int neighborSlot = (layerIndex & 1) == 0 ? 0 : 1;
+                    int secondaryRod = nearestNeighbors[primaryRod * 2 + neighborSlot];
 
                     uint h0 = Hash((uint)s ^ seedSalt);
                     uint h1 = Hash(h0 ^ 0x9E3779B9u);
@@ -129,43 +151,72 @@ namespace Babinski.Unity.Rendering
                     float flyawaySample = RadicalInverseBase2((uint)(s + 1));
                     bool isFlyaway = flyawaySample < clampedFlyawayRatio;
 
-                    // ガイド断面（単位円盤）内の Vogel 螺旋＋微小ジッタ配置
-                    float radialRank = (layerIndex + 0.5f) / math.max(1, strandsPerRod);
-                    float diskRadius = math.sqrt(math.clamp(radialRank * 0.85f + u0 * 0.15f, 0.0f, 1.0f));
+                    float diskAngle = (layerIndex * GoldenAngleRadians) + (u1 - 0.5f) * 0.45f;
+                    float diskRadius;
+                    float guideBlend;
+                    float lengthScale;
+                    float clumpWeight;
+                    float frizzAmp;
+                    float widthScale;
+                    uint strandFlags;
+
                     if (isFlyaway)
                     {
-                        // ほつれ毛は毛束外周寄りへ配置
                         diskRadius = math.lerp(0.72f, 1.0f, u0);
+                        guideBlend = safeRodCount > 1 ? math.lerp(0.0f, 0.12f, u2) : 0.0f;
+                        lengthScale = math.lerp(0.86f, 1.03f, u3);
+                        clumpWeight = math.lerp(0.15f, 0.35f, u4);
+                        frizzAmp = math.lerp(1.15f, 1.85f, u1);
+                        widthScale = math.lerp(0.65f, 0.85f, u2);
+                        strandFlags = StrandSeedGpu.FlagFlyaway;
+                    }
+                    else
+                    {
+                        // 非ほつれ毛を 3 役（外殻カード 40% / 内核ブリッジ 30% / 造形房 30%）へ層化割当
+                        int roleSlot = (layerIndex + rodSlot * 3) % 10;
+                        if (roleSlot < 4)
+                        {
+                            // 外殻カード: 角度連動で滑らかな毛先輪郭を形成し、束の外形を連続化
+                            diskRadius = math.lerp(0.72f, 1.00f, u0);
+                            guideBlend = safeRodCount > 1 ? math.lerp(0.18f, 0.48f, u2) : 0.0f;
+                            lengthScale = math.clamp(
+                                0.965f + 0.042f * math.sin(primaryRod * 1.15f + diskAngle * 2.0f) + (u3 - 0.5f) * 0.032f,
+                                0.90f,
+                                1.04f);
+                            clumpWeight = math.lerp(0.55f, 0.95f, u4);
+                            frizzAmp = math.lerp(0.35f, 0.95f, u1);
+                            widthScale = math.lerp(0.95f, 1.25f, u2);
+                            strandFlags = StrandSeedGpu.FlagShellCard;
+                        }
+                        else if (roleSlot < 7)
+                        {
+                            // 内核ブリッジ: ロッド間の隙間を埋めて内側へ収まり、立体的な厚みを担保
+                            diskRadius = math.sqrt(u0) * 0.65f;
+                            guideBlend = safeRodCount > 1 ? math.lerp(0.28f, 0.50f, u2) : 0.0f;
+                            lengthScale = math.lerp(0.84f, 0.95f, u3);
+                            clumpWeight = math.lerp(0.45f, 0.85f, u4);
+                            frizzAmp = math.lerp(0.30f, 0.80f, u1);
+                            widthScale = math.lerp(1.05f, 1.35f, u2);
+                            strandFlags = StrandSeedGpu.FlagCoreBridge;
+                        }
+                        else
+                        {
+                            // 造形ロック: 束表面の自然な流れと繊細な房感を演出
+                            diskRadius = math.lerp(0.35f, 0.90f, math.sqrt(u0));
+                            guideBlend = safeRodCount > 1 ? math.lerp(0.10f, 0.35f, u2) : 0.0f;
+                            lengthScale = math.clamp(
+                                0.94f + 0.055f * math.cos(primaryRod * 1.4f) + (u3 - 0.5f) * 0.045f,
+                                0.86f,
+                                1.04f);
+                            clumpWeight = math.lerp(0.70f, 1.15f, u4);
+                            frizzAmp = math.lerp(0.45f, 1.15f, u1);
+                            widthScale = math.lerp(0.85f, 1.12f, u2);
+                            strandFlags = 0u;
+                        }
                     }
 
-                    float diskAngle = (layerIndex * GoldenAngleRadians) + (u1 - 0.5f) * 0.45f;
                     float2 localOffset = new float2(math.cos(diskAngle), math.sin(diskAngle)) * diskRadius;
-
-                    // 隣接ガイドへのブレンド重み（乾燥時に自然な連続ボリュームを形成）
-                    float guideBlend = safeRodCount > 1
-                        ? (isFlyaway ? math.lerp(0.0f, 0.12f, u2) : math.lerp(0.05f, 0.42f, u2))
-                        : 0.0f;
-
-                    // 毛先の自然な不揃いとレイヤー（外周側をわずかに短くして柔らかい毛先シルエットを作る）
-                    float lengthScale = isFlyaway
-                        ? math.lerp(0.86f, 1.03f, u3)
-                        : math.clamp(math.lerp(0.84f, 1.04f, u3) - diskRadius * 0.04f, 0.82f, 1.04f);
-
-                    // 主束への引き寄せ強度（ほつれ毛は弱め）
-                    float clumpWeight = isFlyaway
-                        ? math.lerp(0.15f, 0.35f, u4)
-                        : math.lerp(0.65f, 1.35f, u4);
-
-                    // 微うねり位相・振幅
                     float frizzPhase = u5 * TwoPi;
-                    float frizzAmp = isFlyaway
-                        ? math.lerp(1.15f, 1.85f, u1)
-                        : math.lerp(0.45f, 1.25f, u1);
-
-                    // リボン幅の個体差（ほつれ毛はやや細め）
-                    float widthScale = isFlyaway
-                        ? math.lerp(0.65f, 0.85f, u2)
-                        : math.lerp(0.82f, 1.18f, u2);
 
                     outputSeeds[startIndex + s] = new StrandSeedGpu
                     {
@@ -178,14 +229,14 @@ namespace Babinski.Unity.Rendering
                         FrizzPhase = frizzPhase,
                         FrizzAmp = frizzAmp,
                         RegionFlag = StrandSeedGpu.RegionPonytail,
-                        StrandFlags = isFlyaway ? StrandSeedGpu.FlagFlyaway : 0u,
+                        StrandFlags = strandFlags,
                         WidthScale = widthScale
                     };
                 }
             }
             finally
             {
-                nearestNeighbor.Dispose();
+                nearestNeighbors.Dispose();
             }
         }
 

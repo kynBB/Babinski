@@ -34,6 +34,8 @@ namespace Babinski.Unity.Rendering
         public const uint RegionScalpBase = 1u;
         public const uint FlagFlyaway = 1u << 0;
         public const uint FlagBangs = 1u << 1;
+        public const uint FlagShellCard = 1u << 2;
+        public const uint FlagCoreBridge = 1u << 3;
 
         /// <summary>主ガイドロッド ID。</summary>
         public uint PrimaryGuideId;
@@ -89,5 +91,28 @@ namespace Babinski.Unity.Rendering
 
         /// <summary>根元 0.0 → 毛先 1.0 の正規化弧長パラメータ。</summary>
         public float VCoord;
+    }
+
+    /// <summary>
+    /// ガイドロッド群から毎フレーム算出する統合毛束スパイン（Bundle Spine）節点データ。
+    /// 外殻カードの統合配置・毛先収束・マクロ法線共有に使用する。
+    /// HLSL の BundleSpineNodeGpu と厳密一致する 32-byte 整列レイアウト。
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BundleSpineNodeGpu
+    {
+        public const int StrideBytes = 32;
+
+        /// <summary>ワールド空間における毛束中心線位置 [m]。</summary>
+        public float3 Center;
+
+        /// <summary>有効な毛束断面の RMS 半径 [m]（最小 0.008 m）。</summary>
+        public float Radius;
+
+        /// <summary>中心線の単位接線ベクトル。</summary>
+        public float3 Tangent;
+
+        /// <summary>静止時に対する動作中の広がり度（0.0 = 整定、> 0.0 = 拡散中）。</summary>
+        public float Spread;
     }
 }

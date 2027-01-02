@@ -24,6 +24,9 @@ namespace Babinski.Unity.Rendering
         private static readonly int RibbonPointsId = Shader.PropertyToID("_BabinskiRibbonPoints");
         private static readonly int StrandSeedsId = Shader.PropertyToID("_BabinskiStrandSeeds");
         private static readonly int GuideNodesId = Shader.PropertyToID("_BabinskiGuideNodes");
+        private static readonly int BundleSpineId = Shader.PropertyToID("_BabinskiBundleSpine");
+        private static readonly int HasBundleSpineId = Shader.PropertyToID("_BabinskiHasBundleSpine");
+        private static readonly int BundleSpineCountId = Shader.PropertyToID("_BabinskiBundleSpineCount");
         private static readonly int GuideRodCountId = Shader.PropertyToID("_BabinskiGuideRodCount");
         private static readonly int GuideNodesPerRodId = Shader.PropertyToID("_BabinskiGuideNodesPerRod");
         private static readonly int HasStrandMetaId = Shader.PropertyToID("_BabinskiHasStrandMeta");
@@ -41,6 +44,8 @@ namespace Babinski.Unity.Rendering
         private static readonly int MinPixelWidthId = Shader.PropertyToID("_MinPixelWidth");
         private static readonly int OpacityId = Shader.PropertyToID("_Opacity");
         private static readonly int WetnessId = Shader.PropertyToID("_Wetness");
+        private static readonly int BundleNormalCohesionId = Shader.PropertyToID("_BundleNormalCohesion");
+        private static readonly int CardSurfaceAlignId = Shader.PropertyToID("_CardSurfaceAlign");
 
         [Header("References")]
         [SerializeField] private StrandExpandController _expandController;
@@ -64,6 +69,12 @@ namespace Babinski.Unity.Rendering
         [SerializeField] private float _minPixelWidth = 1.25f;
         [Range(0.1f, 1.0f)]
         [SerializeField] private float _opacity = 1.0f;
+
+        [Header("Unified Bundle Card Shaping (#111)")]
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _bundleNormalCohesion = 0.78f;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _cardSurfaceAlign = 0.72f;
 
         [Header("Wetness & Verification Mode")]
         [SerializeField] private bool _syncWetnessFromExpandController = true;
@@ -154,6 +165,18 @@ namespace Babinski.Unity.Rendering
         {
             get => _opacity;
             set => _opacity = math.clamp(value, 0.1f, 1.0f);
+        }
+
+        public float BundleNormalCohesion
+        {
+            get => _bundleNormalCohesion;
+            set => _bundleNormalCohesion = math.clamp(value, 0.0f, 1.0f);
+        }
+
+        public float CardSurfaceAlign
+        {
+            get => _cardSurfaceAlign;
+            set => _cardSurfaceAlign = math.clamp(value, 0.0f, 1.0f);
         }
 
         public Color BaseColor
@@ -343,6 +366,8 @@ namespace Babinski.Unity.Rendering
         {
             _minPixelWidth = math.clamp(_minPixelWidth, 0.25f, 3.0f);
             _opacity = math.clamp(_opacity, 0.1f, 1.0f);
+            _bundleNormalCohesion = math.clamp(_bundleNormalCohesion, 0.0f, 1.0f);
+            _cardSurfaceAlign = math.clamp(_cardSurfaceAlign, 0.0f, 1.0f);
             _wetnessOverride = math.clamp(_wetnessOverride, 0.0f, 1.0f);
 
             if (Application.isPlaying)
@@ -415,6 +440,16 @@ namespace Babinski.Unity.Rendering
                 _propertyBlock.SetInt(GuideNodesPerRodId, guideNodesPerRod);
             }
 
+            GraphicsBuffer spineBuffer = _expandController.BundleSpineBuffer;
+            int spineCount = _expandController.BundleSpineNodeCount;
+            bool hasSpine = spineBuffer != null && spineBuffer.IsValid() && spineCount >= 2;
+            _propertyBlock.SetInt(HasBundleSpineId, hasSpine ? 1 : 0);
+            if (hasSpine)
+            {
+                _propertyBlock.SetBuffer(BundleSpineId, spineBuffer);
+                _propertyBlock.SetInt(BundleSpineCountId, spineCount);
+            }
+
             float3 headCenterWs = float3.zero;
             if (_expandController.BaseHairController != null &&
                 _expandController.BaseHairController.TryGetHeadCenterWorld(out float3 resolvedHeadCenter))
@@ -441,6 +476,8 @@ namespace Babinski.Unity.Rendering
                     QualitySettings.activeColorSpace);
                 _propertyBlock.SetFloat(MinPixelWidthId, _minPixelWidth);
                 _propertyBlock.SetFloat(OpacityId, _opacity);
+                _propertyBlock.SetFloat(BundleNormalCohesionId, _bundleNormalCohesion);
+                _propertyBlock.SetFloat(CardSurfaceAlignId, _cardSurfaceAlign);
             }
 
             RenderParams renderParams = new RenderParams(activeMat)

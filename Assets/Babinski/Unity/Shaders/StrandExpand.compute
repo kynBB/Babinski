@@ -41,14 +41,24 @@ struct RibbonPointGpu
     float vCoord;    // 28..31
 };
 
+struct BundleSpineNodeGpu
+{
+    float3 center;   // 0..11
+    float radius;    // 12..15
+    float3 tangent;  // 16..27
+    float spread;    // 28..31
+};
+
 StructuredBuffer<GuideNodeGpu> _GuideNodes;
 StructuredBuffer<StrandSeedGpu> _StrandSeeds;
+StructuredBuffer<BundleSpineNodeGpu> _BundleSpine;
 RWStructuredBuffer<RibbonPointGpu> _RibbonPoints;
 
 uint _StrandStartOffset;
 uint _ActiveStrandCount;
 uint _GuideRodCount;
 uint _GuideNodesPerRod;
+uint _BundleSpineNodeCount;
 uint _SegmentsPerStrand;
 uint _PointsPerStrand;
 
@@ -62,12 +72,17 @@ float _FlyawayWaveMultiplier;
 float _BaseRibbonWidth;
 float _TipWidthRatio;
 float _WidthDensityScale;
+float _BundleCohesionStrength;
+float _CardShellWidthScale;
+float _TipConvergence;
 
 static const float PI = 3.14159265359;
 static const float TWO_PI = 6.28318530718;
 static const uint REGION_SCALP_BASE = 1u;
 static const uint FLAG_FLYAWAY = 1u;
 static const uint FLAG_BANGS = 2u;
+static const uint FLAG_SHELL_CARD = 4u;
+static const uint FLAG_CORE_BRIDGE = 8u;
 
 float4 QuatNormalizeSafe(float4 q)
 {
@@ -170,12 +185,47 @@ void SampleGuideRod(uint rodId, float uRaw, out float3 outPos, out float outRadi
     }
 }
 
+void SampleBundleSpine(float uRaw, out float3 outCenter, out float outRadius, out float3 outTangent, out float outSpread)
+{
+    uint lastLocal = max(_BundleSpineNodeCount, 2u) - 1u;
+    float uClamped = saturate(uRaw);
+    float f = uClamped * (float)lastLocal;
+    uint i1 = min((uint)floor(f), lastLocal - 1u);
+    uint i2 = i1 + 1u;
+    float localT = saturate(f - (float)i1);
+
+    BundleSpineNodeGpu s1 = _BundleSpine[i1];
+    BundleSpineNodeGpu s2 = _BundleSpine[i2];
+
+    float3 p0 = (i1 > 0u) ? _BundleSpine[i1 - 1u].center : (2.0 * s1.center - s2.center);
+    float3 p3 = (i2 < lastLocal) ? _BundleSpine[i2 + 1u].center : (2.0 * s2.center - s1.center);
+
+    outCenter = EvaluateCatmullRom(p0, s1.center, s2.center, p3, localT);
+    outRadius = lerp(s1.radius, s2.radius, localT);
+    outTangent = SafeNormalize(lerp(s1.tangent, s2.tangent, localT), float3(0.0, -1.0, 0.0));
+    outSpread = lerp(s1.spread, s2.spread, localT);
+
+    if (uRaw > 1.0)
+    {
+        BundleSpineNodeGpu sPrev = _BundleSpine[lastLocal - 1u];
+        BundleSpineNodeGpu sTip = _BundleSpine[lastLocal];
+        float3 tipStep = sTip.center - sPrev.center;
+        float overhangSegs = (uRaw - 1.0) * (float)lastLocal;
+        outCenter = sTip.center + tipStep * overhangSegs;
+        outRadius = sTip.radius;
+        outTangent = SafeNormalize(sTip.tangent, float3(0.0, -1.0, 0.0));
+        outSpread = sTip.spread;
+    }
+}
+
 void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out float outWidth)
 {
     float wetness = saturate(_Wetness);
     bool isScalpBase = (seed.regionFlag == REGION_SCALP_BASE);
     bool isBangs = isScalpBase && ((seed.strandFlags & FLAG_BANGS) != 0u);
     bool isFlyaway = !isScalpBase && ((seed.strandFlags & FLAG_FLYAWAY) != 0u);
+    bool isShellCard = !isScalpBase && !isFlyaway && ((seed.strandFlags & FLAG_SHELL_CARD) != 0u);
+    bool isCoreBridge = !isScalpBase && !isFlyaway && ((seed.strandFlags & FLAG_CORE_BRIDGE) != 0u);
 
     // 1. ガイドロッド上のスプライン補間＋マテリアルフレーム q(u) 補間
     // 頭頂部ベース髪は必ず u in [0, 1] で生え際〜結び目開口へ収束させ、前髪・サイドバングは lengthScale で自然な段差を付与する
@@ -201,14 +251,16 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
 
         if (!isScalpBase)
         {
-            // 急旋回時などに隣接ガイド同士が大きく離隔・逆向き化した際、空間をまたぐ扇状シート化を防ぎつつ静止時の隙間を緩和する
+            // 隣接ガイド同士の離隔を許容しつつ、極端に逆向き化した際の扇状膜だけを抑止（外殻／内核ブリッジはより広く架橋）
             float guideDist = distance(posA, posB);
             float pairSpan = max(radA + radB, 0.012);
-            float distGate = 1.0 - smoothstep(pairSpan * 1.60, pairSpan * 3.35, guideDist);
+            float minSpanMul = isCoreBridge ? 2.20 : (isShellCard ? 1.90 : 1.65);
+            float maxSpanMul = isCoreBridge ? 5.20 : (isShellCard ? 4.40 : 3.60);
+            float distGate = 1.0 - smoothstep(pairSpan * minSpanMul, pairSpan * maxSpanMul, guideDist);
 
             float3 tanA = QuatRotate(rotA, float3(0.0, 0.0, 1.0));
             float3 tanB = QuatRotate(rotB, float3(0.0, 0.0, 1.0));
-            float dirGate = smoothstep(0.35, 0.85, dot(tanA, tanB));
+            float dirGate = smoothstep(0.25, 0.80, dot(tanA, tanB));
 
             effGuideBlend *= distGate * dirGate;
         }
@@ -230,6 +282,7 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
     float2 localOffset2D;
     float2 waveLocal;
     float widthTaper;
+    float3 bundleDeltaWS = float3(0.0, 0.0, 0.0);
 
     if (isBangs)
     {
@@ -266,14 +319,16 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
     }
     else
     {
-        // 2. ポニーテール本体: 結び目の引き締め＋艶やかな中腹ボリューム＋滑らかな3分割サブクランプ＋ほつれ毛
+        // 2. ポニーテール本体: 統合カード造形（#111） — 結び目の引き締め＋中腹ボリューム＋連続外殻＋滑らかな毛先収束
         float rootToMid = smoothstep(0.0, 0.16, u);
-        float midToTip = lerp(1.0, 0.22, smoothstep(0.60, 1.0, u));
-        float lengthEnvelope = lerp(0.42, 1.0, rootToMid) * midToTip;
+        float midToTip = isShellCard
+            ? lerp(1.0, 0.24, smoothstep(0.50, 1.0, u))
+            : (isCoreBridge ? lerp(1.0, 0.18, smoothstep(0.46, 1.0, u)) : lerp(1.0, 0.22, smoothstep(0.48, 1.0, u)));
+        float lengthEnvelope = lerp(0.46, 1.0, rootToMid) * midToTip;
 
         float wetCohesion = 1.0 + 2.5 * wetness;
         float clumpCoeff = _ClumpStrength * wetCohesion * seed.clumpWeight;
-        float clumpProfile = smoothstep(0.04, 1.0, u);
+        float clumpProfile = smoothstep(0.06, 1.0, u);
 
         float radialScale = baseRadius * _BundleRadiusScale * lengthEnvelope;
         if (isFlyaway)
@@ -285,13 +340,14 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         }
         else
         {
-            // 構造体変更ゼロの決定論的3分割サブクランプ（frizzPhase 由来で各ガイドを柔らかく連なった毛束へ造形）
+            // 針状3分割を緩和し、役割に応じた柔らかな統合房造形へ移行
+            float subSpreadGain = isCoreBridge ? 0.0 : (isShellCard ? 0.07 : 0.16);
             float subIdx = min(floor(frac(seed.frizzPhase * 0.4774648) * 3.0), 2.0);
             float subAngle = subIdx * (TWO_PI / 3.0) + (float)seed.primaryGuideId * 0.73;
-            float subSpread = smoothstep(0.06, 0.42, u) * lerp(1.0, 0.55, smoothstep(0.65, 1.0, u)) * (1.0 - wetness * 0.55);
-            float2 subCenter = float2(cos(subAngle), sin(subAngle)) * (0.36 * subSpread);
+            float subSpread = smoothstep(0.08, 0.44, u) * lerp(1.0, 0.45, smoothstep(0.65, 1.0, u)) * (1.0 - wetness * 0.55);
+            float2 subCenter = float2(cos(subAngle), sin(subAngle)) * (subSpreadGain * subSpread);
 
-            float clumpPull = exp(-clumpCoeff * 0.58 * clumpProfile);
+            float clumpPull = exp(-clumpCoeff * 0.34 * clumpProfile);
             float2 clumpedLocal = lerp(subCenter, seed.rootLocalOffset, clumpPull);
             localOffset2D = clumpedLocal * radialScale;
         }
@@ -299,21 +355,84 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         // 3. 微うねり（Wave / Curl：根元付近は 0 へフェード、湿るとうねりやや抑制）
         float waveFade = smoothstep(0.0, 0.18, u);
         float phase = u * _WaveFrequency * TWO_PI + seed.frizzPhase;
-        float waveAmp = _WaveAmplitude * seed.frizzAmp * waveFade * (1.0 - 0.50 * wetness);
+        float roleWaveScale = isCoreBridge ? 0.55 : (isShellCard ? 0.72 : 1.0);
+        float waveAmp = _WaveAmplitude * seed.frizzAmp * waveFade * roleWaveScale * (1.0 - 0.50 * wetness);
         if (isFlyaway)
         {
             waveAmp *= _FlyawayWaveMultiplier;
         }
 
         waveLocal = float2(sin(phase), cos(phase * 0.87 + 1.13)) * waveAmp;
-        widthTaper = lerp(1.0, _TipWidthRatio, smoothstep(0.28, 1.0, u));
+
+        // 4. 統合毛束スパイン（Bundle Spine）による動作時の分離・棘化抑制と自然な毛先収束
+        if (!isFlyaway && _BundleSpineNodeCount >= 2u && (_BundleCohesionStrength > 1e-4 || _TipConvergence > 1e-4))
+        {
+            float3 spineCenter;
+            float spineRadius;
+            float3 spineTangent;
+            float spineSpread;
+            SampleBundleSpine(uGuide, spineCenter, spineRadius, spineTangent, spineSpread);
+
+            float3 rodTan = QuatRotate(baseRot, float3(0.0, 0.0, 1.0));
+            float3 toSpine = spineCenter - basePos;
+            float distToSpine = length(toSpine);
+
+            // 肩などで逆向きに大きく分岐したロッドは無理に引っ張らず身体貫通を防止
+            float safeGate = smoothstep(0.20, 0.72, dot(rodTan, spineTangent)) * (1.0 - smoothstep(0.085, 0.175, distToSpine));
+            float motionBoost = lerp(1.0, 1.38, saturate(spineSpread));
+            float cohesionEnvelope = smoothstep(0.08, 0.46, u);
+            float roleCohesion = isCoreBridge ? 0.88 : (isShellCard ? 0.62 : 0.48);
+            float pullFactor = saturate(_BundleCohesionStrength * roleCohesion * cohesionEnvelope * motionBoost) * safeGate;
+
+            float tipGather = _TipConvergence * smoothstep(0.46, 1.0, u) * safeGate;
+            float roleTipMul = isCoreBridge ? 0.78 : (isShellCard ? 1.00 : 0.72);
+            float totalPull = saturate(max(pullFactor, tipGather * roleTipMul));
+
+            // 中心線に対して接線と直交する成分を引き寄せ、毛束の長さと弧長変化を最小化
+            float3 orthoToSpine = toSpine - spineTangent * dot(toSpine, spineTangent);
+            bundleDeltaWS = orthoToSpine * totalPull;
+
+            if (isShellCard)
+            {
+                // 外殻カードをうろこ状にわずかに外側へ浮かせて Z-fighting と平坦な縁を防止
+                float3 preWorldOffset = QuatRotate(baseRot, float3(localOffset2D.x + waveLocal.x, localOffset2D.y + waveLocal.y, 0.0));
+                float3 radialFromSpine = (basePos + bundleDeltaWS + preWorldOffset) - spineCenter;
+                radialFromSpine -= spineTangent * dot(radialFromSpine, spineTangent);
+                float3 outwardDir = SafeNormalize(radialFromSpine, QuatRotate(baseRot, float3(0.0, 1.0, 0.0)));
+                bundleDeltaWS += outwardDir * (u * 0.0012 * safeGate);
+            }
+        }
+
+        // 5. 役割別の幅・テーパ造形（中腹で面を作り、毛先は白濁せず繊細に収束）
+        if (isShellCard)
+        {
+            widthTaper = lerp(0.74, 1.0, smoothstep(0.0, 0.16, u))
+                * lerp(1.0, max(_TipWidthRatio * 0.88, 0.12), smoothstep(0.48, 1.0, u))
+                * _CardShellWidthScale;
+        }
+        else if (isCoreBridge)
+        {
+            widthTaper = lerp(0.76, 1.0, smoothstep(0.0, 0.14, u))
+                * lerp(1.0, 0.10, smoothstep(0.46, 1.0, u))
+                * (_CardShellWidthScale * 1.15);
+        }
+        else if (isFlyaway)
+        {
+            widthTaper = lerp(0.75, 0.10, smoothstep(0.25, 1.0, u)) * 0.62;
+        }
+        else
+        {
+            widthTaper = lerp(0.76, 1.0, smoothstep(0.0, 0.16, u))
+                * lerp(1.0, _TipWidthRatio * 0.88, smoothstep(0.42, 1.0, u))
+                * lerp(1.0, _CardShellWidthScale, 0.45);
+        }
     }
 
     float2 totalLocal2D = localOffset2D + waveLocal;
 
     // 4. マテリアルフレーム q(u) で断面オフセットを回転し、毛束のねじれ・頭表法線を忠実追従
     float3 worldOffset = QuatRotate(baseRot, float3(totalLocal2D.x, totalLocal2D.y, 0.0));
-    outPos = basePos + worldOffset;
+    outPos = basePos + bundleDeltaWS + worldOffset;
 
     // 5. 根元→毛先テーパ済みリボン幅（毛量スライダー連動）
     outWidth = _BaseRibbonWidth * seed.widthScale * widthTaper * _WidthDensityScale;
