@@ -43,6 +43,16 @@ Shader "Babinski/URP/HairRibbon"
         [Header(Unified Bundle Card Shaping)]
         _BundleNormalCohesion ("Bundle Macro Normal Cohesion", Range(0.0, 1.0)) = 0.78
         _CardSurfaceAlign ("Shell Card Surface Alignment", Range(0.0, 1.0)) = 0.72
+
+        [Header(Anime Highlight Custom Curve)]
+        _HighlightCurveBlend ("Highlight Curve Blend (0=Legacy)", Range(0.0, 1.0)) = 0.0
+        _HighlightPositionOffset ("Highlight Position Shift", Range(-0.5, 0.5)) = 0.0
+        _HighlightBandWidth ("Highlight Band Width", Range(0.04, 0.75)) = 0.24
+        _HighlightSoftness ("Highlight Edge Softness", Range(0.01, 1.0)) = 0.35
+        _HighlightIntensityScale ("Highlight Curve Intensity", Range(0.0, 2.5)) = 1.0
+        _HighlightSecondaryCurveMix ("Secondary Specular Curve Mix", Range(0.0, 1.0)) = 0.5
+        [NoScaleOffset] _HighlightCurveTex ("Highlight Falloff Curve LUT", 2D) = "white" {}
+        _HighlightUseCurveTex ("Use Custom Curve LUT Texture", Range(0.0, 1.0)) = 0.0
     }
 
     SubShader
@@ -115,6 +125,9 @@ Shader "Babinski/URP/HairRibbon"
         // グローバル検証フラグ（Shader.SetGlobalFloat("_BabinskiSilhouetteMode", 1.0) で即座に白黒シルエット化）
         float _BabinskiSilhouetteMode;
 
+        TEXTURE2D(_HighlightCurveTex);
+        SAMPLER(sampler_HighlightCurveTex);
+
         CBUFFER_START(UnityPerMaterial)
             half4 _BaseColor;
             half4 _TipColor;
@@ -148,6 +161,14 @@ Shader "Babinski/URP/HairRibbon"
             half _AlphaCutoff;
             half _BundleNormalCohesion;
             half _CardSurfaceAlign;
+
+            float _HighlightCurveBlend;
+            float _HighlightPositionOffset;
+            float _HighlightBandWidth;
+            float _HighlightSoftness;
+            float _HighlightIntensityScale;
+            float _HighlightSecondaryCurveMix;
+            float _HighlightUseCurveTex;
         CBUFFER_END
 
         struct ExpandedRibbonVertex
@@ -489,6 +510,42 @@ Shader "Babinski/URP/HairRibbon"
                 return dirAtten * pow(max(sinTH, 1e-4), exponent);
             }
 
+            float EvaluateCustomHighlightCurve(
+                float3 shiftedTangent,
+                float3 specNormalWS,
+                float3 viewDir,
+                float3 lightDir,
+                float posOffset,
+                float bandWidth,
+                float softness,
+                float wetExpBoost)
+            {
+                float3 tCurve = BabinskiShiftTangent(shiftedTangent, specNormalWS, posOffset);
+                float3 halfVec = SafeNormalize3(lightDir + viewDir, viewDir);
+                float dotTH = dot(tCurve, halfVec);
+                float dirAtten = smoothstep(-0.35, 0.15, dotTH);
+
+                float effWidth = max(bandWidth / sqrt(max(wetExpBoost, 1.0)), 0.02);
+                float u = 1.0 - saturate(abs(dotTH) / effWidth);
+
+                float curveVal;
+                if (_HighlightUseCurveTex > 0.5)
+                {
+                    float tapDelta = clamp(softness, 0.01, 1.0) * 0.075;
+                    float sL = SAMPLE_TEXTURE2D_LOD(_HighlightCurveTex, sampler_HighlightCurveTex, float2(saturate(u - tapDelta), 0.5), 0).r;
+                    float sC = SAMPLE_TEXTURE2D_LOD(_HighlightCurveTex, sampler_HighlightCurveTex, float2(u, 0.5), 0).r;
+                    float sR = SAMPLE_TEXTURE2D_LOD(_HighlightCurveTex, sampler_HighlightCurveTex, float2(saturate(u + tapDelta), 0.5), 0).r;
+                    curveVal = 0.25 * sL + 0.5 * sC + 0.25 * sR;
+                }
+                else
+                {
+                    float edgeStart = (1.0 - clamp(softness, 0.01, 1.0)) * 0.72;
+                    curveVal = smoothstep(edgeStart, 1.0, u);
+                }
+
+                return dirAtten * saturate(curveVal);
+            }
+
             half3 EvaluateHairLight(
                 Light light,
                 half3 baseAlbedo,
@@ -528,6 +585,31 @@ Shader "Babinski/URP/HairRibbon"
 
                 float specPrimary = KajiyaKaySpecular(tPrimary, viewDirWS, L, _PrimarySpecExponent * wetExpBoost);
                 float specSecondary = KajiyaKaySpecular(tSecondary, viewDirWS, L, _SecondarySpecExponent);
+
+                if (_HighlightCurveBlend > 1e-4)
+                {
+                    float curvePrimary = EvaluateCustomHighlightCurve(
+                        tPrimary,
+                        specNormalWS,
+                        viewDirWS,
+                        L,
+                        _HighlightPositionOffset,
+                        _HighlightBandWidth,
+                        _HighlightSoftness,
+                        wetExpBoost) * _HighlightIntensityScale;
+                    specPrimary = lerp(specPrimary, curvePrimary, _HighlightCurveBlend);
+
+                    float curveSecondary = EvaluateCustomHighlightCurve(
+                        tSecondary,
+                        specNormalWS,
+                        viewDirWS,
+                        L,
+                        _HighlightPositionOffset,
+                        min(_HighlightBandWidth * 1.55, 0.85),
+                        saturate(_HighlightSoftness + 0.22),
+                        1.0) * _HighlightIntensityScale;
+                    specSecondary = lerp(specSecondary, curveSecondary, _HighlightCurveBlend * saturate(_HighlightSecondaryCurveMix));
+                }
 
                 // 色相を維持した飽和ハイライトティント（Linear sqrt による灰紫への白濁退色を解消）
                 half maxAlbedo = max(baseAlbedo.r, max(baseAlbedo.g, max(baseAlbedo.b, (half)1e-4)));

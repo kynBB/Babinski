@@ -46,6 +46,14 @@ namespace Babinski.Unity.Rendering
         private static readonly int WetnessId = Shader.PropertyToID("_Wetness");
         private static readonly int BundleNormalCohesionId = Shader.PropertyToID("_BundleNormalCohesion");
         private static readonly int CardSurfaceAlignId = Shader.PropertyToID("_CardSurfaceAlign");
+        private static readonly int HighlightCurveBlendId = Shader.PropertyToID("_HighlightCurveBlend");
+        private static readonly int HighlightPositionOffsetId = Shader.PropertyToID("_HighlightPositionOffset");
+        private static readonly int HighlightBandWidthId = Shader.PropertyToID("_HighlightBandWidth");
+        private static readonly int HighlightSoftnessId = Shader.PropertyToID("_HighlightSoftness");
+        private static readonly int HighlightIntensityScaleId = Shader.PropertyToID("_HighlightIntensityScale");
+        private static readonly int HighlightSecondaryCurveMixId = Shader.PropertyToID("_HighlightSecondaryCurveMix");
+        private static readonly int HighlightCurveTexId = Shader.PropertyToID("_HighlightCurveTex");
+        private static readonly int HighlightUseCurveTexId = Shader.PropertyToID("_HighlightUseCurveTex");
 
         [Header("References")]
         [SerializeField] private StrandExpandController _expandController;
@@ -76,6 +84,23 @@ namespace Babinski.Unity.Rendering
         [Range(0.0f, 1.0f)]
         [SerializeField] private float _cardSurfaceAlign = 0.72f;
 
+        [Header("Anime Highlight Custom Curve (#112)")]
+        [SerializeField] private HairHighlightCurvePreset _highlightCurvePreset = HairHighlightCurvePreset.LegacyDefault;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _highlightCurveBlend = 0.0f;
+        [Range(-0.5f, 0.5f)]
+        [SerializeField] private float _highlightPositionOffset = 0.0f;
+        [Range(0.04f, 0.75f)]
+        [SerializeField] private float _highlightBandWidth = 0.24f;
+        [Range(0.01f, 1.0f)]
+        [SerializeField] private float _highlightSoftness = 0.35f;
+        [Range(0.0f, 2.5f)]
+        [SerializeField] private float _highlightIntensityScale = 1.0f;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _highlightSecondaryCurveMix = 0.5f;
+        [SerializeField] private bool _useHighlightCurveTex = false;
+        [SerializeField] private AnimationCurve _highlightCurve = null;
+
         [Header("Wetness & Verification Mode")]
         [SerializeField] private bool _syncWetnessFromExpandController = true;
         [Range(0.0f, 1.0f)]
@@ -97,6 +122,9 @@ namespace Babinski.Unity.Rendering
         private Camera _overriddenCamera;
         private CameraClearFlags _savedClearFlags;
         private Color _savedBackgroundColor;
+        private Texture2D _highlightCurveLutTex;
+        private Color[] _highlightCurveScratchPixels;
+        private bool _highlightCurveDirty = true;
 
         public StrandExpandController ExpandController => _expandController;
 
@@ -177,6 +205,115 @@ namespace Babinski.Unity.Rendering
         {
             get => _cardSurfaceAlign;
             set => _cardSurfaceAlign = math.clamp(value, 0.0f, 1.0f);
+        }
+
+        public HairHighlightCurvePreset HighlightCurvePreset
+        {
+            get => _highlightCurvePreset;
+            set => ApplyHighlightCurvePreset(value);
+        }
+
+        public float HighlightCurveBlend
+        {
+            get => _highlightCurveBlend;
+            set => _highlightCurveBlend = math.clamp(value, 0.0f, 1.0f);
+        }
+
+        public float HighlightPositionOffset
+        {
+            get => _highlightPositionOffset;
+            set => _highlightPositionOffset = math.clamp(value, -0.5f, 0.5f);
+        }
+
+        public float HighlightBandWidth
+        {
+            get => _highlightBandWidth;
+            set => _highlightBandWidth = math.clamp(value, 0.04f, 0.75f);
+        }
+
+        public float HighlightSoftness
+        {
+            get => _highlightSoftness;
+            set => _highlightSoftness = math.clamp(value, 0.01f, 1.0f);
+        }
+
+        public float HighlightIntensityScale
+        {
+            get => _highlightIntensityScale;
+            set => _highlightIntensityScale = math.clamp(value, 0.0f, 2.5f);
+        }
+
+        public float HighlightSecondaryCurveMix
+        {
+            get => _highlightSecondaryCurveMix;
+            set => _highlightSecondaryCurveMix = math.clamp(value, 0.0f, 1.0f);
+        }
+
+        public bool UseHighlightCurveTexture
+        {
+            get => _useHighlightCurveTex;
+            set
+            {
+                if (_useHighlightCurveTex != value)
+                {
+                    _useHighlightCurveTex = value;
+                    _highlightCurveDirty = true;
+                }
+            }
+        }
+
+        public AnimationCurve HighlightCurve
+        {
+            get => _highlightCurve;
+            set
+            {
+                _highlightCurve = HairHighlightCurveUtility.CloneCurveOrNull(value);
+                _highlightCurveDirty = true;
+            }
+        }
+
+        public HairHighlightCurveConfig GetCurrentHighlightCurveConfig()
+        {
+            return new HairHighlightCurveConfig
+            {
+                Blend = _highlightCurveBlend,
+                PositionOffset = _highlightPositionOffset,
+                BandWidth = _highlightBandWidth,
+                Softness = _highlightSoftness,
+                IntensityScale = _highlightIntensityScale,
+                SecondaryCurveMix = _highlightSecondaryCurveMix,
+                UseCurveTexture = _useHighlightCurveTex
+            }.Sanitized();
+        }
+
+        public void ApplyHighlightCurvePreset(HairHighlightCurvePreset preset)
+        {
+            HairHighlightCurveConfig cfg = HairHighlightCurveUtility.GetPresetConfig(preset).Sanitized();
+            _highlightCurvePreset = preset;
+            _highlightCurveBlend = cfg.Blend;
+            _highlightPositionOffset = cfg.PositionOffset;
+            _highlightBandWidth = cfg.BandWidth;
+            _highlightSoftness = cfg.Softness;
+            _highlightIntensityScale = cfg.IntensityScale;
+            _highlightSecondaryCurveMix = cfg.SecondaryCurveMix;
+            _useHighlightCurveTex = cfg.UseCurveTexture;
+            _highlightCurve = HairHighlightCurveUtility.BuildPresetCurve(preset);
+            _highlightCurveDirty = true;
+        }
+
+        public void SetCustomHighlightCurve(AnimationCurve curve, HairHighlightCurveConfig config)
+        {
+            HairHighlightCurveConfig cfg = config.Sanitized();
+            _highlightCurvePreset = HairHighlightCurvePreset.Custom;
+            _highlightCurveBlend = cfg.Blend;
+            _highlightPositionOffset = cfg.PositionOffset;
+            _highlightBandWidth = cfg.BandWidth;
+            _highlightSoftness = cfg.Softness;
+            _highlightIntensityScale = cfg.IntensityScale;
+            _highlightSecondaryCurveMix = cfg.SecondaryCurveMix;
+            _useHighlightCurveTex = cfg.UseCurveTexture;
+            _highlightCurve = HairHighlightCurveUtility.CloneCurveOrNull(curve);
+            _highlightCurveDirty = true;
         }
 
         public Color BaseColor
@@ -368,6 +505,14 @@ namespace Babinski.Unity.Rendering
             _opacity = math.clamp(_opacity, 0.1f, 1.0f);
             _bundleNormalCohesion = math.clamp(_bundleNormalCohesion, 0.0f, 1.0f);
             _cardSurfaceAlign = math.clamp(_cardSurfaceAlign, 0.0f, 1.0f);
+            HairHighlightCurveConfig curveCfg = GetCurrentHighlightCurveConfig();
+            _highlightCurveBlend = curveCfg.Blend;
+            _highlightPositionOffset = curveCfg.PositionOffset;
+            _highlightBandWidth = curveCfg.BandWidth;
+            _highlightSoftness = curveCfg.Softness;
+            _highlightIntensityScale = curveCfg.IntensityScale;
+            _highlightSecondaryCurveMix = curveCfg.SecondaryCurveMix;
+            _highlightCurveDirty = true;
             _wetnessOverride = math.clamp(_wetnessOverride, 0.0f, 1.0f);
 
             if (Application.isPlaying)
@@ -478,6 +623,24 @@ namespace Babinski.Unity.Rendering
                 _propertyBlock.SetFloat(OpacityId, _opacity);
                 _propertyBlock.SetFloat(BundleNormalCohesionId, _bundleNormalCohesion);
                 _propertyBlock.SetFloat(CardSurfaceAlignId, _cardSurfaceAlign);
+                _propertyBlock.SetFloat(HighlightCurveBlendId, _highlightCurveBlend);
+                _propertyBlock.SetFloat(HighlightPositionOffsetId, _highlightPositionOffset);
+                _propertyBlock.SetFloat(HighlightBandWidthId, _highlightBandWidth);
+                _propertyBlock.SetFloat(HighlightSoftnessId, _highlightSoftness);
+                _propertyBlock.SetFloat(HighlightIntensityScaleId, _highlightIntensityScale);
+                _propertyBlock.SetFloat(HighlightSecondaryCurveMixId, _highlightSecondaryCurveMix);
+
+                bool useLut = _highlightCurveBlend > 1e-4f && _useHighlightCurveTex && _highlightCurve != null && _highlightCurve.length > 0;
+                if (useLut)
+                {
+                    EnsureAndUpdateHighlightCurveLut();
+                    _propertyBlock.SetTexture(HighlightCurveTexId, _highlightCurveLutTex);
+                    _propertyBlock.SetFloat(HighlightUseCurveTexId, 1.0f);
+                }
+                else
+                {
+                    _propertyBlock.SetFloat(HighlightUseCurveTexId, 0.0f);
+                }
             }
 
             RenderParams renderParams = new RenderParams(activeMat)
@@ -536,6 +699,56 @@ namespace Babinski.Unity.Rendering
             {
                 _indirectArgsStaging.Dispose();
             }
+
+            ReleaseHighlightCurveLut();
+        }
+
+        private void EnsureAndUpdateHighlightCurveLut()
+        {
+            const int width = HairHighlightCurveUtility.DefaultLutResolution;
+            if (_highlightCurveLutTex == null)
+            {
+                _highlightCurveLutTex = new Texture2D(width, 1, TextureFormat.RGBA32, mipChain: false, linear: true)
+                {
+                    name = "BabinskiHighlightCurveLut",
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                _highlightCurveDirty = true;
+            }
+
+            if (_highlightCurveScratchPixels == null || _highlightCurveScratchPixels.Length < width)
+            {
+                _highlightCurveScratchPixels = new Color[width];
+                _highlightCurveDirty = true;
+            }
+
+            if (_highlightCurveDirty)
+            {
+                HairHighlightCurveUtility.BakeCurveToTexture(_highlightCurve, _highlightCurveLutTex, _highlightCurveScratchPixels);
+                _highlightCurveDirty = false;
+            }
+        }
+
+        private void ReleaseHighlightCurveLut()
+        {
+            if (_highlightCurveLutTex != null)
+            {
+                if (Application.isPlaying)
+                {
+                    Destroy(_highlightCurveLutTex);
+                }
+                else
+                {
+                    DestroyImmediate(_highlightCurveLutTex);
+                }
+
+                _highlightCurveLutTex = null;
+            }
+
+            _highlightCurveScratchPixels = null;
+            _highlightCurveDirty = true;
         }
 
         private Material ResolveActiveMaterial()
