@@ -53,6 +53,20 @@
   - 上層（人間向け）：自然な口調で「何をしたか・何が残っているか・何に触らなかったか・次に何が起きるか」を明快に書く（オーナー呼称は「お嬢様」）。
   - 下層（Audit）：`<details><summary>Technical / Audit Details</summary>` 内に、投稿アカウント・文責モデル名・Head SHA・ブランチ・テスト結果（コマンド・pass/fail/skip・未カバー範囲）・Merge Gate 状態を厳密に記録する。
 - **close キーワードの罠に注意**: 閉じる意図がない Issue に対して `Closes #N` / `Fixes #N` / `Resolves #N` を否定文脈でも書かない（「`#N` に関連」と書く）。
+- **Issue close 運用「Solve = Close at Merge」**（全プロジェクト共通ルール。canonical: Orchestra-UI #475 / 同期先 recipippi #221。2027-01-02 お嬢様指示で Babinski にも採用）:
+  - **原則**: Issue を解決する PR が merge されたら、その Issue は merge 時点で close する。解決済みの Issue を open のまま残さない。
+  - **PR 本文の書き方**: その PR 単独で Issue を解決する場合は `Closes #N` と書き、merge で自動 close させる。部分対応・関連のみの場合に限り「`#N` に関連」（Refs）と書く（上の「close キーワードの罠」はこの場合のための注意）。
+  - **Refs で merge した場合**: 解決済みになった Issue は、merge した AI（実装担当・レビュー担当のいずれでも可）が下のテンプレートで根拠コメントを残して手動で close する。複数 PR で段階的に解決した場合は、最後の PR の merge 時に close する。
+  - **AI が close できる条件**: 解決 PR が `main` に merge 済みで Issue 番号への言及があること、その PR が Merge Gate（§7 を含む）を通過していること、close 時に根拠コメントを残すこと。
+  - **close してはいけない例外（お嬢様判断）**: トラッカー／ロードマップ型、調査・研究型（例：実写照合）、human-only gate の対象（ポリシー変更・データ移行・リリース判定）、実機・お嬢様環境での検証が必須なもの、部分解決（残件をコメントに書いて open のまま）。【提案 Hark】Issue はお嬢様の許可なく着手・close しない。
+  - **merge 以外の close**: Duplicate は元 Issue へのリンク付きで AI が close 可。Not planned はお嬢様のみ。stale 自動 close は導入しない。
+  - **reopen**: 再発・回帰・解決漏れを確認した者は AI・人間を問わず根拠リンク付きで reopen できる。
+  - **close コメントのテンプレート**:
+    > 解決済みとして close します。
+    > - 解決 PR: #番号（merge commit: sha）
+    > - 解決内容: 何がどう変わったかを1〜3行
+    > - 検証: 通過した試験・レビュー・gate の結果
+    > - 再発・未解決の点があれば、この Issue を reopen してください。
 - **並列開発・マージ渋滞防止ルール**:
   - **独立モジュール並列＋ハブ配線最後**: 機能 PR は原則として `main` 起点で独立した新規モジュール（Pure C# ロジック・シェーダ・単体テスト等）のみを先に並列作成・マージし、複数の機能が触る共通ハブファイル（`PonytailSimulationRunner.cs`・`KpiHudOverlay.cs`・`BabinskiDebugHarnessBootstrap.cs` 等）への接続は最後の配線 PR 1 本に集約する。また、共通ハブ層を拡張する際はインターフェース分離や `partial class` 等により追記競合を避ける構造を優先する。
   - **スタック PR 上限（最大 2〜3 段）**: 直列に依存するスタック PR は最大 2〜3 段までとする。4 段以上を直列に積む必要がある場合は、1 本のフェーズ統合ブランチ上で小単位の変更を順に積み、まとまった時点で `main` へ 1 回で統合マージする（段ごとの $O(N^2)$ リベース・再判定渋滞を防ぐ）。
