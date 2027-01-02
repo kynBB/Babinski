@@ -132,6 +132,29 @@ namespace Babinski.Physics.Solver
             State.ResetStep45Diagnostics();
         }
 
+        /// <summary>PR 93-C: ロッド間反発 Pass 2 実行方式（既定: NearPairCache / 0-ULP 保証）。</summary>
+        internal RepulsionPass2Mode RepulsionPass2Mode { get; set; } = RepulsionPass2Mode.NearPairCache;
+
+        /// <summary>PR 93-C: ロッド間反発 Pass-2 統計カウンタの有効化フラグ（既定 false、挙動変更ゼロ）。</summary>
+        internal bool EnableRepulsionDiagnostics { get; set; }
+
+        /// <summary>累積されたロッド間反発 Pass-2 統計カウンタ。</summary>
+        internal RepulsionPass2StatsNative RepulsionDiagnostics
+        {
+            get
+            {
+                EnsureNotDisposed();
+                return State.RepulsionDiagnosticsBuffer[0];
+            }
+        }
+
+        /// <summary>ロッド間反発 Pass-2 診断カウンタをゼロクリアする。</summary>
+        internal void ResetRepulsionDiagnostics()
+        {
+            EnsureNotDisposed();
+            State.ResetRepulsionDiagnostics();
+        }
+
         public bool IsDisposed { get; private set; }
 
         /// <summary>
@@ -420,7 +443,12 @@ namespace Babinski.Physics.Solver
                                 SpatialHashHeads = State.SpatialHashHeads,
                                 SpatialHashNext = State.SpatialHashNext,
                                 SpatialHashCellCoords = State.SpatialHashCellCoords,
-                                SpatialHashContactCounts = State.SpatialHashContactCounts
+                                SpatialHashContactCounts = State.SpatialHashContactCounts,
+                                RepulsionPass2Mode = RepulsionPass2Mode,
+                                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics ? (byte)1 : (byte)0,
+                                RepulsionPairCache = State.RepulsionPairCache,
+                                RepulsionPass2RollbackPositions = State.RepulsionPass2RollbackPositions,
+                                RepulsionDiagnosticsBuffer = State.RepulsionDiagnosticsBuffer
                             }.Schedule(handle);
 
                             handle = new PonytailSubstepRodConstraintsParallelJob
@@ -501,6 +529,11 @@ namespace Babinski.Physics.Solver
                             SpatialHashNext = State.SpatialHashNext,
                             SpatialHashCellCoords = State.SpatialHashCellCoords,
                             SpatialHashContactCounts = State.SpatialHashContactCounts,
+                            RepulsionPass2Mode = RepulsionPass2Mode,
+                            EnableRepulsionDiagnostics = EnableRepulsionDiagnostics ? (byte)1 : (byte)0,
+                            RepulsionPairCache = State.RepulsionPairCache,
+                            RepulsionPass2RollbackPositions = State.RepulsionPass2RollbackPositions,
+                            RepulsionDiagnosticsBuffer = State.RepulsionDiagnosticsBuffer,
                             SdfSafeSphereNodes = State.SdfSafeSphereNodes,
                             SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints,
                             LastFinalViolationsBuffer = State.LastFinalViolationsBuffer,
@@ -548,6 +581,8 @@ namespace Babinski.Physics.Solver
             ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
 
             PonytailStateBuffers buffers = State.AsBuffers(tieFramePair.RodRootOffsets);
+            buffers.RepulsionPass2Mode = RepulsionPass2Mode;
+            buffers.EnableRepulsionDiagnostics = EnableRepulsionDiagnostics ? (byte)1 : (byte)0;
             HairProfile profile = Profile;
             SolverConfig config = Config;
             bool collectDiag = EnableStep45Diagnostics;
@@ -696,6 +731,12 @@ namespace Babinski.Physics.Solver
                 SpatialHashNext = State.SpatialHashNext,
                 SpatialHashCellCoords = State.SpatialHashCellCoords,
                 SpatialHashContactCounts = State.SpatialHashContactCounts,
+
+                RepulsionPass2Mode = RepulsionPass2Mode,
+                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics ? (byte)1 : (byte)0,
+                RepulsionPairCache = State.RepulsionPairCache,
+                RepulsionPass2RollbackPositions = State.RepulsionPass2RollbackPositions,
+                RepulsionDiagnosticsBuffer = State.RepulsionDiagnosticsBuffer,
 
                 SdfSafeSphereNodes = State.SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints,

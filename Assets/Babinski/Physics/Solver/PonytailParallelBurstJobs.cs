@@ -213,6 +213,12 @@ namespace Babinski.Physics.Solver
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
 
+        internal RepulsionPass2Mode RepulsionPass2Mode;
+        internal byte EnableRepulsionDiagnostics;
+        internal NativeArray<int2> RepulsionPairCache;
+        internal NativeArray<float3> RepulsionPass2RollbackPositions;
+        internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
+
         public void Execute()
         {
             PonytailStateBuffers buffers = new PonytailStateBuffers
@@ -236,7 +242,13 @@ namespace Babinski.Physics.Solver
                 SpatialHashHeads = SpatialHashHeads,
                 SpatialHashNext = SpatialHashNext,
                 SpatialHashCellCoords = SpatialHashCellCoords,
-                SpatialHashContactCounts = SpatialHashContactCounts
+                SpatialHashContactCounts = SpatialHashContactCounts,
+
+                RepulsionPairCache = RepulsionPairCache,
+                RepulsionPass2RollbackPositions = RepulsionPass2RollbackPositions,
+                RepulsionDiagnosticsBuffer = RepulsionDiagnosticsBuffer,
+                RepulsionPass2Mode = RepulsionPass2Mode,
+                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics
             };
 
             Stage2Constraints.ProjectGrabPins(ref buffers, in Stage2Input, Dt, CurrTau);
@@ -422,6 +434,11 @@ namespace Babinski.Physics.Solver
         public NativeArray<int> SpatialHashNext;
         public NativeArray<int3> SpatialHashCellCoords;
         public NativeArray<int> SpatialHashContactCounts;
+        internal RepulsionPass2Mode RepulsionPass2Mode;
+        internal byte EnableRepulsionDiagnostics;
+        internal NativeArray<int2> RepulsionPairCache;
+        internal NativeArray<float3> RepulsionPass2RollbackPositions;
+        internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
 
@@ -456,6 +473,12 @@ namespace Babinski.Physics.Solver
                 SpatialHashNext = SpatialHashNext,
                 SpatialHashCellCoords = SpatialHashCellCoords,
                 SpatialHashContactCounts = SpatialHashContactCounts,
+
+                RepulsionPairCache = RepulsionPairCache,
+                RepulsionPass2RollbackPositions = RepulsionPass2RollbackPositions,
+                RepulsionDiagnosticsBuffer = RepulsionDiagnosticsBuffer,
+                RepulsionPass2Mode = RepulsionPass2Mode,
+                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics,
 
                 SdfSafeSphereNodes = SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = SdfSafeSphereMidpoints
