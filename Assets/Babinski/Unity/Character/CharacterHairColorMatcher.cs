@@ -17,7 +17,7 @@ namespace Babinski.Unity.Character
         /// 現行スタジオ照明（Key=1.35 / Rim=0.85 / 低 Trilight + _AmbientFill）における
         /// BabinskiHair.shader（Linear 空間）の実効反射率目安。
         /// </summary>
-        public const float EffectiveReflectance = 0.55f;
+        public const float EffectiveReflectance = 0.62f;
 
         private const int TextureSampleGridSize = 16;
 
@@ -296,9 +296,9 @@ namespace Babinski.Unity.Character
             transmission.a = 1.0f;
 
             Color hairTie = new Color(
-                Mathf.Clamp01(baseSrgb.r * 0.45f + 0.03f),
-                Mathf.Clamp01(baseSrgb.g * 0.45f + 0.03f),
-                Mathf.Clamp01(baseSrgb.b * 0.45f + 0.04f),
+                Mathf.Clamp01(baseSrgb.r * 0.55f + 0.08f),
+                Mathf.Clamp01(baseSrgb.g * 0.58f + 0.09f),
+                Mathf.Clamp01(baseSrgb.b * 0.72f + 0.14f),
                 1.0f);
 
             return new StudioHairAppearancePreset

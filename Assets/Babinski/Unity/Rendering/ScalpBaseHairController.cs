@@ -31,24 +31,30 @@ namespace Babinski.Unity.Rendering
 
         [Header("Base Hair Settings (SI Units)")]
         [SerializeField] private bool _enableBaseHair = true;
+        [SerializeField] private bool _enableFrontBangs = true;
         [Range(16, 128)]
         [SerializeField] private int _fallbackScalpSampleCount = 96;
         [Range(500, 4000)]
         [SerializeField] private int _baseHairStrandCount = 3600;
+        [Range(0, 2400)]
+        [SerializeField] private int _frontBangsStrandCount = 1400;
         [Range(0.001f, 0.015f)]
-        [SerializeField] private float _surfaceLoftMeters = 0.0040f;
+        [SerializeField] private float _surfaceLoftMeters = 0.0028f;
         [Range(0.0f, 0.012f)]
-        [SerializeField] private float _crownLoftBoostMeters = 0.0035f;
+        [SerializeField] private float _crownLoftBoostMeters = 0.0030f;
         [Range(0.004f, 0.025f)]
-        [SerializeField] private float _scalpPatchRadiusMeters = 0.0175f;
+        [SerializeField] private float _scalpPatchRadiusMeters = 0.0185f;
 
         private ScalpSamplePoint[] _activeScalpSamples = Array.Empty<ScalpSamplePoint>();
         private BaseHairGuideNode[] _cachedLocalGuideNodes = Array.Empty<BaseHairGuideNode>();
         private int _cachedCurveCount;
+        private int _cachedScalpCurveCount;
+        private int _cachedBangsCurveCount;
         private int _cachedNodesPerCurve;
         private float _lastBuiltTieElevationDeg = float.NaN;
         private float3 _lastBuiltHeadCenter;
         private float3 _lastBuiltHeadRadii;
+        private bool _lastBuiltEnableBangs;
         private bool _curvesDirty = true;
         private int _curveRebuildCount;
         private bool _loggedStagingOverflow;
@@ -59,8 +65,27 @@ namespace Babinski.Unity.Rendering
             set => _enableBaseHair = value;
         }
 
-        public int BaseHairStrandCount => _enableBaseHair ? math.clamp(_baseHairStrandCount, 500, 4000) : 0;
-        public int ConfiguredBaseHairStrandCount => math.clamp(_baseHairStrandCount, 500, 4000);
+        public bool EnableFrontBangs
+        {
+            get => _enableFrontBangs;
+            set
+            {
+                if (_enableFrontBangs != value)
+                {
+                    _enableFrontBangs = value;
+                    _curvesDirty = true;
+                }
+            }
+        }
+
+        public int ScalpCapStrandCount => _enableBaseHair ? math.clamp(_baseHairStrandCount, 500, 4000) : 0;
+        public int FrontBangsStrandCount => (_enableBaseHair && _enableFrontBangs) ? math.clamp(_frontBangsStrandCount, 0, 2400) : 0;
+        public int ConfiguredScalpCapStrandCount => math.clamp(_baseHairStrandCount, 500, 4000);
+        public int ConfiguredFrontBangsStrandCount => _enableFrontBangs ? math.clamp(_frontBangsStrandCount, 0, 2400) : 0;
+        public int ConfiguredBaseHairStrandCount => ConfiguredScalpCapStrandCount + ConfiguredFrontBangsStrandCount;
+        public int BaseHairStrandCount => _enableBaseHair ? ConfiguredBaseHairStrandCount : 0;
+        public int ScalpCapCurveCount => _enableBaseHair ? _cachedScalpCurveCount : 0;
+        public int FrontBangsCurveCount => (_enableBaseHair && _enableFrontBangs) ? _cachedBangsCurveCount : 0;
         public int GuideCurveCount => _enableBaseHair ? _cachedCurveCount : 0;
         public int CurveRebuildCount => _curveRebuildCount;
         public bool HasValidCurves => _enableBaseHair && _cachedCurveCount > 0 && _cachedLocalGuideNodes != null && _cachedLocalGuideNodes.Length >= _cachedCurveCount * _cachedNodesPerCurve;
@@ -98,8 +123,10 @@ namespace Babinski.Unity.Rendering
             float tieElev = _runner != null ? _runner.TieElevationDegrees : 22.0f;
             GetHeadEllipsoidLocal(out float3 headCenter, out float3 headRadii);
 
+            bool bangsChanged = _lastBuiltEnableBangs != _enableFrontBangs;
             bool layoutChanged = _cachedNodesPerCurve != safeNodes ||
-                                 _activeScalpSamples == null || _activeScalpSamples.Length == 0;
+                                 _activeScalpSamples == null || _activeScalpSamples.Length == 0 ||
+                                 bangsChanged;
             bool tieChanged = !math.isfinite(_lastBuiltTieElevationDeg) ||
                               math.abs(tieElev - _lastBuiltTieElevationDeg) > 0.05f;
             bool headChanged = math.distancesq(headCenter, _lastBuiltHeadCenter) > 1e-8f ||
@@ -118,10 +145,13 @@ namespace Babinski.Unity.Rendering
             if (_activeScalpSamples == null || _activeScalpSamples.Length == 0)
             {
                 _cachedCurveCount = 0;
+                _cachedScalpCurveCount = 0;
+                _cachedBangsCurveCount = 0;
                 return 0;
             }
 
-            int requiredNodes = _activeScalpSamples.Length * safeNodes;
+            int bangsReserveCurves = _enableFrontBangs ? ProceduralBangsGenerator.DefaultBangsCurveCount : 0;
+            int requiredNodes = (_activeScalpSamples.Length + bangsReserveCurves) * safeNodes;
             if (_cachedLocalGuideNodes == null || _cachedLocalGuideNodes.Length < requiredNodes)
             {
                 _cachedLocalGuideNodes = new BaseHairGuideNode[requiredNodes];
@@ -138,16 +168,27 @@ namespace Babinski.Unity.Rendering
             cfg.ScalpPatchRadiusMeters = _scalpPatchRadiusMeters;
             cfg.NodesPerCurve = safeNodes;
 
-            _cachedCurveCount = ScalpBaseHairGenerator.GenerateHeadLocalGuideCurves(
+            _cachedScalpCurveCount = ScalpBaseHairGenerator.GenerateHeadLocalGuideCurves(
                 _activeScalpSamples,
                 headLocalTie,
                 cfg,
                 _cachedLocalGuideNodes);
 
+            _cachedBangsCurveCount = _enableFrontBangs
+                ? ProceduralBangsGenerator.GenerateHeadLocalBangsCurves(
+                    headCenter,
+                    headRadii,
+                    safeNodes,
+                    _cachedLocalGuideNodes,
+                    _cachedScalpCurveCount * safeNodes)
+                : 0;
+
+            _cachedCurveCount = _cachedScalpCurveCount + _cachedBangsCurveCount;
             _cachedNodesPerCurve = safeNodes;
             _lastBuiltTieElevationDeg = tieElev;
             _lastBuiltHeadCenter = headCenter;
             _lastBuiltHeadRadii = headRadii;
+            _lastBuiltEnableBangs = _enableFrontBangs;
             _curvesDirty = false;
             _curveRebuildCount++;
 
@@ -208,6 +249,18 @@ namespace Babinski.Unity.Rendering
         }
 
         /// <summary>
+        /// 現在の頭部楕円球中心のワールド座標を返す（Zero-GC、3D マクロ法線シェーディング用）。
+        /// </summary>
+        public bool TryGetHeadCenterWorld(out float3 headCenterWorld)
+        {
+            ResolveReferences();
+            GetHeadEllipsoidLocal(out float3 headCenterLocal, out _);
+            GetHeadWorldTransform(out float3 headWorldPos, out quaternion headWorldRot);
+            headCenterWorld = headWorldPos + math.mul(headWorldRot, headCenterLocal);
+            return math.all(math.isfinite(headCenterWorld));
+        }
+
+        /// <summary>
         /// 隣接ベース髪ガイド同士を補間するシード生成用に、頭皮サンプル起点のローカル座標配列を返す。
         /// </summary>
         public ScalpSamplePoint[] GetActiveScalpSamples()
@@ -224,6 +277,7 @@ namespace Babinski.Unity.Rendering
         {
             _fallbackScalpSampleCount = math.clamp(_fallbackScalpSampleCount, 16, 128);
             _baseHairStrandCount = math.clamp(_baseHairStrandCount, 500, 4000);
+            _frontBangsStrandCount = math.clamp(_frontBangsStrandCount, 0, 2400);
             _curvesDirty = true;
         }
 

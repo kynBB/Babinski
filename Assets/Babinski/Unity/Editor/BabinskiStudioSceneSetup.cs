@@ -27,7 +27,7 @@ namespace Babinski.Unity.Editor
         public const string DefaultLocalCharacterFolder = "Assets/LocalAssets/Character";
 
         private static readonly string[] SupportedCharacterExtensions = { ".prefab", ".fbx", ".vrm", ".glb" };
-        private static readonly Color DefaultStudioBackgroundColor = new Color(0.08f, 0.09f, 0.12f, 1.0f);
+        public static readonly Color DefaultStudioBackgroundColor = new Color(0.21f, 0.23f, 0.28f, 1.0f);
 
         private static readonly HashSet<string> WindowsReservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -288,24 +288,33 @@ namespace Babinski.Unity.Editor
             Light keyLight = keyLightGo.AddComponent<Light>();
             keyLight.type = LightType.Directional;
             keyLight.intensity = 1.35f;
-            keyLight.color = new Color(0.76f, 0.72f, 0.69f, 1.0f);
+            keyLight.color = new Color(0.84f, 0.81f, 0.79f, 1.0f);
             keyLight.shadows = LightShadows.Soft;
-            keyLightGo.transform.rotation = Quaternion.Euler(36.0f, 152.0f, 0.0f);
+            keyLightGo.transform.rotation = Quaternion.Euler(42.0f, 148.0f, 0.0f);
 
             // 3. Back / Rim Directional Light（Marschner TT 逆光透過確認用。intensity=0.85 契約を維持）
             GameObject rimLightGo = new GameObject("Rim Directional Light");
             Light rimLight = rimLightGo.AddComponent<Light>();
             rimLight.type = LightType.Directional;
             rimLight.intensity = 0.85f;
-            rimLight.color = new Color(0.56f, 0.60f, 0.70f, 1.0f);
+            rimLight.color = new Color(0.68f, 0.74f, 0.88f, 1.0f);
             rimLight.shadows = LightShadows.None;
-            rimLightGo.transform.rotation = Quaternion.Euler(24.0f, -45.0f, 0.0f);
+            rimLightGo.transform.rotation = Quaternion.Euler(20.0f, -35.0f, 0.0f);
+
+            // 3.25 Fill Directional Light（暗部の立体感を保つソフト補助光）
+            GameObject fillLightGo = new GameObject("Fill Directional Light");
+            Light fillLight = fillLightGo.AddComponent<Light>();
+            fillLight.type = LightType.Directional;
+            fillLight.intensity = 0.26f;
+            fillLight.color = new Color(0.76f, 0.80f, 0.88f, 1.0f);
+            fillLight.shadows = LightShadows.None;
+            fillLightGo.transform.rotation = Quaternion.Euler(18.0f, -145.0f, 0.0f);
 
             // 3.5 スタジオ環境光（MToon10 顔・白シャツの過露光を防ぎつつ暗髪へ立体感を出す Trilight 設定）
             RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
-            RenderSettings.ambientSkyColor = new Color(0.18f, 0.19f, 0.23f, 1.0f);
-            RenderSettings.ambientEquatorColor = new Color(0.12f, 0.13f, 0.16f, 1.0f);
-            RenderSettings.ambientGroundColor = new Color(0.07f, 0.07f, 0.09f, 1.0f);
+            RenderSettings.ambientSkyColor = new Color(0.22f, 0.24f, 0.29f, 1.0f);
+            RenderSettings.ambientEquatorColor = new Color(0.15f, 0.16f, 0.20f, 1.0f);
+            RenderSettings.ambientGroundColor = new Color(0.09f, 0.10f, 0.13f, 1.0f);
 
             // 4. BabinskiStudio ブートストラップと GPU パイプラインアセットの自動配線
             GameObject studioGo = new GameObject("BabinskiStudio");
@@ -326,11 +335,11 @@ namespace Babinski.Unity.Editor
                     result.HasLocalCharacter = true;
                     result.LocalCharacterAssetPath = charAssetPath;
 
-                    // キャラの頭部中心を基準に、顔の両目とポニーテール全体が映る前斜め 3/4 ポートレート画角へ調整
-                    Vector3 charTargetPos = headWorldPos + new Vector3(0.0f, -0.02f, -0.04f);
-                    const float charYaw = 148.0f;
-                    const float charPitch = 7.0f;
-                    const float charDistance = 1.06f;
+                    // キャラの頭部中心を基準に、顔の両目・前髪・ヘアゴム・ポニーテール全体が映る前斜め 3/4 ポートレート画角へ調整
+                    Vector3 charTargetPos = headWorldPos + new Vector3(0.0f, 0.02f, -0.05f);
+                    const float charYaw = 136.0f;
+                    const float charPitch = 6.0f;
+                    const float charDistance = 1.22f;
                     Quaternion charViewRot = Quaternion.Euler(charPitch, charYaw, 0.0f);
                     camGo.transform.position = charTargetPos + charViewRot * new Vector3(0.0f, 0.0f, -charDistance);
                     camGo.transform.LookAt(charTargetPos, Vector3.up);

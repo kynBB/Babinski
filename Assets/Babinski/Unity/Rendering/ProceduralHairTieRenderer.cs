@@ -31,11 +31,11 @@ namespace Babinski.Unity.Rendering
         [Range(0.008f, 0.030f)]
         [SerializeField] private float _baseInnerRadiusMeters = 0.0135f;
         [Range(0.002f, 0.015f)]
-        [SerializeField] private float _tubeMinorRadiusMeters = 0.0055f;
+        [SerializeField] private float _tubeMinorRadiusMeters = 0.0068f;
         [Range(-0.015f, 0.015f)]
         [SerializeField] private float _axialOffsetMeters = -0.0015f;
         [Range(0.0f, 0.003f)]
-        [SerializeField] private float _scrunchieRippleAmplitudeMeters = 0.0007f;
+        [SerializeField] private float _scrunchieRippleAmplitudeMeters = 0.0011f;
         [Range(0, 21)]
         [SerializeField] private int _scrunchieRippleCount = 12;
         [Range(12, 64)]
@@ -46,7 +46,7 @@ namespace Babinski.Unity.Rendering
         [Header("Appearance")]
         [SerializeField] private Color _hairTieColor = new Color(0.14f, 0.13f, 0.18f, 1.0f);
         [Range(0.0f, 1.0f)]
-        [SerializeField] private float _smoothness = 0.25f;
+        [SerializeField] private float _smoothness = 0.42f;
         [SerializeField] private bool _castShadows = true;
         [SerializeField] private bool _receiveShadows = true;
 

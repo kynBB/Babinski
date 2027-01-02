@@ -1349,7 +1349,7 @@ namespace Babinski.Unity.Editor
                     }
 
                     _captureCamera.clearFlags = CameraClearFlags.SolidColor;
-                    _captureCamera.backgroundColor = new Color(0.08f, 0.09f, 0.12f, 1.0f);
+                    _captureCamera.backgroundColor = BabinskiStudioSceneSetup.DefaultStudioBackgroundColor;
                     break;
 
                 case ShotKind.BwSilhouette:

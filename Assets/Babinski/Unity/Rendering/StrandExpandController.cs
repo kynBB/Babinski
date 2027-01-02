@@ -96,25 +96,25 @@ namespace Babinski.Unity.Rendering
 
         [Header("Procedural Hair Texture (SI Units)")]
         [Range(0.5f, 2.5f)]
-        [SerializeField] private float _bundleRadiusScale = 1.05f;
+        [SerializeField] private float _bundleRadiusScale = 0.96f;
         [Range(0.0f, 3.0f)]
-        [SerializeField] private float _clumpStrength = 0.95f;
+        [SerializeField] private float _clumpStrength = 1.38f;
         [Range(0.0f, 0.015f)]
-        [SerializeField] private float _waveAmplitudeMeters = 0.0032f;
+        [SerializeField] private float _waveAmplitudeMeters = 0.0020f;
         [Range(0.5f, 6.0f)]
         [SerializeField] private float _waveFrequencyCycles = 2.4f;
         [Range(0.03f, 0.06f)]
         [SerializeField] private float _flyawayRatio = 0.045f;
         [Range(0.0f, 1.5f)]
-        [SerializeField] private float _flyawayOffsetScale = 0.45f;
+        [SerializeField] private float _flyawayOffsetScale = 0.26f;
         [Range(1.0f, 3.0f)]
-        [SerializeField] private float _flyawayWaveMultiplier = 1.75f;
+        [SerializeField] private float _flyawayWaveMultiplier = 1.45f;
 
         [Header("Ribbon Width (SI Units)")]
         [Range(0.0004f, 0.0040f)]
-        [SerializeField] private float _baseRibbonWidthMeters = 0.0018f;
+        [SerializeField] private float _baseRibbonWidthMeters = 0.0020f;
         [Range(0.05f, 0.80f)]
-        [SerializeField] private float _tipWidthRatio = 0.34f;
+        [SerializeField] private float _tipWidthRatio = 0.08f;
 
         [Header("Wetness Sync")]
         [SerializeField] private bool _syncWetnessFromRunner = true;
@@ -130,8 +130,12 @@ namespace Babinski.Unity.Rendering
         private int _allocatedGuideNodeCount;
         private int _allocatedRodCount;
         private int _allocatedBaseGuideCount;
+        private int _allocatedScalpGuideCount;
+        private int _allocatedBangsGuideCount;
         private int _allocatedNodesPerRod;
         private int _allocatedBaseStrandCount;
+        private int _allocatedScalpStrandCount;
+        private int _allocatedBangsStrandCount;
         private int _allocatedMaxStrands;
         private int _allocatedPointsPerStrand;
         private float _allocatedFlyawayRatio;
@@ -206,6 +210,8 @@ namespace Babinski.Unity.Rendering
                 MaxStrandCount);
         }
 
+        public int GuideRodCount => _allocatedRodCount + _allocatedBaseGuideCount;
+        public int GuideNodesPerRod => _allocatedNodesPerRod;
         public int SegmentsPerStrand => math.clamp(_segmentsPerStrand, MinSegmentsPerStrand, MaxSegmentsPerStrand);
         public int PointsPerStrand => SegmentsPerStrand + 1;
         public Bounds WorldBounds => _worldBounds;
@@ -356,11 +362,19 @@ namespace Babinski.Unity.Rendering
         {
             int targetRodCount = state.RodCount;
             int targetBaseGuideCount = math.max(0, baseGuideCount);
+            int targetScalpGuideCount = (_baseHairController != null && targetBaseGuideCount > 0)
+                ? math.clamp(_baseHairController.ScalpCapCurveCount, 0, targetBaseGuideCount)
+                : 0;
+            int targetBangsGuideCount = math.max(0, targetBaseGuideCount - targetScalpGuideCount);
             int targetNodesPerRod = state.NodesPerRod;
             int targetGuideNodes = (targetRodCount + targetBaseGuideCount) * targetNodesPerRod;
-            int targetBaseStrands = (_baseHairController != null && targetBaseGuideCount > 0)
-                ? _baseHairController.ConfiguredBaseHairStrandCount
+            int targetScalpStrands = (_baseHairController != null && targetScalpGuideCount > 0)
+                ? _baseHairController.ConfiguredScalpCapStrandCount
                 : 0;
+            int targetBangsStrands = (_baseHairController != null && targetBangsGuideCount > 0)
+                ? _baseHairController.ConfiguredFrontBangsStrandCount
+                : 0;
+            int targetBaseStrands = targetScalpStrands + targetBangsStrands;
             int targetMaxStrands = math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
             int targetTotalStrandCapacity = targetBaseStrands + targetMaxStrands;
             int targetPointsPerStrand = PointsPerStrand;
@@ -370,11 +384,15 @@ namespace Babinski.Unity.Rendering
                                       _allocatedGuideNodeCount != targetGuideNodes ||
                                       _allocatedRodCount != targetRodCount ||
                                       _allocatedBaseGuideCount != targetBaseGuideCount ||
+                                      _allocatedScalpGuideCount != targetScalpGuideCount ||
+                                      _allocatedBangsGuideCount != targetBangsGuideCount ||
                                       _allocatedNodesPerRod != targetNodesPerRod;
 
             bool strandCapacityChanged = _strandSeedBuffer == null || !_strandSeedBuffer.IsValid() ||
                                          _ribbonPointBuffer == null || !_ribbonPointBuffer.IsValid() ||
                                          _allocatedBaseStrandCount != targetBaseStrands ||
+                                         _allocatedScalpStrandCount != targetScalpStrands ||
+                                         _allocatedBangsStrandCount != targetBangsStrands ||
                                          _allocatedMaxStrands != targetMaxStrands ||
                                          _allocatedPointsPerStrand != targetPointsPerStrand;
 
@@ -404,6 +422,8 @@ namespace Babinski.Unity.Rendering
                 _allocatedGuideNodeCount = targetGuideNodes;
                 _allocatedRodCount = targetRodCount;
                 _allocatedBaseGuideCount = targetBaseGuideCount;
+                _allocatedScalpGuideCount = targetScalpGuideCount;
+                _allocatedBangsGuideCount = targetBangsGuideCount;
                 _allocatedNodesPerRod = targetNodesPerRod;
                 _bufferReallocationCount++;
             }
@@ -429,6 +449,8 @@ namespace Babinski.Unity.Rendering
                     RibbonPointGpu.StrideBytes);
 
                 _allocatedBaseStrandCount = targetBaseStrands;
+                _allocatedScalpStrandCount = targetScalpStrands;
+                _allocatedBangsStrandCount = targetBangsStrands;
                 _allocatedMaxStrands = targetMaxStrands;
                 _allocatedPointsPerStrand = targetPointsPerStrand;
                 _activeStrandCount = math.clamp(_activeStrandCount, MinActiveStrands, _allocatedMaxStrands);
@@ -443,14 +465,24 @@ namespace Babinski.Unity.Rendering
                     NativeArrayOptions.UninitializedMemory);
                 try
                 {
-                    if (_allocatedBaseStrandCount > 0 && _baseHairController != null)
+                    if (_allocatedScalpStrandCount > 0 && _baseHairController != null)
                     {
                         StrandSeedGenerator.GenerateScalpBaseSeeds(
                             tempSeeds,
                             0,
-                            _allocatedBaseStrandCount,
+                            _allocatedScalpStrandCount,
                             state.RodCount,
                             _baseHairController.GetActiveScalpSamples());
+                    }
+
+                    if (_allocatedBangsStrandCount > 0 && _allocatedBangsGuideCount > 0)
+                    {
+                        StrandSeedGenerator.GenerateFrontBangsSeedsSlice(
+                            tempSeeds,
+                            _allocatedScalpStrandCount,
+                            _allocatedBangsStrandCount,
+                            state.RodCount + _allocatedScalpGuideCount,
+                            _allocatedBangsGuideCount);
                     }
 
                     StrandSeedGenerator.GeneratePonytailSeedsSlice(
@@ -634,8 +666,12 @@ namespace Babinski.Unity.Rendering
             _allocatedGuideNodeCount = 0;
             _allocatedRodCount = 0;
             _allocatedBaseGuideCount = 0;
+            _allocatedScalpGuideCount = 0;
+            _allocatedBangsGuideCount = 0;
             _allocatedNodesPerRod = 0;
             _allocatedBaseStrandCount = 0;
+            _allocatedScalpStrandCount = 0;
+            _allocatedBangsStrandCount = 0;
             _allocatedMaxStrands = 0;
             _allocatedPointsPerStrand = 0;
             _hasValidOutput = false;
