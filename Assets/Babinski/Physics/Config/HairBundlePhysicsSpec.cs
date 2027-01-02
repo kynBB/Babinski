@@ -44,7 +44,8 @@ namespace Babinski.Physics.Config
 
         /// <summary>
         /// 総断面積等価の束有効半径 R_bundle(u) = sqrt(R) * r_rod(u) [m]（根元 / 中腹 / 毛先）。
-        /// 16 本（sqrt(16) = 4）で既定 0.008 / 0.015 / 0.012 m を厳密再現。
+        /// Issue #113 実スケール校正: 16 本（sqrt(16) = 4）で 0.0028 / 0.0048 / 0.0032 m
+        /// （根元断面積 3.94 cm² ≈ 0.87 × A_tie、中腹パック半径約 2.17 cm）。
         /// </summary>
         public float EffectiveBundleRadiusRootMeters;
         public float EffectiveBundleRadiusMidMeters;
@@ -77,9 +78,9 @@ namespace Babinski.Physics.Config
             StiffnessScale = 1.0f,
             StiffnessDecayLength = 0.22f,
             TwistToBendRatio = 0.60f,
-            EffectiveBundleRadiusRootMeters = 0.008f * 4.0f,
-            EffectiveBundleRadiusMidMeters = 0.015f * 4.0f,
-            EffectiveBundleRadiusTipMeters = 0.012f * 4.0f,
+            EffectiveBundleRadiusRootMeters = 0.0028f * 4.0f,
+            EffectiveBundleRadiusMidMeters = 0.0048f * 4.0f,
+            EffectiveBundleRadiusTipMeters = 0.0032f * 4.0f,
             TieDiskRadiusMeters = 0.012f,
             RestDarbouxCurvature = float3.zero,
             BundleRootOrientationCompliance = 1.0e-5f / ReferenceRodCount,
