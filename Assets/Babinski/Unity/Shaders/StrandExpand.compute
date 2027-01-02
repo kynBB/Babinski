@@ -185,12 +185,11 @@ void SampleGuideRod(uint rodId, float uRaw, out float3 outPos, out float outRadi
     }
 }
 
-void SampleBundleSpine(float uRaw, out float3 outCenter, out float outRadius, out float3 outTangent, out float outSpread)
+void SampleBundleSpine(float uRaw, out float3 outCenter, out float3 outTangent, out float outSpread)
 {
     if (_BundleSpineNodeCount < 2u)
     {
         outCenter = float3(0.0, 0.0, 0.0);
-        outRadius = 0.02;
         outTangent = float3(0.0, -1.0, 0.0);
         outSpread = 0.0;
         return;
@@ -210,7 +209,6 @@ void SampleBundleSpine(float uRaw, out float3 outCenter, out float outRadius, ou
     float3 p3 = (i2 < lastLocal) ? _BundleSpine[i2 + 1u].center : (2.0 * s2.center - s1.center);
 
     outCenter = EvaluateCatmullRom(p0, s1.center, s2.center, p3, localT);
-    outRadius = lerp(s1.radius, s2.radius, localT);
     outTangent = SafeNormalize(lerp(s1.tangent, s2.tangent, localT), float3(0.0, -1.0, 0.0));
     outSpread = lerp(s1.spread, s2.spread, localT);
 
@@ -221,7 +219,6 @@ void SampleBundleSpine(float uRaw, out float3 outCenter, out float outRadius, ou
         float3 tipStep = sTip.center - sPrev.center;
         float overhangSegs = (uRaw - 1.0) * (float)lastLocal;
         outCenter = sTip.center + tipStep * overhangSegs;
-        outRadius = sTip.radius;
         outTangent = SafeNormalize(sTip.tangent, float3(0.0, -1.0, 0.0));
         outSpread = sTip.spread;
     }
@@ -377,10 +374,9 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         if (!isFlyaway && _BundleSpineNodeCount >= 2u && (_BundleCohesionStrength > 1e-4 || _TipConvergence > 1e-4))
         {
             float3 spineCenter;
-            float spineRadius;
             float3 spineTangent;
             float spineSpread;
-            SampleBundleSpine(uGuide, spineCenter, spineRadius, spineTangent, spineSpread);
+            SampleBundleSpine(uGuide, spineCenter, spineTangent, spineSpread);
 
             // basePos は根元ではなく現在の弧長 uGuide 上で SampleGuideRod した評価点
             // 肩などで逆向きに大きく分岐したロッドは無理に引っ張らず身体貫通を防止
@@ -412,9 +408,6 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
                 float3 outwardDir = SafeNormalize(radialFromSpine, QuatRotate(baseRot, float3(0.0, 1.0, 0.0)));
                 bundleDeltaWS += outwardDir * (u * 0.0012 * safeGate);
             }
-
-            // 未使用警告回避（SampleBundleSpine の outRadius は将来半径制限用に保持）
-            (void)spineRadius;
         }
 
         // 5. 役割別の幅・テーパ造形（中腹で面を作り、毛先は白濁せず繊細に収束）
