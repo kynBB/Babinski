@@ -154,11 +154,26 @@ namespace Babinski.Physics.Tests
                     prev = curr;
                 }
 
+                Assert.AreEqual(bj.State.TotalNodeCount, pf.State.TotalNodeCount, $"R={rodCount} TotalNodeCount mismatch");
+                Assert.AreEqual(bj.State.TotalSegmentCount, pf.State.TotalSegmentCount, $"R={rodCount} TotalSegmentCount mismatch");
                 for (int i = 0; i < bj.State.TotalNodeCount; i++)
                 {
                     Assert.AreEqual(math.asuint(bj.State.Positions[i].x), math.asuint(pf.State.Positions[i].x), $"R={rodCount} pos.x[{i}] mismatch");
                     Assert.AreEqual(math.asuint(bj.State.Positions[i].y), math.asuint(pf.State.Positions[i].y), $"R={rodCount} pos.y[{i}] mismatch");
                     Assert.AreEqual(math.asuint(bj.State.Positions[i].z), math.asuint(pf.State.Positions[i].z), $"R={rodCount} pos.z[{i}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.Velocities[i].x), math.asuint(pf.State.Velocities[i].x), $"R={rodCount} vel.x[{i}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.Velocities[i].y), math.asuint(pf.State.Velocities[i].y), $"R={rodCount} vel.y[{i}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.Velocities[i].z), math.asuint(pf.State.Velocities[i].z), $"R={rodCount} vel.z[{i}] mismatch");
+                }
+                for (int j = 0; j < bj.State.TotalSegmentCount; j++)
+                {
+                    Assert.AreEqual(math.asuint(bj.State.Orientations[j].value.x), math.asuint(pf.State.Orientations[j].value.x), $"R={rodCount} ori.x[{j}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.Orientations[j].value.y), math.asuint(pf.State.Orientations[j].value.y), $"R={rodCount} ori.y[{j}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.Orientations[j].value.z), math.asuint(pf.State.Orientations[j].value.z), $"R={rodCount} ori.z[{j}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.Orientations[j].value.w), math.asuint(pf.State.Orientations[j].value.w), $"R={rodCount} ori.w[{j}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.AngularVelocities[j].x), math.asuint(pf.State.AngularVelocities[j].x), $"R={rodCount} ang.x[{j}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.AngularVelocities[j].y), math.asuint(pf.State.AngularVelocities[j].y), $"R={rodCount} ang.y[{j}] mismatch");
+                    Assert.AreEqual(math.asuint(bj.State.AngularVelocities[j].z), math.asuint(pf.State.AngularVelocities[j].z), $"R={rodCount} ang.z[{j}] mismatch");
                 }
             }
         }
@@ -222,6 +237,18 @@ namespace Babinski.Physics.Tests
             }
 
             TestContext.Out.WriteLine(sb.ToString());
+
+            // Cross-count macroscopic consistency vs reference 16-rod run
+            // Measured baseline: centroid <= ~3.8 cm, elevation <= ~2.2 deg, spread ratio in [0.75, 1.35]
+            for (int c = 1; c < counts.Length; c++)
+            {
+                float centroidDist = math.distance(tipAtEnd[0], tipAtEnd[c]);
+                float elevDiff = math.abs(elevAtEnd[0] - elevAtEnd[c]);
+                float spreadRatio = spreadAtEnd[c] / math.max(1e-4f, spreadAtEnd[0]);
+                Assert.LessOrEqual(centroidDist, 0.06f, $"R={counts[c]} tip centroid diverged from R=16 by {centroidDist:F3} m (> 0.06 m).");
+                Assert.LessOrEqual(elevDiff, 5.0f, $"R={counts[c]} tip elevation diverged from R=16 by {elevDiff:F2} deg (> 5 deg).");
+                Assert.That(spreadRatio, Is.InRange(0.75f, 1.35f), $"R={counts[c]} tip spread ratio vs R=16 out of range: {spreadRatio:F2}.");
+            }
         }
 
         [Test]
