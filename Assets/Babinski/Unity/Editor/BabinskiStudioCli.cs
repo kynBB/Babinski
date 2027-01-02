@@ -302,7 +302,8 @@ namespace Babinski.Unity.Editor
         private static int _gifPreRollFrames;
         private static int _gifTargetFrameCount;
         private static int _gifHookTickCount;
-        private static int _gifPhaseStartFrame;
+        private static int _gifLastHookTickCount;
+        private static int _gifLastHookProgressFrame;
         private static bool _gifCaptureCompleted;
         private static bool _gifRetriedNonMsaa;
         private static string _gifCameraPresetLabel = "Default";
@@ -899,6 +900,56 @@ namespace Babinski.Unity.Editor
             };
         }
 
+        private static PixelAnalysisResult AnalyzeCapturedPixels(NativeArray<Color32> pixels)
+        {
+            if (!pixels.IsCreated || pixels.Length == 0)
+            {
+                return new PixelAnalysisResult
+                {
+                    PixelCount = 0,
+                    MinLuminance = 0.0f,
+                    MaxLuminance = 0.0f,
+                    MeanLuminance = 0.0f,
+                    BrightPixelRatio = 0.0f,
+                    DarkPixelRatio = 0.0f,
+                    IsFlatImage = true
+                };
+            }
+
+            float minLuma = float.PositiveInfinity;
+            float maxLuma = float.NegativeInfinity;
+            double lumaSum = 0.0;
+            int brightCount = 0;
+            int darkCount = 0;
+
+            const float inv255 = 1.0f / 255.0f;
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                Color32 c = pixels[i];
+                float luma = (0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b) * inv255;
+                if (luma < minLuma) minLuma = luma;
+                if (luma > maxLuma) maxLuma = luma;
+                lumaSum += luma;
+
+                if (luma >= 0.90f) brightCount++;
+                if (luma <= 0.15f) darkCount++;
+            }
+
+            float invCount = 1.0f / pixels.Length;
+            float range = maxLuma - minLuma;
+
+            return new PixelAnalysisResult
+            {
+                PixelCount = pixels.Length,
+                MinLuminance = minLuma,
+                MaxLuminance = maxLuma,
+                MeanLuminance = (float)(lumaSum * invCount),
+                BrightPixelRatio = brightCount * invCount,
+                DarkPixelRatio = darkCount * invCount,
+                IsFlatImage = range < 0.02f
+            };
+        }
+
         /// <summary>
         /// 撮影画像の画素統計が最低限の描画成立条件（単色ブランクでないこと、シルエット時は白背景＋黒前景の両立）を満たすか判定する。
         /// </summary>
@@ -1003,9 +1054,9 @@ namespace Babinski.Unity.Editor
         /// </summary>
         public static string ResolveGifFileName(in CaptureCliOptions opts)
         {
-            return string.IsNullOrWhiteSpace(opts.GifFileName)
+            return string.IsNullOrEmpty(opts.GifFileName)
                 ? $"motion_{opts.MotionPreset}.gif"
-                : opts.GifFileName.Trim();
+                : opts.GifFileName;
         }
 
         /// <summary>
@@ -1073,9 +1124,7 @@ namespace Babinski.Unity.Editor
             if (!string.IsNullOrWhiteSpace(opts.GifCamera) &&
                 !opts.GifCamera.Trim().Equals("Default", StringComparison.OrdinalIgnoreCase))
             {
-                string camToken = opts.GifCamera.Trim();
-                if (!Enum.TryParse(camToken, ignoreCase: true, out CameraViewPreset parsedCam) ||
-                    !Enum.IsDefined(typeof(CameraViewPreset), parsedCam))
+                if (!TryParseCameraViewPresetName(opts.GifCamera, out _))
                 {
                     error = $"Invalid -babinskiGifCamera value '{opts.GifCamera}'. Use 'Default' or a CameraViewPreset name (Back, Side, ThreeQuarter, Front, Top).";
                     return false;
@@ -1083,6 +1132,25 @@ namespace Babinski.Unity.Editor
             }
 
             return true;
+        }
+
+        private static bool TryParseCameraViewPresetName(string raw, out CameraViewPreset preset)
+        {
+            preset = CameraViewPreset.Back;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            string trimmed = raw.Trim();
+            // 数値文字列（例: "1"）を Enum.TryParse が受理するのを防ぐ
+            if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            {
+                return false;
+            }
+
+            return Enum.TryParse(trimmed, ignoreCase: true, out preset) &&
+                   Enum.IsDefined(typeof(CameraViewPreset), preset);
         }
 
         /// <summary>
@@ -2021,10 +2089,11 @@ namespace Babinski.Unity.Editor
             _gifPreRollFrames = Mathf.Max(ModeWarmupFrames, Mathf.RoundToInt(preRollSec * _gifSimFramerate));
             _gifTargetFrameCount = Mathf.RoundToInt(_options.GifDurationSeconds * _options.GifFps);
             _gifHookTickCount = 0;
+            _gifLastHookTickCount = 0;
+            _gifLastHookProgressFrame = Time.frameCount;
             _gifCaptureCompleted = false;
             _gifRetriedNonMsaa = false;
             _gifFrames = new List<byte[]>(_gifTargetFrameCount);
-            _gifPhaseStartFrame = Time.frameCount;
 
             _runner.IsPaused = false;
             _runner.TimeScale = 1.0f;
@@ -2051,10 +2120,17 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
-            int elapsedFrames = Time.frameCount - _gifPhaseStartFrame;
-            if (elapsedFrames >= StallCheckFrames && _gifHookTickCount == 0)
+            if (_gifHookTickCount != _gifLastHookTickCount)
             {
-                FailJob(exitCode: 1, $"GIF capture hook did not tick after {elapsedFrames} frames.");
+                _gifLastHookTickCount = _gifHookTickCount;
+                _gifLastHookProgressFrame = Time.frameCount;
+                return;
+            }
+
+            int stalledFrames = Time.frameCount - _gifLastHookProgressFrame;
+            if (stalledFrames >= StallCheckFrames)
+            {
+                FailJob(exitCode: 1, $"GIF capture hook stalled at tick {_gifHookTickCount} after {stalledFrames} frames.");
             }
         }
 
@@ -2184,7 +2260,7 @@ namespace Babinski.Unity.Editor
                 NativeArray<Color32> raw = _gifReadTex.GetRawTextureData<Color32>();
                 if (checkBlankFrame)
                 {
-                    PixelAnalysisResult analysis = AnalyzeCapturedPixels(raw.ToArray());
+                    PixelAnalysisResult analysis = AnalyzeCapturedPixels(raw);
                     isFlat = analysis.IsFlatImage;
                     if (isFlat)
                     {
@@ -2386,8 +2462,7 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
-            if (!Enum.TryParse(trimmed, ignoreCase: true, out CameraViewPreset preset) ||
-                !Enum.IsDefined(typeof(CameraViewPreset), preset))
+            if (!TryParseCameraViewPresetName(trimmed, out CameraViewPreset preset))
             {
                 return;
             }

@@ -163,6 +163,37 @@ namespace Babinski.Unity.Tests
         }
 
         [Test]
+        public void GifQuantizer_NonExact256Grayscale_PreservesExactPaletteHitsWithoutRgb555Collapse()
+        {
+            const int width = 16;
+            const int height = 16; // 256 unique grayscale levels (0..255)
+            byte[] frame = new byte[width * height * 3];
+            for (int i = 0; i < 256; i++)
+            {
+                byte v = (byte)i;
+                frame[i * 3] = v;
+                frame[i * 3 + 1] = v;
+                frame[i * 3 + 2] = v;
+            }
+
+            GifQuantizer quantizer = GifQuantizer.BuildGlobalPalette(new[] { frame }, width, height);
+            Assert.IsFalse(quantizer.IsExactPalette);
+            Assert.AreEqual(GifQuantizer.MaxColorCount, quantizer.ActiveColorCount);
+
+            byte[] gct = quantizer.GlobalColorTable;
+            for (int i = 0; i < quantizer.ActiveColorCount; i++)
+            {
+                byte pr = gct[i * 3];
+                byte pg = gct[i * 3 + 1];
+                byte pb = gct[i * 3 + 2];
+                byte mapped = quantizer.MapColor(pr, pg, pb);
+                Assert.AreEqual(pr, gct[mapped * 3], $"R collapsed for palette index {i}");
+                Assert.AreEqual(pg, gct[mapped * 3 + 1], $"G collapsed for palette index {i}");
+                Assert.AreEqual(pb, gct[mapped * 3 + 2], $"B collapsed for palette index {i}");
+            }
+        }
+
+        [Test]
         public void GifWriter_ComputeDiffRectAndPatch_IdenticalAndLocalizedChangeFrames()
         {
             const int width = 8;
@@ -183,7 +214,7 @@ namespace Babinski.Unity.Tests
             Assert.AreEqual(1, sameRect.Width);
             Assert.AreEqual(1, sameRect.Height);
 
-            byte[] dummyPatch = new byte[4];
+            byte[] dummyPatch = new byte[1];
             GifWriter.BuildDiffPatch(prev, curr, width, sameRect, dummyPatch);
             Assert.AreEqual(GifQuantizer.TransparentIndex, dummyPatch[0]);
 

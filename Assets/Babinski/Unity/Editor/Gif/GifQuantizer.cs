@@ -134,8 +134,9 @@ namespace Babinski.Unity.Editor.Gif
 
             Dictionary<int, int> histogram = new Dictionary<int, int>(4096);
             long totalPixelsAllFrames = (long)pixelCount * rgb24Frames.Count;
+            bool isFullScan = totalPixelsAllFrames <= FullScanPixelBudget;
 
-            if (totalPixelsAllFrames <= FullScanPixelBudget)
+            if (isFullScan)
             {
                 for (int f = 0; f < rgb24Frames.Count; f++)
                 {
@@ -195,7 +196,8 @@ namespace Babinski.Unity.Editor.Gif
                     idx++;
                 }
 
-                return new GifQuantizer(gct, pR, pG, pB, count, isExactPalette: true, exactMap);
+                // 大規模入力（間引きサンプリング）時は未サンプル色が 255 色超になり得るため IsExactPalette は false とする
+                return new GifQuantizer(gct, pR, pG, pB, count, isExactPalette: isFullScan, exactMap);
             }
 
             ColorWeightEntry[] entries = new ColorWeightEntry[histogram.Count];
@@ -276,6 +278,7 @@ namespace Babinski.Unity.Editor.Gif
             byte[] palR = new byte[paletteCount];
             byte[] palG = new byte[paletteCount];
             byte[] palB = new byte[paletteCount];
+            Dictionary<int, byte> exactPaletteLookup = new Dictionary<int, byte>(paletteCount);
 
             for (int i = 0; i < paletteCount; i++)
             {
@@ -305,25 +308,32 @@ namespace Babinski.Unity.Editor.Gif
                 gct[i * 3] = r;
                 gct[i * 3 + 1] = g;
                 gct[i * 3 + 2] = b;
+
+                int packed = (r << 16) | (g << 8) | b;
+                if (!exactPaletteLookup.ContainsKey(packed))
+                {
+                    exactPaletteLookup[packed] = (byte)i;
+                }
             }
 
-            return new GifQuantizer(gct, palR, palG, palB, paletteCount, isExactPalette: false, exactLookup: null);
+            return new GifQuantizer(gct, palR, palG, palB, paletteCount, isExactPalette: false, exactLookup: exactPaletteLookup);
         }
 
         /// <summary>
         /// RGB 色をグローバルパレットのインデックス（0..ActiveColorCount-1）へ変換する。
         /// 透過インデックス 255 を返すことはない。
+        /// 非 exact パスでもパレット完全一致辞書を先に照会し、RGB555 バケット丸めによる近接パレット色の潰れを防ぐ。
         /// </summary>
         public byte MapColor(byte r, byte g, byte b)
         {
+            int packed = (r << 16) | (g << 8) | b;
+            if (_exactLookup != null && _exactLookup.TryGetValue(packed, out byte exactIdx))
+            {
+                return exactIdx;
+            }
+
             if (IsExactPalette)
             {
-                int packed = (r << 16) | (g << 8) | b;
-                if (_exactLookup.TryGetValue(packed, out byte exactIdx))
-                {
-                    return exactIdx;
-                }
-
                 return FindNearestPaletteIndex(r, g, b);
             }
 
@@ -388,9 +398,9 @@ namespace Babinski.Unity.Editor.Gif
                     int src = idx * 3;
                     float offset = Bayer4x4[bayerRow | (x & 3)] - 7.5f;
 
-                    byte r = ClampToByte(rgb24[src] + offset);
-                    byte g = ClampToByte(rgb24[src + 1] + offset);
-                    byte b = ClampToByte(rgb24[src + 2] + offset);
+                    byte r = ClampToByte(Math.Round(rgb24[src] + offset));
+                    byte g = ClampToByte(Math.Round(rgb24[src + 1] + offset));
+                    byte b = ClampToByte(Math.Round(rgb24[src + 2] + offset));
                     destIndices[idx] = MapColor(r, g, b);
                 }
             }

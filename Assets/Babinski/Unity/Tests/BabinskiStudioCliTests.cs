@@ -1,5 +1,6 @@
 using System;
 using System.Text.RegularExpressions;
+using Babinski.Physics.Config;
 using Babinski.Unity.Editor;
 using Babinski.Unity.Harness;
 using NUnit.Framework;
@@ -593,11 +594,16 @@ namespace Babinski.Unity.Tests
             badFpsHigh.GifFps = 31;
             Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badFpsHigh, out _));
 
-            // Duration out of range & excessive total frames (> 300)
+            // Duration out of range (below min 0.5s / above max 10.0s)
             CaptureCliOptions badDur = CaptureCliOptions.Default;
             badDur.GifOnly = true;
             badDur.GifDurationSeconds = 0.2f;
             Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badDur, out _));
+
+            CaptureCliOptions badDurHigh = CaptureCliOptions.Default;
+            badDurHigh.GifOnly = true;
+            badDurHigh.GifDurationSeconds = 10.5f;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badDurHigh, out _));
 
             CaptureCliOptions badWidth = CaptureCliOptions.Default;
             badWidth.GifOnly = true;
@@ -644,12 +650,18 @@ namespace Babinski.Unity.Tests
             badCam.GifOnly = true;
             badCam.GifCamera = "NotACamera";
             Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badCam, out _));
+
+            CaptureCliOptions numericCam = CaptureCliOptions.Default;
+            numericCam.GifOnly = true;
+            numericCam.GifCamera = "1";
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(numericCam, out _));
         }
 
         [Test]
         public void ComputeGifSimulationStepping_NeverExceedsPhysicsMaxSubstepWindowForAllValidFps()
         {
-            const float maxPhysicsWindowSec = 32.0f / 960.0f; // SolverConfig.Default MaxSubstepsPerFrame * FixedSubstepDt
+            SolverConfig defaultCfg = SolverConfig.Default;
+            float maxPhysicsWindowSec = defaultCfg.MaxSubstepsPerFrame * defaultCfg.FixedSubstepDt;
             const float runnerDtClampSec = 0.05f;
 
             for (int fps = 10; fps <= 30; fps++)
@@ -657,6 +669,8 @@ namespace Babinski.Unity.Tests
                 BabinskiStudioCli.ComputeGifSimulationStepping(fps, out int captureFramerate, out int intervalFrames);
                 Assert.GreaterOrEqual(intervalFrames, 2, $"fps={fps}");
                 Assert.AreEqual(fps * intervalFrames, captureFramerate, $"fps={fps}");
+                Assert.GreaterOrEqual(captureFramerate, 48, $"fps={fps} captureFramerate={captureFramerate}");
+                Assert.LessOrEqual(captureFramerate, 72, $"fps={fps} captureFramerate={captureFramerate}");
 
                 float simDt = 1.0f / captureFramerate;
                 Assert.LessOrEqual(simDt, maxPhysicsWindowSec + 1e-6f, $"fps={fps} simDt={simDt}");
