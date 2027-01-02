@@ -10,6 +10,7 @@ using Babinski.Physics.Diagnostics;
 using Babinski.Physics.Solver;
 using NUnit.Framework;
 using Unity.Collections;
+using Unity.Jobs.LowLevel.Unsafe;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Tests
@@ -25,21 +26,31 @@ namespace Babinski.Physics.Tests
         private const int SubstepsPerFrame = 16;
 
         [Test]
+        [Timeout(600000)]
         public void NearPairCache_MatchesTwoPassSpatialHashBitExact_OnA1A3A4AndRichFixture()
         {
-            StringBuilder sb = new StringBuilder(2048);
-            sb.AppendLine("=== Issue #93 PR 93-C Phase 2: NearPairCache Stats (4096 Buckets) ===");
+            bool prevDebugger = JobsUtility.JobDebuggerEnabled;
+            try
+            {
+                JobsUtility.JobDebuggerEnabled = true;
 
-            AssertScenarioBitExact(sb, "A1_16x20_NoSdf_RepON", 16, 20, 0.00f, useBodySdf: false, warmupFrames: 20, measureFrames: 60, expectedPairs: 169, expectedNodes: 66);
-            AssertScenarioBitExact(sb, "A3_16x20_Hs2SdfMid_RepON", 16, 20, 0.40f, useBodySdf: true, warmupFrames: 20, measureFrames: 60, expectedPairs: 178, expectedNodes: 63);
-            AssertScenarioBitExact(sb, "A4_24x24_Hs2SdfMid_RepON", 24, 24, 0.40f, useBodySdf: true, warmupFrames: 15, measureFrames: 30, expectedPairs: 722, expectedNodes: 228);
+                StringBuilder sb = new StringBuilder(2048);
+                sb.AppendLine("=== Issue #93 PR 93-C Phase 2: NearPairCache Stats (4096 Buckets) ===");
 
-            // Rich fixture: HS2 SDF + DynamicSphere + GrabPin across Managed, BurstJob, BurstParallelFor
-            AssertRichFixtureBitExact(SolverExecutionMode.Managed, "Rich_Managed");
-            AssertRichFixtureBitExact(SolverExecutionMode.BurstJob, "Rich_BurstJob");
-            AssertRichFixtureBitExact(SolverExecutionMode.BurstParallelFor, "Rich_BurstParallelFor");
+                AssertScenarioBitExact(sb, "A1_16x20_NoSdf_RepON", 16, 20, 0.00f, useBodySdf: false, warmupFrames: 20, measureFrames: 60, expectedPairs: 169, expectedNodes: 66);
+                AssertScenarioBitExact(sb, "A3_16x20_Hs2SdfMid_RepON", 16, 20, 0.40f, useBodySdf: true, warmupFrames: 20, measureFrames: 60, expectedPairs: 178, expectedNodes: 63);
+                AssertScenarioBitExact(sb, "A4_24x24_Hs2SdfMid_RepON", 24, 24, 0.40f, useBodySdf: true, warmupFrames: 15, measureFrames: 30, expectedPairs: 722, expectedNodes: 228);
 
-            TestContext.Out.WriteLine(sb.ToString());
+                // Rich fixture: HS2 SDF + DynamicSphere + GrabPin slip across ALL 8 mode combinations
+                // (Managed / BurstJob / BurstParallelFor batch=1 / BurstParallelFor batch=4) x (TwoPassSpatialHash / NearPairCache)
+                AssertRichFixtureBitExactAcrossAllModes();
+
+                TestContext.Out.WriteLine(sb.ToString());
+            }
+            finally
+            {
+                JobsUtility.JobDebuggerEnabled = prevDebugger;
+            }
         }
 
         [Test]
@@ -155,45 +166,88 @@ namespace Babinski.Physics.Tests
             int expectedPairs,
             int expectedNodes)
         {
-            SolverExecutionMode[] execModes = { SolverExecutionMode.BurstJob, SolverExecutionMode.BurstParallelFor };
-            for (int em = 0; em < execModes.Length; em++)
+            // Unity IJobParallelFor.Schedule(RodCount, batchCount):
+            //   batch=1 schedules 1 rod per chunk (maximum worker parallelism),
+            //   batch=4 schedules 4 rods per chunk (multi-rod batching inside a single worker task).
+            RunResult bjTwoPass = RunScenario(SolverExecutionMode.BurstJob, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState bjTwoPassState, parallelForBatchCount: 1);
+            try
             {
-                SolverExecutionMode mode = execModes[em];
-                RunResult refRes = RunScenario(mode, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState refState);
+                // 1. BurstJob: TwoPass vs NearPairCache (+ diagnostics baseline)
+                RunResult bjCache = RunScenario(SolverExecutionMode.BurstJob, RepulsionPass2Mode.NearPairCache, collectDiag: true, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState bjCacheState, parallelForBatchCount: 1);
                 try
                 {
-                    RunResult optRes = RunScenario(mode, RepulsionPass2Mode.NearPairCache, collectDiag: mode == SolverExecutionMode.BurstJob, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState optState);
+                    AssertBitExactState(bjTwoPassState, bjCacheState, $"{name}_BurstJob");
+                    Assert.AreEqual(expectedPairs, bjCache.EndOverlapPairs, $"{name}_BurstJob: endOverlapPairs");
+                    Assert.AreEqual(expectedNodes, bjCache.EndOverlapNodes, $"{name}_BurstJob: endOverlapNodes");
+                    Assert.AreEqual(bjTwoPass.EndOverlapPairs, bjCache.EndOverlapPairs, $"{name}_BurstJob: overlap pair mismatch vs TwoPass");
+                    Assert.AreEqual(bjTwoPass.EndOverlapNodes, bjCache.EndOverlapNodes, $"{name}_BurstJob: overlap node mismatch vs TwoPass");
+
+                    RepulsionPass2StatsNative bjStats = bjCache.Stats;
+                    Assert.LessOrEqual(bjStats.NearPairCacheRollbacks, bjStats.TotalProjectCalls / 100, $"{name}: rollback rate exceeded 1% ({bjStats.NearPairCacheRollbacks}/{bjStats.TotalProjectCalls}).");
+                    Assert.AreEqual(0L, bjStats.NearPairCacheOverflows, $"{name}: expected 0 overflows.");
+                    double meanPairs = bjStats.CallsWithAnyOverlap > 0 ? (double)bjStats.NearPairCachePairsSum / bjStats.CallsWithAnyOverlap : 0.0;
+                    double collPct = bjStats.Pass1WhileIters > 0 ? (100.0 * bjStats.Pass1BucketCollisions) / bjStats.Pass1WhileIters : 0.0;
+                    sb.AppendLine($"[{name}] calls={bjStats.TotalProjectCalls} anyOv={bjStats.CallsWithAnyOverlap} reuse={bjStats.ReuseSpatialHashCalls} nearPairs(mean={meanPairs:F1}, max={bjStats.NearPairCachePairsMax}) bucketCollisions={collPct:F1}% ({bjStats.Pass1BucketCollisions}/{bjStats.Pass1WhileIters}) rollbacks={bjStats.NearPairCacheRollbacks} overflows={bjStats.NearPairCacheOverflows}");
+
+                    // 2. BurstParallelFor (batch=1): within-mode, cross-mode vs BurstJob, and exact RepulsionDiagnostics parity
+                    RunResult pf1TwoPass = RunScenario(SolverExecutionMode.BurstParallelFor, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState pf1TwoPassState, parallelForBatchCount: 1);
                     try
                     {
-                        AssertBitExactState(refState, optState, $"{name}_{mode}");
-                        Assert.AreEqual(expectedPairs, optRes.EndOverlapPairs, $"{name}_{mode}: endOverlapPairs");
-                        Assert.AreEqual(expectedNodes, optRes.EndOverlapNodes, $"{name}_{mode}: endOverlapNodes");
-                        Assert.AreEqual(refRes.EndOverlapPairs, optRes.EndOverlapPairs, $"{name}_{mode}: overlap pair mismatch vs TwoPass");
-                        Assert.AreEqual(refRes.EndOverlapNodes, optRes.EndOverlapNodes, $"{name}_{mode}: overlap node mismatch vs TwoPass");
-
-                        if (mode == SolverExecutionMode.BurstJob)
+                        RunResult pf1Cache = RunScenario(SolverExecutionMode.BurstParallelFor, RepulsionPass2Mode.NearPairCache, collectDiag: true, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState pf1CacheState, parallelForBatchCount: 1);
+                        try
                         {
-                            RepulsionPass2StatsNative d = optRes.Stats;
-                            Assert.LessOrEqual(d.NearPairCacheRollbacks, d.TotalProjectCalls / 100, $"{name}: rollback rate exceeded 1% ({d.NearPairCacheRollbacks}/{d.TotalProjectCalls}).");
-                            Assert.AreEqual(0L, d.NearPairCacheOverflows, $"{name}: expected 0 overflows.");
-                            double meanPairs = d.CallsWithAnyOverlap > 0 ? (double)d.NearPairCachePairsSum / d.CallsWithAnyOverlap : 0.0;
-                            double collPct = d.Pass1WhileIters > 0 ? (100.0 * d.Pass1BucketCollisions) / d.Pass1WhileIters : 0.0;
-                            sb.AppendLine($"[{name}] calls={d.TotalProjectCalls} anyOv={d.CallsWithAnyOverlap} reuse={d.ReuseSpatialHashCalls} nearPairs(mean={meanPairs:F1}, max={d.NearPairCachePairsMax}) bucketCollisions={collPct:F1}% ({d.Pass1BucketCollisions}/{d.Pass1WhileIters}) rollbacks={d.NearPairCacheRollbacks} overflows={d.NearPairCacheOverflows}");
+                            AssertBitExactState(pf1TwoPassState, pf1CacheState, $"{name}_BurstParallelFor_b1_WithinMode");
+                            AssertBitExactState(bjTwoPassState, pf1TwoPassState, $"{name}_BurstParallelFor_b1_TwoPass_Vs_BurstJob");
+                            AssertBitExactState(bjTwoPassState, pf1CacheState, $"{name}_BurstParallelFor_b1_Cache_Vs_BurstJob");
+                            Assert.AreEqual(expectedPairs, pf1Cache.EndOverlapPairs, $"{name}_BurstParallelFor_b1: endOverlapPairs");
+                            Assert.AreEqual(expectedNodes, pf1Cache.EndOverlapNodes, $"{name}_BurstParallelFor_b1: endOverlapNodes");
+                            AssertRepulsionStatsExact(in bjStats, in pf1Cache.Stats, $"{name}_BurstParallelFor_b1");
+                        }
+                        finally
+                        {
+                            pf1CacheState.Dispose();
                         }
                     }
                     finally
                     {
-                        optState.Dispose();
+                        pf1TwoPassState.Dispose();
+                    }
+
+                    // 3. BurstParallelFor (batch=4): multi-rod batching within-mode and cross-mode vs BurstJob
+                    RunResult pf4TwoPass = RunScenario(SolverExecutionMode.BurstParallelFor, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState pf4TwoPassState, parallelForBatchCount: 4);
+                    try
+                    {
+                        RunResult pf4Cache = RunScenario(SolverExecutionMode.BurstParallelFor, RepulsionPass2Mode.NearPairCache, collectDiag: false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState pf4CacheState, parallelForBatchCount: 4);
+                        try
+                        {
+                            AssertBitExactState(pf4TwoPassState, pf4CacheState, $"{name}_BurstParallelFor_b4_WithinMode");
+                            AssertBitExactState(bjTwoPassState, pf4TwoPassState, $"{name}_BurstParallelFor_b4_TwoPass_Vs_BurstJob");
+                            AssertBitExactState(bjTwoPassState, pf4CacheState, $"{name}_BurstParallelFor_b4_Cache_Vs_BurstJob");
+                            Assert.AreEqual(expectedPairs, pf4Cache.EndOverlapPairs, $"{name}_BurstParallelFor_b4: endOverlapPairs");
+                            Assert.AreEqual(expectedNodes, pf4Cache.EndOverlapNodes, $"{name}_BurstParallelFor_b4: endOverlapNodes");
+                        }
+                        finally
+                        {
+                            pf4CacheState.Dispose();
+                        }
+                    }
+                    finally
+                    {
+                        pf4TwoPassState.Dispose();
                     }
                 }
                 finally
                 {
-                    refState.Dispose();
+                    bjCacheState.Dispose();
                 }
+            }
+            finally
+            {
+                bjTwoPassState.Dispose();
             }
         }
 
-        private static void AssertRichFixtureBitExact(SolverExecutionMode execMode, string label)
+        private static void AssertRichFixtureBitExactAcrossAllModes()
         {
             HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
             BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
@@ -208,10 +262,28 @@ namespace Babinski.Physics.Tests
             BodyCollisionTuningProfile.Hs2ShoulderTuned.ApplyTo(ref config);
             TieFrame initialTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(restPose, fit, 22.0f);
 
-            using var refSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, execMode);
-            using var optSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, execMode);
-            refSolver.RepulsionPass2Mode = RepulsionPass2Mode.TwoPassSpatialHash;
-            optSolver.RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache;
+            using var mgdTwoPass = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            using var mgdCache = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+            using var bjTwoPass = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
+            using var bjCache = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
+            using var pf1TwoPass = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstParallelFor);
+            using var pf1Cache = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstParallelFor);
+            using var pf4TwoPass = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstParallelFor);
+            using var pf4Cache = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstParallelFor);
+
+            mgdTwoPass.RepulsionPass2Mode = RepulsionPass2Mode.TwoPassSpatialHash;
+            mgdCache.RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache;
+            bjTwoPass.RepulsionPass2Mode = RepulsionPass2Mode.TwoPassSpatialHash;
+            bjCache.RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache;
+            pf1TwoPass.RepulsionPass2Mode = RepulsionPass2Mode.TwoPassSpatialHash;
+            pf1Cache.RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache;
+            pf4TwoPass.RepulsionPass2Mode = RepulsionPass2Mode.TwoPassSpatialHash;
+            pf4Cache.RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache;
+
+            pf1TwoPass.ParallelForBatchCount = 1;
+            pf1Cache.ParallelForBatchCount = 1;
+            pf4TwoPass.ParallelForBatchCount = 4;
+            pf4Cache.ParallelForBatchCount = 4;
 
             const int frameCount = 12;
             float dt = config.FixedSubstepDt;
@@ -219,7 +291,8 @@ namespace Babinski.Physics.Tests
             TieFrame prevTie = initialTie;
             float3 sphereStart = initialTie.Position + new float3(-0.08f, -0.18f, -0.10f);
             float3 sphereEnd = initialTie.Position + new float3(0.08f, -0.14f, -0.06f);
-            float3 pinBase = refSolver.State.Positions[refSolver.State.GetNodeIndex(1, 6)];
+            float3 pinBase = mgdTwoPass.State.Positions[mgdTwoPass.State.GetNodeIndex(1, 6)];
+            bool sawGrabPinSlip = false;
 
             for (int f = 1; f <= frameCount; f++)
             {
@@ -253,14 +326,39 @@ namespace Babinski.Physics.Tests
                     Active = true
                 });
 
-                refSolver.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
-                optSolver.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                mgdTwoPass.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                mgdCache.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                bjTwoPass.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                bjCache.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                pf1TwoPass.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                pf1Cache.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                pf4TwoPass.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                pf4Cache.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
 
-                AssertBitExactState(refSolver.State, optSolver.State, $"{label}_f{f}");
+                Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, pf1TwoPass.LastBurstParallelDispatchPath, $"Rich_f{f}: pf1TwoPass dispatch path");
+                Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, pf1Cache.LastBurstParallelDispatchPath, $"Rich_f{f}: pf1Cache dispatch path");
+                Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, pf4TwoPass.LastBurstParallelDispatchPath, $"Rich_f{f}: pf4TwoPass dispatch path");
+                Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, pf4Cache.LastBurstParallelDispatchPath, $"Rich_f{f}: pf4Cache dispatch path");
+
+                if (mgdTwoPass.State.GrabPinSlipped[0] != 0)
+                {
+                    sawGrabPinSlip = true;
+                }
+
+                // Compare ALL 7 other solvers directly against Managed (TwoPassSpatialHash) ground truth
+                AssertBitExactSolverFull(mgdTwoPass, mgdCache, $"Rich_MgdCache_vs_MgdTwoPass_f{f}");
+                AssertBitExactSolverFull(mgdTwoPass, bjTwoPass, $"Rich_BjTwoPass_vs_MgdTwoPass_f{f}");
+                AssertBitExactSolverFull(mgdTwoPass, bjCache, $"Rich_BjCache_vs_MgdTwoPass_f{f}");
+                AssertBitExactSolverFull(mgdTwoPass, pf1TwoPass, $"Rich_Pf1TwoPass_vs_MgdTwoPass_f{f}");
+                AssertBitExactSolverFull(mgdTwoPass, pf1Cache, $"Rich_Pf1Cache_vs_MgdTwoPass_f{f}");
+                AssertBitExactSolverFull(mgdTwoPass, pf4TwoPass, $"Rich_Pf4TwoPass_vs_MgdTwoPass_f{f}");
+                AssertBitExactSolverFull(mgdTwoPass, pf4Cache, $"Rich_Pf4Cache_vs_MgdTwoPass_f{f}");
 
                 prevPose = currPose;
                 prevTie = currTie;
             }
+
+            Assert.IsTrue(sawGrabPinSlip, "Rich fixture must trigger GrabPin slip at least once.");
         }
 
         private static void RunBenchmarkRow(
@@ -275,31 +373,50 @@ namespace Babinski.Physics.Tests
             int expectedPairs,
             int expectedNodes)
         {
-            SolverExecutionMode[] execModes = { SolverExecutionMode.BurstJob, SolverExecutionMode.BurstParallelFor };
-            for (int em = 0; em < execModes.Length; em++)
+            RunResult bjRef = RunScenario(SolverExecutionMode.BurstJob, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState bjRefState, parallelForBatchCount: 1);
+            try
             {
-                SolverExecutionMode mode = execModes[em];
-                RunResult refRes = RunScenario(mode, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState refState);
+                RunResult bjOpt = RunScenario(SolverExecutionMode.BurstJob, RepulsionPass2Mode.NearPairCache, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState bjOptState, parallelForBatchCount: 1);
                 try
                 {
-                    RunResult optRes = RunScenario(mode, RepulsionPass2Mode.NearPairCache, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState optState);
+                    AssertBitExactState(bjRefState, bjOptState, $"{name}_BurstJob");
+                    Assert.AreEqual(expectedPairs, bjOpt.EndOverlapPairs, $"{name}_BurstJob: endOverlapPairs");
+                    Assert.AreEqual(expectedNodes, bjOpt.EndOverlapNodes, $"{name}_BurstJob: endOverlapNodes");
+                    double bjPct = (bjOpt.MedianMs - bjRef.MedianMs) / math.max(1.0e-9, bjRef.MedianMs) * 100.0;
+                    sb.AppendLine($"| {name} | BurstJob | {bjRef.MedianMs:F3} | {bjOpt.MedianMs:F3} | {bjPct:+0.0;-0.0;0.0}% | YES | {bjOpt.EndOverlapPairs}/{bjOpt.EndOverlapNodes} |");
+
+                    RunResult pfRef = RunScenario(SolverExecutionMode.BurstParallelFor, RepulsionPass2Mode.TwoPassSpatialHash, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState pfRefState, parallelForBatchCount: 1);
                     try
                     {
-                        AssertBitExactState(refState, optState, $"{name}_{mode}");
-                        Assert.AreEqual(expectedPairs, optRes.EndOverlapPairs, $"{name}_{mode}: endOverlapPairs");
-                        Assert.AreEqual(expectedNodes, optRes.EndOverlapNodes, $"{name}_{mode}: endOverlapNodes");
-                        double pct = (optRes.MedianMs - refRes.MedianMs) / math.max(1.0e-9, refRes.MedianMs) * 100.0;
-                        sb.AppendLine($"| {name} | {mode} | {refRes.MedianMs:F3} | {optRes.MedianMs:F3} | {pct:+0.0;-0.0;0.0}% | YES | {optRes.EndOverlapPairs}/{optRes.EndOverlapNodes} |");
+                        RunResult pfOpt = RunScenario(SolverExecutionMode.BurstParallelFor, RepulsionPass2Mode.NearPairCache, false, rodCount, segsPerRod, wetness, useBodySdf, warmupFrames, measureFrames, out PonytailState pfOptState, parallelForBatchCount: 1);
+                        try
+                        {
+                            AssertBitExactState(pfRefState, pfOptState, $"{name}_BurstParallelFor");
+                            AssertBitExactState(bjRefState, pfRefState, $"{name}_CrossMode_TwoPass_Pf_vs_Bj");
+                            AssertBitExactState(bjRefState, pfOptState, $"{name}_CrossMode_Cache_Pf_vs_Bj");
+                            Assert.AreEqual(expectedPairs, pfOpt.EndOverlapPairs, $"{name}_BurstParallelFor: endOverlapPairs");
+                            Assert.AreEqual(expectedNodes, pfOpt.EndOverlapNodes, $"{name}_BurstParallelFor: endOverlapNodes");
+                            double pfPct = (pfOpt.MedianMs - pfRef.MedianMs) / math.max(1.0e-9, pfRef.MedianMs) * 100.0;
+                            sb.AppendLine($"| {name} | BurstParallelFor | {pfRef.MedianMs:F3} | {pfOpt.MedianMs:F3} | {pfPct:+0.0;-0.0;0.0}% | YES | {pfOpt.EndOverlapPairs}/{pfOpt.EndOverlapNodes} |");
+                        }
+                        finally
+                        {
+                            pfOptState.Dispose();
+                        }
                     }
                     finally
                     {
-                        optState.Dispose();
+                        pfRefState.Dispose();
                     }
                 }
                 finally
                 {
-                    refState.Dispose();
+                    bjOptState.Dispose();
                 }
+            }
+            finally
+            {
+                bjRefState.Dispose();
             }
         }
 
@@ -321,7 +438,8 @@ namespace Babinski.Physics.Tests
             bool useBodySdf,
             int warmupFrames,
             int measureFrames,
-            out PonytailState snapshotState)
+            out PonytailState snapshotState,
+            int parallelForBatchCount = 1)
         {
             HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
             BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
@@ -339,7 +457,7 @@ namespace Babinski.Physics.Tests
 
             TieFrame initialTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(restPose, fit, 22.0f);
             using var solver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, execMode);
-            solver.ParallelForBatchCount = 1;
+            solver.ParallelForBatchCount = parallelForBatchCount;
             solver.EnableStep45Diagnostics = false;
             solver.EnableRepulsionDiagnostics = collectDiag;
             solver.RepulsionPass2Mode = pass2Mode;
@@ -371,6 +489,11 @@ namespace Babinski.Physics.Tests
                 sw.Restart();
                 solver.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, Stage2Input.Empty);
                 sw.Stop();
+
+                if (execMode == SolverExecutionMode.BurstParallelFor && rodCount >= PonytailSolver.MinParallelForRodCount)
+                {
+                    Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, solver.LastBurstParallelDispatchPath, $"{execMode}/batch={parallelForBatchCount}/f{f}: unexpected dispatch path.");
+                }
 
                 if (f > warmupFrames)
                 {
@@ -413,6 +536,68 @@ namespace Babinski.Physics.Tests
             {
                 Assert.IsTrue(math.all(math.asuint(expected.Positions[i]) == math.asuint(actual.Positions[i])), $"{label}: Positions[{i}] mismatch.");
             }
+        }
+
+        private static void AssertRepulsionStatsExact(in RepulsionPass2StatsNative expected, in RepulsionPass2StatsNative actual, string label)
+        {
+            Assert.AreEqual(expected.TotalProjectCalls, actual.TotalProjectCalls, $"{label}: TotalProjectCalls");
+            Assert.AreEqual(expected.CallsWithAnyOverlap, actual.CallsWithAnyOverlap, $"{label}: CallsWithAnyOverlap");
+            Assert.AreEqual(expected.ReuseSpatialHashCalls, actual.ReuseSpatialHashCalls, $"{label}: ReuseSpatialHashCalls");
+            Assert.AreEqual(expected.Pass1WhileIters, actual.Pass1WhileIters, $"{label}: Pass1WhileIters");
+            Assert.AreEqual(expected.Pass1BucketCollisions, actual.Pass1BucketCollisions, $"{label}: Pass1BucketCollisions");
+            Assert.AreEqual(expected.NearPairCachePairsSum, actual.NearPairCachePairsSum, $"{label}: NearPairCachePairsSum");
+            Assert.AreEqual(expected.NearPairCachePairsMax, actual.NearPairCachePairsMax, $"{label}: NearPairCachePairsMax");
+            Assert.AreEqual(expected.NearPairCacheOverflows, actual.NearPairCacheOverflows, $"{label}: NearPairCacheOverflows");
+            Assert.AreEqual(expected.NearPairCacheRollbacks, actual.NearPairCacheRollbacks, $"{label}: NearPairCacheRollbacks");
+        }
+
+        private static void AssertBitExactSolverFull(PonytailSolver expected, PonytailSolver actual, string label)
+        {
+            AssertBitExactState(expected.State, actual.State, label);
+
+            for (int i = 0; i < expected.State.TotalNodeCount; i++)
+            {
+                Assert.AreEqual(expected.State.BodyContactSlotCounts[i], actual.State.BodyContactSlotCounts[i], $"{label}: BodyContactSlotCounts[{i}]");
+                int count = expected.State.BodyContactSlotCounts[i];
+                int baseIdx = i * PonytailState.MaxBodyContactSlotsPerNode;
+                for (int s = 0; s < count; s++)
+                {
+                    BodyContactFrictionSlot e = expected.State.BodyContactSlots[baseIdx + s];
+                    BodyContactFrictionSlot a = actual.State.BodyContactSlots[baseIdx + s];
+                    Assert.AreEqual(e.PrimitiveIndex, a.PrimitiveIndex, $"{label}: slot[{i},{s}].PrimitiveIndex");
+                    Assert.AreEqual(e.SubKey, a.SubKey, $"{label}: slot[{i},{s}].SubKey");
+                    Assert.AreEqual(e.ContactKind, a.ContactKind, $"{label}: slot[{i},{s}].ContactKind");
+                    Assert.AreEqual(e.ActiveInCurrentPass, a.ActiveInCurrentPass, $"{label}: slot[{i},{s}].ActiveInCurrentPass");
+                    Assert.AreEqual(math.asuint(e.AccumulatedPushout), math.asuint(a.AccumulatedPushout), $"{label}: slot[{i},{s}].AccumulatedPushout");
+                    Assert.IsTrue(math.all(math.asuint(e.AccumulatedFrictionApplied) == math.asuint(a.AccumulatedFrictionApplied)), $"{label}: slot[{i},{s}].AccumulatedFrictionApplied");
+                    Assert.IsTrue(math.all(math.asuint(e.Normal) == math.asuint(a.Normal)), $"{label}: slot[{i},{s}].Normal");
+                    Assert.IsTrue(math.all(math.asuint(e.BodyDisplacement) == math.asuint(a.BodyDisplacement)), $"{label}: slot[{i},{s}].BodyDisplacement");
+                }
+            }
+
+            for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+            {
+                Assert.AreEqual(math.asuint(expected.State.GrabPinTensionsNewtons[p]), math.asuint(actual.State.GrabPinTensionsNewtons[p]), $"{label}: GrabPinTensionsNewtons[{p}]");
+                Assert.AreEqual(expected.State.GrabPinSlipped[p], actual.State.GrabPinSlipped[p], $"{label}: GrabPinSlipped[{p}]");
+            }
+
+            FinalConstraintViolations ev = expected.LastFinalViolations;
+            FinalConstraintViolations av = actual.LastFinalViolations;
+            Assert.AreEqual(math.asuint(ev.MaxRodTotalLengthRelError), math.asuint(av.MaxRodTotalLengthRelError), $"{label}: MaxRodTotalLengthRelError");
+            Assert.AreEqual(math.asuint(ev.MaxSegmentLengthRelError), math.asuint(av.MaxSegmentLengthRelError), $"{label}: MaxSegmentLengthRelError");
+            Assert.AreEqual(math.asuint(ev.MaxBodySdfNodePenetration), math.asuint(av.MaxBodySdfNodePenetration), $"{label}: MaxBodySdfNodePenetration");
+            Assert.AreEqual(math.asuint(ev.MaxBodySdfMidpointPenetration), math.asuint(av.MaxBodySdfMidpointPenetration), $"{label}: MaxBodySdfMidpointPenetration");
+            Assert.AreEqual(math.asuint(ev.MaxDynamicSpherePenetration), math.asuint(av.MaxDynamicSpherePenetration), $"{label}: MaxDynamicSpherePenetration");
+            Assert.AreEqual(math.asuint(ev.MaxRepulsionOverlapRatio), math.asuint(av.MaxRepulsionOverlapRatio), $"{label}: MaxRepulsionOverlapRatio");
+            Assert.AreEqual(ev.HasLengthViolation, av.HasLengthViolation, $"{label}: HasLengthViolation");
+            Assert.AreEqual(ev.HasBodySdfViolation, av.HasBodySdfViolation, $"{label}: HasBodySdfViolation");
+            Assert.AreEqual(ev.HasDynamicSphereViolation, av.HasDynamicSphereViolation, $"{label}: HasDynamicSphereViolation");
+            Assert.AreEqual(ev.HasRepulsionViolation, av.HasRepulsionViolation, $"{label}: HasRepulsionViolation");
+
+            Assert.AreEqual(
+                BitConverter.DoubleToInt64Bits(expected.TotalSimulatedTime),
+                BitConverter.DoubleToInt64Bits(actual.TotalSimulatedTime),
+                $"{label}: TotalSimulatedTime");
         }
 
         private static void AssertBitExactState(PonytailState expected, PonytailState actual, string label)
