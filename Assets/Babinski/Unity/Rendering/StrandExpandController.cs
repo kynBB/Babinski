@@ -62,11 +62,13 @@ namespace Babinski.Unity.Rendering
         private static readonly int GuideNodesId = Shader.PropertyToID("_GuideNodes");
         private static readonly int StrandSeedsId = Shader.PropertyToID("_StrandSeeds");
         private static readonly int RibbonPointsId = Shader.PropertyToID("_RibbonPoints");
+        private static readonly int BundleSpineId = Shader.PropertyToID("_BundleSpine");
 
         private static readonly int StrandStartOffsetId = Shader.PropertyToID("_StrandStartOffset");
         private static readonly int ActiveStrandCountId = Shader.PropertyToID("_ActiveStrandCount");
         private static readonly int GuideRodCountId = Shader.PropertyToID("_GuideRodCount");
         private static readonly int GuideNodesPerRodId = Shader.PropertyToID("_GuideNodesPerRod");
+        private static readonly int BundleSpineNodeCountId = Shader.PropertyToID("_BundleSpineNodeCount");
         private static readonly int SegmentsPerStrandId = Shader.PropertyToID("_SegmentsPerStrand");
         private static readonly int PointsPerStrandId = Shader.PropertyToID("_PointsPerStrand");
 
@@ -80,6 +82,9 @@ namespace Babinski.Unity.Rendering
         private static readonly int BaseRibbonWidthId = Shader.PropertyToID("_BaseRibbonWidth");
         private static readonly int TipWidthRatioId = Shader.PropertyToID("_TipWidthRatio");
         private static readonly int WidthDensityScaleId = Shader.PropertyToID("_WidthDensityScale");
+        private static readonly int BundleCohesionStrengthId = Shader.PropertyToID("_BundleCohesionStrength");
+        private static readonly int CardShellWidthScaleId = Shader.PropertyToID("_CardShellWidthScale");
+        private static readonly int TipConvergenceId = Shader.PropertyToID("_TipConvergence");
 
         [Header("References")]
         [SerializeField] private PonytailSimulationRunner _runner;
@@ -116,6 +121,14 @@ namespace Babinski.Unity.Rendering
         [Range(0.05f, 0.80f)]
         [SerializeField] private float _tipWidthRatio = 0.16f;
 
+        [Header("Unified Bundle Card Shaping (#111)")]
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _bundleCohesionStrength = 0.66f;
+        [Range(0.5f, 3.0f)]
+        [SerializeField] private float _cardShellWidthScale = 1.48f;
+        [Range(0.0f, 1.0f)]
+        [SerializeField] private float _tipConvergence = 0.56f;
+
         [Header("Wetness Sync")]
         [SerializeField] private bool _syncWetnessFromRunner = true;
         [Range(0.0f, 1.0f)]
@@ -124,7 +137,9 @@ namespace Babinski.Unity.Rendering
         private GraphicsBuffer _guideNodeBuffer;
         private GraphicsBuffer _strandSeedBuffer;
         private GraphicsBuffer _ribbonPointBuffer;
+        private GraphicsBuffer _bundleSpineBuffer;
         private NativeArray<GuideNodeGpu> _guideNodeStaging;
+        private NativeArray<BundleSpineNodeGpu> _bundleSpineStaging;
 
         private int _expandKernel = -1;
         private int _allocatedGuideNodeCount;
@@ -142,6 +157,7 @@ namespace Babinski.Unity.Rendering
         private int _bufferReallocationCount;
         private Bounds _worldBounds = new Bounds(new Vector3(0.0f, 1.25f, 0.0f), new Vector3(2.0f, 2.0f, 2.0f));
         private bool _hasValidOutput;
+        private bool _hasValidBundleSpine;
 
         public PonytailSimulationRunner Runner => _runner;
         public ComputeShader ExpandComputeShader => _expandComputeShader;
@@ -149,6 +165,8 @@ namespace Babinski.Unity.Rendering
         public GraphicsBuffer GuideNodeBuffer => _guideNodeBuffer;
         public GraphicsBuffer StrandSeedBuffer => _strandSeedBuffer;
         public GraphicsBuffer RibbonPointBuffer => _ribbonPointBuffer;
+        public GraphicsBuffer BundleSpineBuffer => _bundleSpineBuffer;
+        public int BundleSpineNodeCount => _allocatedNodesPerRod;
 
         public int MaxStrandCount => _allocatedMaxStrands > 0 ? _allocatedMaxStrands : math.clamp(_maxStrandCount, MinActiveStrands, MaxSupportedStrands);
 
@@ -271,6 +289,24 @@ namespace Babinski.Unity.Rendering
         {
             get => _baseRibbonWidthMeters;
             set => _baseRibbonWidthMeters = math.clamp(value, 0.0004f, 0.0040f);
+        }
+
+        public float BundleCohesionStrength
+        {
+            get => _bundleCohesionStrength;
+            set => _bundleCohesionStrength = math.clamp(value, 0.0f, 1.0f);
+        }
+
+        public float CardShellWidthScale
+        {
+            get => _cardShellWidthScale;
+            set => _cardShellWidthScale = math.clamp(value, 0.5f, 3.0f);
+        }
+
+        public float TipConvergence
+        {
+            get => _tipConvergence;
+            set => _tipConvergence = math.clamp(value, 0.0f, 1.0f);
         }
 
         public void Configure(
@@ -412,13 +448,26 @@ namespace Babinski.Unity.Rendering
                     _guideNodeBuffer = null;
                 }
 
+                if (_bundleSpineBuffer != null)
+                {
+                    _bundleSpineBuffer.Release();
+                    _bundleSpineBuffer = null;
+                }
+
                 if (_guideNodeStaging.IsCreated)
                 {
                     _guideNodeStaging.Dispose();
                 }
 
+                if (_bundleSpineStaging.IsCreated)
+                {
+                    _bundleSpineStaging.Dispose();
+                }
+
                 _guideNodeBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, targetGuideNodes, GuideNodeGpu.StrideBytes);
+                _bundleSpineBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, math.max(1, targetNodesPerRod), BundleSpineNodeGpu.StrideBytes);
                 _guideNodeStaging = new NativeArray<GuideNodeGpu>(targetGuideNodes, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+                _bundleSpineStaging = new NativeArray<BundleSpineNodeGpu>(math.max(1, targetNodesPerRod), Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
                 _allocatedGuideNodeCount = targetGuideNodes;
                 _allocatedRodCount = targetRodCount;
                 _allocatedBaseGuideCount = targetBaseGuideCount;
@@ -505,6 +554,107 @@ namespace Babinski.Unity.Rendering
             return true;
         }
 
+        /// <summary>
+        /// ガイドロッド群から Cauchy 型減衰重み 1/(1+d/0.08) による外れ値耐性のある毛束中心線（Bundle Spine）を Zero-GC で算出する。
+        /// 肩で分かれた単独ロッドに引きずられず、主流の毛束軸・RMS 半径・拡散度を返す。
+        /// 入力無効または出力長不足の場合は false を返す。
+        /// </summary>
+        public static bool ComputeBundleSpineZeroGc(PonytailState state, NativeArray<BundleSpineNodeGpu> outputSpine)
+        {
+            if (state == null || !state.IsCreated || !outputSpine.IsCreated)
+            {
+                return false;
+            }
+
+            int rodCount = state.RodCount;
+            int nodesPerRod = state.NodesPerRod;
+            if (rodCount <= 0 || nodesPerRod <= 0 || outputSpine.Length < nodesPerRod)
+            {
+                return false;
+            }
+
+            float restRadius = math.max(0.018f, state.MaxCollisionRadius * 2.2f);
+            float invRodCount = 1.0f / rodCount;
+
+            for (int i = 0; i < nodesPerRod; i++)
+            {
+                float3 rawMean = float3.zero;
+                for (int r = 0; r < rodCount; r++)
+                {
+                    rawMean += state.Positions[state.GetNodeIndex(r, i)];
+                }
+
+                rawMean *= invRodCount;
+
+                float3 weightedSum = float3.zero;
+                float weightTotal = 0.0f;
+                for (int r = 0; r < rodCount; r++)
+                {
+                    float3 p = state.Positions[state.GetNodeIndex(r, i)];
+                    float dist = math.length(p - rawMean);
+                    float w = 1.0f / (1.0f + dist / 0.08f);
+                    weightedSum += p * w;
+                    weightTotal += w;
+                }
+
+                float3 center = weightTotal > 1e-6f ? (weightedSum / weightTotal) : rawMean;
+
+                float weightedDistSq = 0.0f;
+                float weightTotalDist = 0.0f;
+                for (int r = 0; r < rodCount; r++)
+                {
+                    float3 p = state.Positions[state.GetNodeIndex(r, i)];
+                    float3 d = p - center;
+                    float dist = math.length(d);
+                    float w = 1.0f / (1.0f + dist / 0.08f);
+                    weightedDistSq += w * math.dot(d, d);
+                    weightTotalDist += w;
+                }
+
+                float rmsRadius = math.max(0.008f, weightTotalDist > 1e-6f ? math.sqrt(weightedDistSq / weightTotalDist) : 0.008f);
+                float spread = math.clamp((rmsRadius - restRadius) / 0.06f, 0.0f, 1.5f);
+
+                outputSpine[i] = new BundleSpineNodeGpu
+                {
+                    Center = center,
+                    Radius = rmsRadius,
+                    Tangent = new float3(0.0f, -1.0f, 0.0f),
+                    Spread = spread
+                };
+            }
+
+            float3 fallbackTangent = new float3(0.0f, -1.0f, 0.0f);
+            for (int i = 0; i < nodesPerRod; i++)
+            {
+                float3 diff;
+                if (nodesPerRod < 2)
+                {
+                    diff = fallbackTangent;
+                }
+                else if (i == 0)
+                {
+                    diff = outputSpine[1].Center - outputSpine[0].Center;
+                }
+                else if (i == nodesPerRod - 1)
+                {
+                    diff = outputSpine[nodesPerRod - 1].Center - outputSpine[nodesPerRod - 2].Center;
+                }
+                else
+                {
+                    diff = outputSpine[i + 1].Center - outputSpine[i - 1].Center;
+                }
+
+                float3 tangent = math.normalizesafe(diff, fallbackTangent);
+                fallbackTangent = tangent;
+
+                BundleSpineNodeGpu node = outputSpine[i];
+                node.Tangent = tangent;
+                outputSpine[i] = node;
+            }
+
+            return true;
+        }
+
         private void UploadGuideNodesAndUpdateBoundsZeroGc(PonytailState state, int baseGuideCount)
         {
             int rodCount = state.RodCount;
@@ -550,6 +700,16 @@ namespace Babinski.Unity.Rendering
                 }
             }
 
+            _hasValidBundleSpine = false;
+            if (_bundleSpineBuffer != null && _bundleSpineBuffer.IsValid() && _bundleSpineStaging.IsCreated)
+            {
+                if (ComputeBundleSpineZeroGc(state, _bundleSpineStaging))
+                {
+                    _bundleSpineBuffer.SetData(_bundleSpineStaging, 0, 0, nodesPerRod);
+                    _hasValidBundleSpine = true;
+                }
+            }
+
             int totalGuideNodes = state.TotalNodeCount;
             if (baseGuideCount > 0 && _baseHairController != null && _baseHairController.HasValidCurves)
             {
@@ -585,6 +745,15 @@ namespace Babinski.Unity.Rendering
             _expandComputeShader.SetBuffer(_expandKernel, GuideNodesId, _guideNodeBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, StrandSeedsId, _strandSeedBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, RibbonPointsId, _ribbonPointBuffer);
+            if (_hasValidBundleSpine && _bundleSpineBuffer != null && _bundleSpineBuffer.IsValid())
+            {
+                _expandComputeShader.SetBuffer(_expandKernel, BundleSpineId, _bundleSpineBuffer);
+                _expandComputeShader.SetInt(BundleSpineNodeCountId, state.NodesPerRod);
+            }
+            else
+            {
+                _expandComputeShader.SetInt(BundleSpineNodeCountId, 0);
+            }
 
             _expandComputeShader.SetInt(GuideRodCountId, state.RodCount + baseGuideCount);
             _expandComputeShader.SetInt(GuideNodesPerRodId, state.NodesPerRod);
@@ -601,6 +770,9 @@ namespace Babinski.Unity.Rendering
             _expandComputeShader.SetFloat(BaseRibbonWidthId, _baseRibbonWidthMeters);
             _expandComputeShader.SetFloat(TipWidthRatioId, _tipWidthRatio);
             _expandComputeShader.SetFloat(WidthDensityScaleId, widthDensityScale);
+            _expandComputeShader.SetFloat(BundleCohesionStrengthId, _bundleCohesionStrength);
+            _expandComputeShader.SetFloat(CardShellWidthScaleId, _cardShellWidthScale);
+            _expandComputeShader.SetFloat(TipConvergenceId, _tipConvergence);
 
             // 1. 頭頂部ベース髪領域 [0, BaseHairDispatchCount) をオフセット 0 で展開（有効時のみ）
             if (layout.BaseHairDispatchCount > 0)
@@ -635,6 +807,9 @@ namespace Babinski.Unity.Rendering
             _flyawayWaveMultiplier = math.clamp(_flyawayWaveMultiplier, 1.0f, 3.0f);
             _baseRibbonWidthMeters = math.clamp(_baseRibbonWidthMeters, 0.0004f, 0.0040f);
             _tipWidthRatio = math.clamp(_tipWidthRatio, 0.05f, 0.80f);
+            _bundleCohesionStrength = math.clamp(_bundleCohesionStrength, 0.0f, 1.0f);
+            _cardShellWidthScale = math.clamp(_cardShellWidthScale, 0.5f, 3.0f);
+            _tipConvergence = math.clamp(_tipConvergence, 0.0f, 1.0f);
             _wetnessOverride = math.clamp(_wetnessOverride, 0.0f, 1.0f);
         }
 
@@ -658,9 +833,20 @@ namespace Babinski.Unity.Rendering
                 _ribbonPointBuffer = null;
             }
 
+            if (_bundleSpineBuffer != null)
+            {
+                _bundleSpineBuffer.Release();
+                _bundleSpineBuffer = null;
+            }
+
             if (_guideNodeStaging.IsCreated)
             {
                 _guideNodeStaging.Dispose();
+            }
+
+            if (_bundleSpineStaging.IsCreated)
+            {
+                _bundleSpineStaging.Dispose();
             }
 
             _allocatedGuideNodeCount = 0;
@@ -675,6 +861,7 @@ namespace Babinski.Unity.Rendering
             _allocatedMaxStrands = 0;
             _allocatedPointsPerStrand = 0;
             _hasValidOutput = false;
+            _hasValidBundleSpine = false;
         }
 
         private static void VerifyStructStrides()
@@ -682,6 +869,7 @@ namespace Babinski.Unity.Rendering
             Debug.Assert(Marshal.SizeOf<GuideNodeGpu>() == GuideNodeGpu.StrideBytes, "GuideNodeGpu stride mismatch.");
             Debug.Assert(Marshal.SizeOf<StrandSeedGpu>() == StrandSeedGpu.StrideBytes, "StrandSeedGpu stride mismatch.");
             Debug.Assert(Marshal.SizeOf<RibbonPointGpu>() == RibbonPointGpu.StrideBytes, "RibbonPointGpu stride mismatch.");
+            Debug.Assert(Marshal.SizeOf<BundleSpineNodeGpu>() == BundleSpineNodeGpu.StrideBytes, "BundleSpineNodeGpu stride mismatch.");
         }
     }
 }
