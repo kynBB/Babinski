@@ -1299,11 +1299,31 @@ namespace Babinski.Unity.Editor
             }
 
             float denomSum = va + vb + vc;
-            if (denomSum <= 1e-12f || !float.IsFinite(denomSum)) return a;
+            if (denomSum <= 1e-12f || !float.IsFinite(denomSum))
+            {
+                Vector3 qAb = ClosestPointOnSegment(p, a, b);
+                Vector3 qBc = ClosestPointOnSegment(p, b, c);
+                Vector3 qCa = ClosestPointOnSegment(p, c, a);
+                float dAb = (p - qAb).sqrMagnitude;
+                float dBc = (p - qBc).sqrMagnitude;
+                float dCa = (p - qCa).sqrMagnitude;
+                if (dAb <= dBc && dAb <= dCa) return qAb;
+                return dBc <= dCa ? qBc : qCa;
+            }
+
             float denom = 1.0f / denomSum;
             float vBary = vb * denom;
             float wBary = vc * denom;
             return a + ab * vBary + ac * wBary;
+        }
+
+        private static Vector3 ClosestPointOnSegment(Vector3 p, Vector3 a, Vector3 b)
+        {
+            Vector3 ab = b - a;
+            float lenSq = ab.sqrMagnitude;
+            if (lenSq <= 1e-12f || !float.IsFinite(lenSq)) return a;
+            float t = Mathf.Clamp01(Vector3.Dot(p - a, ab) / lenSq);
+            return a + ab * t;
         }
 
         private static void ArmCapture(in PendingShotItem item)
@@ -1411,14 +1431,28 @@ namespace Babinski.Unity.Editor
                 failures.Add($"Expected exactly {Scenarios.Length} scenarios, got {_report.Scenarios.Count}.");
             }
 
+            if (_report.ScalpFit != null)
+            {
+                if (!string.IsNullOrEmpty(_report.ScalpFit.LastError))
+                {
+                    failures.Add($"ScalpFit error: {_report.ScalpFit.LastError}");
+                }
+
+                if (!float.IsFinite(_report.ScalpFit.MinEllipsoidDistanceMeters) ||
+                    !float.IsFinite(_report.ScalpFit.MaxEllipsoidDistanceMeters))
+                {
+                    failures.Add("ScalpFit reported non-finite ellipsoid distance bounds.");
+                }
+            }
+
             int scenarioCheckCount = Math.Min(_report.Scenarios.Count, Scenarios.Length);
             for (int i = 0; i < scenarioCheckCount; i++)
             {
                 BodyFitScenarioResult sc = _report.Scenarios[i];
                 if (!sc.IsAllFinite) failures.Add($"Scenario '{sc.ScenarioId}' produced non-finite state.");
-                if (sc.SampleTimeSeconds < Scenarios[i].TargetSimSeconds - 1e-3f)
+                if (!float.IsFinite(sc.SampleTimeSeconds) || sc.SampleTimeSeconds < Scenarios[i].TargetSimSeconds - 1e-3f)
                 {
-                    failures.Add($"Scenario '{sc.ScenarioId}' sampled early ({sc.SampleTimeSeconds:F3}s < {Scenarios[i].TargetSimSeconds:F3}s).");
+                    failures.Add($"Scenario '{sc.ScenarioId}' sampled invalid/early ({sc.SampleTimeSeconds:F3}s < {Scenarios[i].TargetSimSeconds:F3}s).");
                 }
 
                 if (!float.IsFinite(sc.MaxLengthErrorRatio) || sc.MaxLengthErrorRatio >= 0.005f)
