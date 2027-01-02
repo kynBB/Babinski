@@ -162,6 +162,86 @@ namespace Babinski.Unity.Rendering
             set => _tipColor = value;
         }
 
+        public Color PrimarySpecColor
+        {
+            get => _primarySpecColor;
+            set => _primarySpecColor = value;
+        }
+
+        public Color SecondarySpecColor
+        {
+            get => _secondarySpecColor;
+            set => _secondarySpecColor = value;
+        }
+
+        public Color TransmissionColor
+        {
+            get => _transmissionColor;
+            set => _transmissionColor = value;
+        }
+
+        internal static Color ToShaderColor(Color srgbColor, ColorSpace activeColorSpace)
+        {
+            return activeColorSpace == ColorSpace.Linear ? srgbColor.linear : srgbColor;
+        }
+
+        internal static void ApplyColorsToPropertyBlock(
+            MaterialPropertyBlock propertyBlock,
+            Color baseColor,
+            Color tipColor,
+            Color primarySpecColor,
+            Color secondarySpecColor,
+            Color transmissionColor,
+            ColorSpace activeColorSpace)
+        {
+            if (propertyBlock == null)
+            {
+                return;
+            }
+
+            // MaterialPropertyBlock.SetColor は Linear 環境で暗黙に sRGB->Linear 変換するため、
+            // ToShaderColor で1回だけ変換した値を SetVector で直接アップロードして二重 Linear 化を防ぐ。
+            propertyBlock.SetVector(BaseColorId, (Vector4)ToShaderColor(baseColor, activeColorSpace));
+            propertyBlock.SetVector(TipColorId, (Vector4)ToShaderColor(tipColor, activeColorSpace));
+            propertyBlock.SetVector(PrimarySpecColorId, (Vector4)ToShaderColor(primarySpecColor, activeColorSpace));
+            propertyBlock.SetVector(SecondarySpecColorId, (Vector4)ToShaderColor(secondarySpecColor, activeColorSpace));
+            propertyBlock.SetVector(TransmissionColorId, (Vector4)ToShaderColor(transmissionColor, activeColorSpace));
+        }
+
+        public void SetSilhouetteBlackShader(Shader shader)
+        {
+            if (_silhouetteBlackShader == shader)
+            {
+                return;
+            }
+
+            bool wasOverridden = _characterMaterialsOverridden;
+            if (wasOverridden)
+            {
+                RestoreCharacterSilhouetteMaterials();
+            }
+
+            _silhouetteBlackShader = shader;
+            if (_silhouetteBlackMaterial != null)
+            {
+                if (Application.isPlaying)
+                {
+                    Destroy(_silhouetteBlackMaterial);
+                }
+                else
+                {
+                    DestroyImmediate(_silhouetteBlackMaterial);
+                }
+
+                _silhouetteBlackMaterial = null;
+            }
+
+            if (wasOverridden && _silhouetteMode)
+            {
+                ApplyCharacterSilhouetteMaterials(true);
+            }
+        }
+
         public void Configure(
             StrandExpandController expandController,
             Shader hairShader = null,
@@ -314,11 +394,14 @@ namespace Babinski.Unity.Rendering
 
             if (_hairMaterialOverride == null)
             {
-                _propertyBlock.SetColor(BaseColorId, _baseColor);
-                _propertyBlock.SetColor(TipColorId, _tipColor);
-                _propertyBlock.SetColor(PrimarySpecColorId, _primarySpecColor);
-                _propertyBlock.SetColor(SecondarySpecColorId, _secondarySpecColor);
-                _propertyBlock.SetColor(TransmissionColorId, _transmissionColor);
+                ApplyColorsToPropertyBlock(
+                    _propertyBlock,
+                    _baseColor,
+                    _tipColor,
+                    _primarySpecColor,
+                    _secondarySpecColor,
+                    _transmissionColor,
+                    QualitySettings.activeColorSpace);
                 _propertyBlock.SetFloat(MinPixelWidthId, _minPixelWidth);
                 _propertyBlock.SetFloat(OpacityId, _opacity);
             }

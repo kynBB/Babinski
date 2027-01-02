@@ -10,29 +10,30 @@ Shader "Babinski/URP/HairRibbon"
         [Header(Kajiya Kay Dual Specular)]
         _PrimarySpecColor ("Primary Specular Color (White)", Color) = (0.95, 0.96, 1.0, 1.0)
         _PrimarySpecShift ("Primary Tangent Shift", Range(-0.5, 0.5)) = -0.06
-        _PrimarySpecExponent ("Primary Specular Exponent", Range(8.0, 256.0)) = 96.0
-        _PrimarySpecIntensity ("Primary Specular Intensity", Range(0.0, 2.0)) = 0.42
+        _PrimarySpecExponent ("Primary Specular Exponent", Range(8.0, 256.0)) = 144.0
+        _PrimarySpecIntensity ("Primary Specular Intensity", Range(0.0, 2.0)) = 0.14
 
         _SecondarySpecColor ("Secondary Specular Tint", Color) = (0.85, 0.62, 0.48, 1.0)
         _SecondarySpecShift ("Secondary Tangent Shift", Range(-0.5, 0.5)) = 0.14
         _SecondarySpecExponent ("Secondary Specular Exponent", Range(4.0, 128.0)) = 28.0
-        _SecondarySpecIntensity ("Secondary Specular Intensity", Range(0.0, 2.0)) = 0.32
+        _SecondarySpecIntensity ("Secondary Specular Intensity", Range(0.0, 2.0)) = 0.18
         _SpecShiftJitter ("Per Strand Shift Jitter", Range(0.0, 0.25)) = 0.08
 
         [Header(Marschner TT Backlight Transmission)]
         _TransmissionColor ("Transmission Tint", Color) = (0.95, 0.58, 0.36, 1.0)
         _TransmissionPower ("Transmission Focus Power", Range(1.0, 16.0)) = 4.5
-        _TransmissionIntensity ("Transmission Intensity", Range(0.0, 2.0)) = 0.55
+        _TransmissionIntensity ("Transmission Intensity", Range(0.0, 2.0)) = 0.22
 
         [Header(Self Occlusion and Wetness)]
-        _RootOcclusion ("Root Occlusion", Range(0.0, 1.0)) = 0.35
+        _RootOcclusion ("Root Occlusion", Range(0.0, 1.0)) = 0.42
         _RootOcclusionLength ("Root Occlusion Length (v)", Range(0.02, 0.6)) = 0.22
         _InnerOcclusion ("Inner Strand Occlusion", Range(0.2, 1.0)) = 0.62
+        _AmbientFill ("Ambient Color Fill", Range(0.0, 0.5)) = 0.14
         _Wetness ("Wetness", Range(0.0, 1.0)) = 0.0
 
         [Header(Ribbon Anti Aliasing and Coverage)]
         _MinPixelWidth ("Screen Space Min Pixel Width", Range(0.25, 3.0)) = 1.25
-        _AlphaFadePower ("Subpixel Alpha Fade Power", Range(0.5, 2.0)) = 1.0
+        _AlphaFadePower ("Subpixel Alpha Fade Power", Range(0.5, 2.0)) = 0.65
         _Opacity ("Opacity", Range(0.1, 1.0)) = 1.0
         // ForwardLit は MSAA AlphaToMask On でサブピクセル減衰を活かすため低閾値（既定 0.02）を用い、
         // AlphaToMask 無効の DepthOnly / ShadowCaster / DepthNormals は硬い輪郭抜けを防ぐため _AlphaCutoff（既定 0.28）を用いる。
@@ -94,6 +95,7 @@ Shader "Babinski/URP/HairRibbon"
             half _RootOcclusion;
             half _RootOcclusionLength;
             half _InnerOcclusion;
+            half _AmbientFill;
             half _Wetness;
 
             float _MinPixelWidth;
@@ -235,8 +237,8 @@ Shader "Babinski/URP/HairRibbon"
         half ComputeStrandCoverageAlpha(float coverageFade, float uAcross, float vCoord)
         {
             float crossOffset = uAcross * 2.0 - 1.0;
-            float edgeProfile = saturate(1.0 - crossOffset * crossOffset * 0.55);
-            float tipFade = smoothstep(1.0, 0.92, vCoord);
+            float edgeProfile = saturate(1.0 - crossOffset * crossOffset * 0.28);
+            float tipFade = smoothstep(1.0, 0.94, vCoord);
             return saturate((half)(coverageFade * edgeProfile * tipFade) * _Opacity);
         }
 
@@ -347,16 +349,18 @@ Shader "Babinski/URP/HairRibbon"
                 float specPrimary = KajiyaKaySpecular(tPrimary, viewDirWS, L, _PrimarySpecExponent * wetExpBoost);
                 float specSecondary = KajiyaKaySpecular(tSecondary, viewDirWS, L, _SecondarySpecExponent);
 
+                half3 scatterTint = lerp(baseAlbedo, sqrt(max(baseAlbedo, (half3)1e-4)), (half)0.45);
                 half3 primaryColor = _PrimarySpecColor.rgb * (_PrimarySpecIntensity * wetSpecBoost);
-                half3 secondaryColor = (_SecondarySpecColor.rgb * baseAlbedo) * (_SecondarySpecIntensity * lerp(1.0, 0.75, wetness));
-                half3 specular = (primaryColor * (half)specPrimary + secondaryColor * (half)specSecondary) * radiance * lerp(occlusion, (half)1.0, (half)0.35);
+                half3 secondaryColor = (_SecondarySpecColor.rgb * scatterTint) * (_SecondarySpecIntensity * lerp(1.0, 0.75, wetness));
+                half specAtten = (half)(sinTL * saturate(dot(cylNormalWS, L) * 0.65 + 0.35));
+                half3 specular = (primaryColor * (half)specPrimary + secondaryColor * (half)specSecondary) * radiance * lerp(occlusion, (half)1.0, (half)0.35) * specAtten;
 
                 // 3. Marschner 近似 透過（TT）バックライト項（逆光時の透け感）
                 float backAlign = saturate(dot(viewDirWS, -L));
                 float ttLobe = pow(max(backAlign, 1e-4), _TransmissionPower) * lerp(0.35, 1.0, sinTL);
-                float tipTransmission = lerp(0.42, 1.0, smoothstep(0.15, 0.95, vCoord));
+                float tipTransmission = lerp(0.55, 1.0, smoothstep(0.25, 0.95, vCoord));
                 half3 transRadiance = light.color * light.distanceAttenuation * lerp((half)0.28, (half)1.0, light.shadowAttenuation);
-                half3 transmission = (_TransmissionColor.rgb * baseAlbedo) * (_TransmissionIntensity * (half)(ttLobe * tipTransmission)) * transRadiance;
+                half3 transmission = (_TransmissionColor.rgb * scatterTint) * (_TransmissionIntensity * (half)(ttLobe * tipTransmission)) * transRadiance;
 
                 return diffuse + specular + transmission;
             }
@@ -370,14 +374,15 @@ Shader "Babinski/URP/HairRibbon"
                 float strandRadial = input.radialFog.x;
 
                 half alpha = ComputeStrandCoverageAlpha(coverageFade, uAcross, vCoord);
-                // AlphaToMask On 前提の低閾値（既定 0.02）。深度/影パス（AlphaToMask 無効）は _AlphaCutoff（既定 0.28）を使用。
-                clip(alpha - _ForwardAlphaCutoff);
-
-                // 検証用・白黒シルエットモード（グローバルフラグ1本でライティング全無効・完全黒出力）
+                // 検証用・白黒シルエットモード（AlphaToMask 4x MSAA でのグレー帯化を防ぐため、閾値クリップ後に alpha=1.0 の完全黒出力）
                 if (_BabinskiSilhouetteMode > 0.5)
                 {
-                    return half4(0.0, 0.0, 0.0, alpha);
+                    clip(alpha - max(_ForwardAlphaCutoff, (half)0.16));
+                    return half4(0.0, 0.0, 0.0, 1.0);
                 }
+
+                // AlphaToMask On 前提の低閾値（既定 0.02）。深度/影パス（AlphaToMask 無効）は _AlphaCutoff（既定 0.28）を使用。
+                clip(alpha - _ForwardAlphaCutoff);
 
                 float3 viewDirWS = SafeNormalize3(GetWorldSpaceViewDir(input.positionWS), float3(0.0, 0.0, 1.0));
                 float3 tangentWS = SafeNormalize3(input.tangentWS, float3(0.0, -1.0, 0.0));
@@ -438,12 +443,15 @@ Shader "Babinski/URP/HairRibbon"
                 }
                 #endif
 
-                // 環境光（SH アンビエント × 根元＆内側 AO）
-                half3 ambient = SampleSH(cylNormalWS) * baseAlbedo * occlusion;
+                // 環境光（SH アンビエント＋色潰れ防止フィル × 根元＆内側 AO）
+                half3 ambient = (SampleSH(cylNormalWS) + (half3)_AmbientFill) * baseAlbedo * lerp((half)0.62, (half)1.0, occlusion);
                 color += ambient;
 
                 color = MixFog(color, input.radialFog.y);
-                return half4(color, alpha);
+                float ign = frac(52.9829189 * frac(dot(input.positionCS.xy, float2(0.06711056, 0.00583715))));
+                half dither = (half)((frac(ign + strandHash) - 0.5) * 0.12);
+                half ditheredAlpha = saturate(alpha + dither);
+                return half4(color, ditheredAlpha);
             }
             ENDHLSL
         }

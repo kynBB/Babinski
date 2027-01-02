@@ -278,7 +278,7 @@ namespace Babinski.Unity.Character
                 _activeOrbitDragButton = -1;
             }
 
-            if (e.type == EventType.MouseMove || e.type == EventType.Repaint)
+            if (e.type == EventType.MouseMove || (e.type == EventType.Repaint && _hasValidMouseSample))
             {
                 bool overHud = _hudOverlay != null && _hudOverlay.IsPointerOverHud(e.mousePosition);
                 if (!overHud && (!_ignoreMouseWhileOrbitDragging || !_isPointerDraggingCamera))

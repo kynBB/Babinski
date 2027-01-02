@@ -206,6 +206,7 @@ namespace Babinski.Unity.Editor
         private static StrandExpandController _strandExpand;
         private static ScalpBaseHairController _baseHair;
         private static ProceduralHairTieRenderer _hairTie;
+        private static DummyBodyMeshRenderer _dummyBody;
         private static DebugOrbitCamera _orbitCamera;
         private static KpiHudOverlay _hud;
         private static Camera _captureCamera;
@@ -241,6 +242,22 @@ namespace Babinski.Unity.Editor
         public static void SetupVerificationScene()
         {
             CaptureCliOptions opts = ParseCommandLineArgs(Environment.GetCommandLineArgs());
+            if (!opts.AllowCpuFallback)
+            {
+                BabinskiStudioUrpSetup.UrpSetupResult urpResult = BabinskiStudioUrpSetup.EnsureUrpPipelineConfigured();
+                if (!urpResult.Success)
+                {
+                    Debug.LogError(urpResult.SummaryMessage);
+                    if (Application.isBatchMode)
+                    {
+                        EditorApplication.Exit(1);
+                    }
+                    return;
+                }
+
+                Debug.Log(urpResult.SummaryMessage);
+            }
+
             BabinskiStudioSceneSetup.SceneSetupResult result = BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
                 saveScenePath: opts.SceneAssetPath,
                 enableGpuPipeline: !opts.AllowCpuFallback);
@@ -766,6 +783,18 @@ namespace Babinski.Unity.Editor
             }
             else
             {
+                if (!opts.AllowCpuFallback)
+                {
+                    BabinskiStudioUrpSetup.UrpSetupResult urpResult = BabinskiStudioUrpSetup.EnsureUrpPipelineConfigured();
+                    if (!urpResult.Success)
+                    {
+                        WriteFailureAndExitNow(opts, exitOnComplete, exitCode: 1, urpResult.SummaryMessage);
+                        return;
+                    }
+
+                    Debug.Log(urpResult.SummaryMessage);
+                }
+
                 BabinskiStudioSceneSetup.SceneSetupResult setup = BabinskiStudioSceneSetup.CreateAndWireVerificationScene(
                     saveScenePath: opts.SceneAssetPath,
                     enableGpuPipeline: !opts.AllowCpuFallback);
@@ -991,6 +1020,7 @@ namespace Babinski.Unity.Editor
             _strandExpand = FindFirstComponent<StrandExpandController>();
             _baseHair = FindFirstComponent<ScalpBaseHairController>();
             _hairTie = FindFirstComponent<ProceduralHairTieRenderer>();
+            _dummyBody = FindFirstComponent<DummyBodyMeshRenderer>();
             _orbitCamera = FindFirstComponent<DebugOrbitCamera>();
             _hud = FindFirstComponent<KpiHudOverlay>();
             _captureCamera = Camera.main != null ? Camera.main : FindFirstComponent<Camera>();
@@ -1272,6 +1302,11 @@ namespace Babinski.Unity.Editor
                         _hairTie.RenderEnabled = false;
                     }
 
+                    if (_dummyBody != null)
+                    {
+                        _dummyBody.RenderEnabled = false;
+                    }
+
                     _visualizer.ManageCameraBackground = true;
                     _visualizer.WhiteBackgroundSilhouette = false;
                     _visualizer.ShowGuideRods = true;
@@ -1308,6 +1343,11 @@ namespace Babinski.Unity.Editor
                         _hairTie.RenderEnabled = true;
                     }
 
+                    if (_dummyBody != null)
+                    {
+                        _dummyBody.RenderEnabled = true;
+                    }
+
                     _captureCamera.clearFlags = CameraClearFlags.SolidColor;
                     _captureCamera.backgroundColor = new Color(0.08f, 0.09f, 0.12f, 1.0f);
                     break;
@@ -1328,6 +1368,11 @@ namespace Babinski.Unity.Editor
                     if (_hairTie != null)
                     {
                         _hairTie.RenderEnabled = true;
+                    }
+
+                    if (_dummyBody != null)
+                    {
+                        _dummyBody.RenderEnabled = true;
                     }
 
                     if (_hairRenderer != null)

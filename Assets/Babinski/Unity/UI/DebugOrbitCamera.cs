@@ -42,6 +42,12 @@ namespace Babinski.Unity.UI
         [Range(4.0f, 30.0f)]
         [SerializeField] private float _dampingSpeed = 16.0f;
 
+        private Vector3 _defaultTargetPosition = DefaultTargetPosition;
+        private float _defaultYawDegrees = DefaultYawDegrees;
+        private float _defaultPitchDegrees = DefaultPitchDegrees;
+        private float _defaultDistanceMeters = DefaultDistanceMeters;
+        private bool _hasCapturedDefaults;
+
         private Vector3 _smoothedTarget;
         private float _smoothedYaw;
         private float _smoothedPitch;
@@ -135,20 +141,58 @@ namespace Babinski.Unity.UI
             }
         }
 
-        public void ResetCamera()
+        public void ConfigureInitialView(Vector3 targetPosition, float yawDegrees, float pitchDegrees, float distanceMeters)
         {
-            _targetPosition = DefaultTargetPosition;
-            _yawDegrees = DefaultYawDegrees;
-            _pitchDegrees = DefaultPitchDegrees;
-            _distanceMeters = DefaultDistanceMeters;
+            _targetPosition = targetPosition;
+            _yawDegrees = yawDegrees;
+            _pitchDegrees = math.clamp(pitchDegrees, -75.0f, 80.0f);
+            _distanceMeters = math.clamp(distanceMeters, 0.30f, 3.5f);
+
+            _defaultTargetPosition = _targetPosition;
+            _defaultYawDegrees = _yawDegrees;
+            _defaultPitchDegrees = _pitchDegrees;
+            _defaultDistanceMeters = _distanceMeters;
+            _hasCapturedDefaults = true;
+
             SnapSmoothingToTarget();
             ApplyTransform();
         }
 
-        private void Start()
+        public void ResetCamera()
         {
+            CaptureDefaultsIfNeeded();
+            _targetPosition = _defaultTargetPosition;
+            _yawDegrees = _defaultYawDegrees;
+            _pitchDegrees = _defaultPitchDegrees;
+            _distanceMeters = _defaultDistanceMeters;
             SnapSmoothingToTarget();
             ApplyTransform();
+        }
+
+        private void Awake()
+        {
+            CaptureDefaultsIfNeeded();
+        }
+
+        private void Start()
+        {
+            CaptureDefaultsIfNeeded();
+            SnapSmoothingToTarget();
+            ApplyTransform();
+        }
+
+        private void CaptureDefaultsIfNeeded()
+        {
+            if (_hasCapturedDefaults)
+            {
+                return;
+            }
+
+            _defaultTargetPosition = _targetPosition;
+            _defaultYawDegrees = _yawDegrees;
+            _defaultPitchDegrees = _pitchDegrees;
+            _defaultDistanceMeters = _distanceMeters;
+            _hasCapturedDefaults = true;
         }
 
         private void LateUpdate()

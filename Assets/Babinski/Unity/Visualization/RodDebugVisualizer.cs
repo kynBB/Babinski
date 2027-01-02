@@ -21,6 +21,7 @@ namespace Babinski.Unity.Visualization
         [Header("References")]
         [SerializeField] private PonytailSimulationRunner _runner;
         [SerializeField] private Camera _targetCamera;
+        [SerializeField] private Shader _lineShader;
 
         [Header("Visibility Toggles")]
         [SerializeField] private bool _showGuideRods = true;
@@ -110,6 +111,22 @@ namespace Babinski.Unity.Visualization
         {
             _targetCamera = targetCamera;
             SyncCameraBackground();
+        }
+
+        public void SetLineShader(Shader lineShader)
+        {
+            if (_lineShader == lineShader)
+            {
+                return;
+            }
+
+            _lineShader = lineShader;
+            if (_lineMaterial != null)
+            {
+                if (Application.isPlaying) Destroy(_lineMaterial);
+                else DestroyImmediate(_lineMaterial);
+                _lineMaterial = null;
+            }
         }
 
         public void ClearTrailHistory()
@@ -202,7 +219,11 @@ namespace Babinski.Unity.Visualization
 
             if (_lineMaterial == null)
             {
-                Shader shader = Shader.Find("Sprites/Default");
+                Shader shader = _lineShader;
+                if (shader == null)
+                {
+                    shader = Shader.Find("Sprites/Default");
+                }
                 if (shader == null)
                 {
                     shader = Shader.Find("Hidden/Internal-Colored");

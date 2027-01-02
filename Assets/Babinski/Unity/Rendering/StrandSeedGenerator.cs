@@ -146,10 +146,10 @@ namespace Babinski.Unity.Rendering
                         ? (isFlyaway ? math.lerp(0.0f, 0.12f, u2) : math.lerp(0.05f, 0.42f, u2))
                         : 0.0f;
 
-                    // 毛先の自然な不揃い [0.88, 1.04]
+                    // 毛先の自然な不揃いとレイヤー（外周側をわずかに短くして柔らかい毛先シルエットを作る）
                     float lengthScale = isFlyaway
-                        ? math.lerp(0.88f, 1.02f, u3)
-                        : math.lerp(0.90f, 1.04f, u3);
+                        ? math.lerp(0.86f, 1.03f, u3)
+                        : math.clamp(math.lerp(0.84f, 1.04f, u3) - diskRadius * 0.04f, 0.82f, 1.04f);
 
                     // 主束への引き寄せ強度（ほつれ毛は弱め）
                     float clumpWeight = isFlyaway
@@ -212,20 +212,29 @@ namespace Babinski.Unity.Rendering
                 return;
             }
 
-            NativeArray<int> nearestNeighbor = new NativeArray<int>(curveCount, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+            const int maxNeighbors = 4;
+            int neighborCount = math.min(maxNeighbors, curveCount - 1);
+            NativeArray<int> nearestNeighbors = new NativeArray<int>(curveCount * maxNeighbors, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
             try
             {
                 for (int c = 0; c < curveCount; c++)
                 {
-                    if (curveCount == 1)
+                    int rowBase = c * maxNeighbors;
+                    if (neighborCount <= 0)
                     {
-                        nearestNeighbor[c] = 0;
+                        nearestNeighbors[rowBase + 0] = c;
+                        nearestNeighbors[rowBase + 1] = c;
+                        nearestNeighbors[rowBase + 2] = c;
+                        nearestNeighbors[rowBase + 3] = c;
                         continue;
                     }
 
                     float3 pos = scalpSamples[c].LocalPosition;
-                    int bestIdx = (c + 1) % curveCount;
-                    float bestDistSq = float.PositiveInfinity;
+                    int idx0 = c, idx1 = c, idx2 = c, idx3 = c;
+                    float d0 = float.PositiveInfinity;
+                    float d1 = float.PositiveInfinity;
+                    float d2 = float.PositiveInfinity;
+                    float d3 = float.PositiveInfinity;
 
                     for (int other = 0; other < curveCount; other++)
                     {
@@ -234,21 +243,44 @@ namespace Babinski.Unity.Rendering
                             continue;
                         }
 
-                        float distSq = math.lengthsq(scalpSamples[other].LocalPosition - pos);
-                        if (distSq < bestDistSq)
+                        float distSq = math.distancesq(scalpSamples[other].LocalPosition, pos);
+                        if (distSq < d0)
                         {
-                            bestDistSq = distSq;
-                            bestIdx = other;
+                            d3 = d2; idx3 = idx2;
+                            d2 = d1; idx2 = idx1;
+                            d1 = d0; idx1 = idx0;
+                            d0 = distSq; idx0 = other;
+                        }
+                        else if (distSq < d1)
+                        {
+                            d3 = d2; idx3 = idx2;
+                            d2 = d1; idx2 = idx1;
+                            d1 = distSq; idx1 = other;
+                        }
+                        else if (distSq < d2)
+                        {
+                            d3 = d2; idx3 = idx2;
+                            d2 = distSq; idx2 = other;
+                        }
+                        else if (distSq < d3)
+                        {
+                            d3 = distSq; idx3 = other;
                         }
                     }
 
-                    nearestNeighbor[c] = bestIdx;
+                    nearestNeighbors[rowBase + 0] = idx0;
+                    nearestNeighbors[rowBase + 1] = neighborCount > 1 ? idx1 : idx0;
+                    nearestNeighbors[rowBase + 2] = neighborCount > 2 ? idx2 : idx0;
+                    nearestNeighbors[rowBase + 3] = neighborCount > 3 ? idx3 : idx0;
                 }
 
                 for (int s = 0; s < count; s++)
                 {
                     int curveLocal = s % curveCount;
-                    int neighborLocal = nearestNeighbor[curveLocal];
+                    int layer = s / curveCount;
+                    int neighborLocal = neighborCount > 0
+                        ? nearestNeighbors[curveLocal * maxNeighbors + (layer % neighborCount)]
+                        : curveLocal;
 
                     uint h0 = Hash((uint)s ^ seedSalt);
                     uint h1 = Hash(h0 ^ 0x9E3779B9u);
@@ -262,7 +294,7 @@ namespace Babinski.Unity.Rendering
 
                     // 頭表接線方向（X）へ広く・法線方向（Y）へ薄く分布させ、頭皮の透けを抑える
                     float2 localOffset = new float2((u0 * 2.0f - 1.0f), (u1 * 2.0f - 1.0f) * 0.45f);
-                    float guideBlend = curveCount > 1 ? math.lerp(0.0f, 0.50f, u2) : 0.0f;
+                    float guideBlend = neighborCount > 0 ? math.lerp(0.0f, 0.65f, u2) : 0.0f;
 
                     outputSeeds[startIndex + s] = new StrandSeedGpu
                     {
@@ -282,7 +314,7 @@ namespace Babinski.Unity.Rendering
             }
             finally
             {
-                nearestNeighbor.Dispose();
+                nearestNeighbors.Dispose();
             }
         }
 

@@ -1,3 +1,4 @@
+using Babinski.Physics.Config;
 using Babinski.Unity.Character;
 using Babinski.Unity.Interaction;
 using Babinski.Unity.Rendering;
@@ -22,6 +23,9 @@ namespace Babinski.Unity.Harness
         [SerializeField] private bool _enableGpuStrandPipeline = true;
         [SerializeField] private ComputeShader _strandExpandCompute;
         [SerializeField] private Shader _hairRibbonShader;
+        [SerializeField] private Shader _silhouetteBlackShader;
+        [SerializeField] private Shader _mannequinLitShader;
+        [SerializeField] private Shader _debugLineShader;
         [SerializeField] private Animator _hs2CharacterAnimator;
 
         private void Awake()
@@ -35,6 +39,10 @@ namespace Babinski.Unity.Harness
             runner.SetMotionDriver(motionDriver);
             runner.SetStage2Controller(stage2);
             visualizer.SetRunner(runner);
+            if (_debugLineShader != null)
+            {
+                visualizer.SetLineShader(_debugLineShader);
+            }
 
             // HS2 Humanoid 素体が指定・または子階層に存在する場合は Phase 3 素体パイプラインを自動接続
             Hs2CharacterRigBinding rigBinding = GetComponent<Hs2CharacterRigBinding>();
@@ -47,6 +55,9 @@ namespace Babinski.Unity.Harness
 
             if (targetAnimator != null && targetAnimator.isHuman)
             {
+                CharacterRestPoseUtility.DisableConflictingThirdPartyLookAt(targetAnimator.gameObject);
+                CharacterRestPoseUtility.ApplyRelaxedStandingArmPose(targetAnimator);
+
                 if (rigBinding == null) rigBinding = GetOrAddComponent<Hs2CharacterRigBinding>(gameObject);
                 rigBinding.Configure(targetAnimator);
 
@@ -63,6 +74,7 @@ namespace Babinski.Unity.Harness
             BabinskiHairRenderer hairRenderer = null;
             ScalpBaseHairController baseHairController = null;
             ProceduralHairTieRenderer hairTieRenderer = null;
+            DummyBodyMeshRenderer dummyBodyRenderer = null;
 
             Camera targetCam = ResolveOrCreateCamera();
 
@@ -81,6 +93,10 @@ namespace Babinski.Unity.Harness
 
                 hairRenderer = GetOrAddComponent<BabinskiHairRenderer>(gameObject);
                 hairRenderer.Configure(strandExpand, _hairRibbonShader, targetCam);
+                if (_silhouetteBlackShader != null)
+                {
+                    hairRenderer.SetSilhouetteBlackShader(_silhouetteBlackShader);
+                }
                 if (rigBinding != null && rigBinding.HasResolvedBones)
                 {
                     hairRenderer.SetCharacterRenderersForSilhouette(rigBinding.BodyRenderers);
@@ -88,6 +104,24 @@ namespace Babinski.Unity.Harness
 
                 hairTieRenderer = GetOrAddComponent<ProceduralHairTieRenderer>(gameObject);
                 hairTieRenderer.Configure(runner, strandExpand, hairRenderer);
+                hairTieRenderer.SetShaders(_mannequinLitShader, _silhouetteBlackShader);
+
+                dummyBodyRenderer = GetOrAddComponent<DummyBodyMeshRenderer>(gameObject);
+                dummyBodyRenderer.Configure(runner, hairRenderer, _mannequinLitShader, _silhouetteBlackShader);
+
+                if (rigBinding != null && rigBinding.HasResolvedBones &&
+                    rigBinding.TryRefreshMatchedCharacterHairAppearance(
+                        out StudioHairAppearancePreset matchedHair,
+                        out string matchedHairSource))
+                {
+                    StudioPresetBridge.ApplyHairAppearance(matchedHair, hairRenderer, hairTieRenderer);
+                    Debug.Log(
+                        $"[Babinski Bootstrap] Auto-matched hair color from '{matchedHairSource}': " +
+                        $"Base=({matchedHair.BaseColor.R:F3}, {matchedHair.BaseColor.G:F3}, {matchedHair.BaseColor.B:F3}), " +
+                        $"Tip=({matchedHair.TipColor.R:F3}, {matchedHair.TipColor.G:F3}, {matchedHair.TipColor.B:F3}), " +
+                        $"Spec1=({matchedHair.PrimarySpecColor.R:F3}, {matchedHair.PrimarySpecColor.G:F3}, {matchedHair.PrimarySpecColor.B:F3}).",
+                        this);
+                }
 
                 // GPU ヘア描画が有効な構成では背景色管理を BabinskiHairRenderer 側へ一本化し、ガイドロッドを非表示にする
                 visualizer.ManageCameraBackground = false;
@@ -111,7 +145,7 @@ namespace Babinski.Unity.Harness
             }
 
             stage2.Configure(runner, rigBinding, humanoidMotion, lookAtIk, orbitCamera, targetCam, hud);
-            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer, stage2);
+            hud.Configure(runner, visualizer, orbitCamera, strandExpand, hairRenderer, baseHairController, hairTieRenderer, stage2, dummyBodyRenderer);
         }
 
         private Camera ResolveOrCreateCamera()
