@@ -421,7 +421,7 @@ Shader "Babinski/URP/HairRibbon"
             float absCross = abs(uAcross * 2.0 - 1.0);
             float edgeProfile = (regionKind > 0.5)
                 ? (1.0 - smoothstep(0.82, 1.0, absCross) * 0.16)
-                : (1.0 - smoothstep(0.56, 1.0, absCross) * 0.40);
+                : (1.0 - smoothstep(0.76, 1.0, absCross) * 0.22);
             float stableFade = lerp(1.0, coverageFade, 0.12);
             float tipFade = (regionKind > 0.5)
                 ? smoothstep(1.0, 0.96, vCoord)
