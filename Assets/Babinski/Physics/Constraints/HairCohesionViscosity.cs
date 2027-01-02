@@ -14,7 +14,7 @@ namespace Babinski.Physics.Constraints
     /// - 半陰解法の無条件安定係数 (k_c * dt^2)/(1 + k_c * dt^2), (gamma * dt)/(1 + gamma * dt) を適用
     /// - パック半径デッドゾーン R_rest(u) = r_rod(u) * sqrt(R / 0.78) * HairCohesionRestRadiusScale により
     ///   ロッド本数非依存かつ自然な体積厚みを保持
-    /// - 最後にアクティブ可動ロッド間で質量加重平均変位を減算し、Sum(m_r * netDelta_r) == 0 を厳密保証する
+    /// - 最後にアクティブ可動ロッド間で質量加重平均変位を減算し、倍精度中間値上で Sum(m_r * netDelta_r) == 0 を保存して float3 へ書き戻す
     /// </summary>
     public static class HairCohesionViscosity
     {
@@ -204,6 +204,8 @@ namespace Babinski.Physics.Constraints
                 double sumMassActive = 0.0;
                 double3 sumMomentumDelta = double3.zero;
                 double cBaseFade = cFactorBase * rootFade;
+                double vRadBaseFade = vRadFactorBase * rootFade;
+                double vShearBaseFade = vShearFactorBase * rootFade;
 
                 for (int r = 0; r < rodCount; r++)
                 {
@@ -215,7 +217,22 @@ namespace Babinski.Physics.Constraints
                     }
 
                     int idx = buffers.GetNodeIndex(r, i);
-                    double m = 1.0 / (double)buffers.InvMasses[idx];
+                    float invM = buffers.InvMasses[idx];
+                    if (invM <= 0.0f || !math.isfinite(invM))
+                    {
+                        buffers.CohesionScratchWeights[r] = 0.0;
+                        buffers.CohesionScratchDeltas[r] = double3.zero;
+                        continue;
+                    }
+
+                    double m = 1.0 / (double)invM;
+                    if (!math.isfinite(m))
+                    {
+                        buffers.CohesionScratchWeights[r] = 0.0;
+                        buffers.CohesionScratchDeltas[r] = double3.zero;
+                        continue;
+                    }
+
                     double3 p = buffers.Positions[idx];
                     double3 prevP = buffers.PrevPositions[idx];
                     double3 delta = double3.zero;
@@ -238,11 +255,11 @@ namespace Babinski.Physics.Constraints
                     {
                         double3 relTan = math.dot(relDx, tHat) * tHat;
                         double3 relRad = relDx - relTan;
-                        delta -= relRad * (vRadFactorBase * s) + relTan * (vShearFactorBase * s);
+                        delta -= relRad * (vRadBaseFade * s) + relTan * (vShearBaseFade * s);
                     }
                     else
                     {
-                        delta -= relDx * (vRadFactorBase * s);
+                        delta -= relDx * (vRadBaseFade * s);
                     }
 
                     buffers.CohesionScratchDeltas[r] = delta;
@@ -250,13 +267,18 @@ namespace Babinski.Physics.Constraints
                     sumMomentumDelta += m * delta;
                 }
 
-                if (sumMassActive <= 0.0)
+                if (sumMassActive <= 0.0 || !math.isfinite(sumMassActive))
                 {
                     continue;
                 }
 
-                // Pass 4: 質量加重平均補正を減算して厳密に線形運動量を保存して反映
+                // Pass 4: 質量加重平均補正を減算して倍精度中間値上で線形運動量を保存して反映
                 double3 meanDelta = sumMomentumDelta / sumMassActive;
+                if (!math.all(math.isfinite(meanDelta)))
+                {
+                    continue;
+                }
+
                 for (int r = 0; r < rodCount; r++)
                 {
                     if (buffers.CohesionScratchWeights[r] <= 0.0)
@@ -265,10 +287,17 @@ namespace Babinski.Physics.Constraints
                     }
 
                     double3 netDelta = buffers.CohesionScratchDeltas[r] - meanDelta;
-                    if (math.lengthsq(netDelta) > 0.0)
+                    if (!math.all(math.isfinite(netDelta)) || math.lengthsq(netDelta) <= 0.0)
                     {
-                        int idx = buffers.GetNodeIndex(r, i);
-                        buffers.Positions[idx] = (float3)((double3)buffers.Positions[idx] + netDelta);
+                        continue;
+                    }
+
+                    int idx = buffers.GetNodeIndex(r, i);
+                    float3 oldPos = buffers.Positions[idx];
+                    float3 newPos = (float3)((double3)oldPos + netDelta);
+                    if (math.any(newPos != oldPos))
+                    {
+                        buffers.Positions[idx] = newPos;
                         anyMoved = true;
                     }
                 }
