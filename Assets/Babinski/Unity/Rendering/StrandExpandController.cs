@@ -157,6 +157,7 @@ namespace Babinski.Unity.Rendering
         private int _bufferReallocationCount;
         private Bounds _worldBounds = new Bounds(new Vector3(0.0f, 1.25f, 0.0f), new Vector3(2.0f, 2.0f, 2.0f));
         private bool _hasValidOutput;
+        private bool _hasValidBundleSpine;
 
         public PonytailSimulationRunner Runner => _runner;
         public ComputeShader ExpandComputeShader => _expandComputeShader;
@@ -554,21 +555,22 @@ namespace Babinski.Unity.Rendering
         }
 
         /// <summary>
-        /// ガイドロッド群から Huber 重み付き外れ値耐性のある毛束中心線（Bundle Spine）を Zero-GC で算出する。
+        /// ガイドロッド群から Cauchy 型減衰重み 1/(1+d/0.08) による外れ値耐性のある毛束中心線（Bundle Spine）を Zero-GC で算出する。
         /// 肩で分かれた単独ロッドに引きずられず、主流の毛束軸・RMS 半径・拡散度を返す。
+        /// 入力無効または出力長不足の場合は false を返す。
         /// </summary>
-        public static void ComputeBundleSpineZeroGc(PonytailState state, NativeArray<BundleSpineNodeGpu> outputSpine)
+        public static bool ComputeBundleSpineZeroGc(PonytailState state, NativeArray<BundleSpineNodeGpu> outputSpine)
         {
             if (state == null || !state.IsCreated || !outputSpine.IsCreated)
             {
-                return;
+                return false;
             }
 
             int rodCount = state.RodCount;
             int nodesPerRod = state.NodesPerRod;
             if (rodCount <= 0 || nodesPerRod <= 0 || outputSpine.Length < nodesPerRod)
             {
-                return;
+                return false;
             }
 
             float restRadius = math.max(0.018f, state.MaxCollisionRadius * 2.2f);
@@ -598,6 +600,7 @@ namespace Babinski.Unity.Rendering
                 float3 center = weightTotal > 1e-6f ? (weightedSum / weightTotal) : rawMean;
 
                 float weightedDistSq = 0.0f;
+                float weightTotalDist = 0.0f;
                 for (int r = 0; r < rodCount; r++)
                 {
                     float3 p = state.Positions[state.GetNodeIndex(r, i)];
@@ -605,9 +608,10 @@ namespace Babinski.Unity.Rendering
                     float dist = math.length(d);
                     float w = 1.0f / (1.0f + dist / 0.08f);
                     weightedDistSq += w * math.dot(d, d);
+                    weightTotalDist += w;
                 }
 
-                float rmsRadius = math.max(0.008f, weightTotal > 1e-6f ? math.sqrt(weightedDistSq / weightTotal) : 0.008f);
+                float rmsRadius = math.max(0.008f, weightTotalDist > 1e-6f ? math.sqrt(weightedDistSq / weightTotalDist) : 0.008f);
                 float spread = math.clamp((rmsRadius - restRadius) / 0.06f, 0.0f, 1.5f);
 
                 outputSpine[i] = new BundleSpineNodeGpu
@@ -647,6 +651,8 @@ namespace Babinski.Unity.Rendering
                 node.Tangent = tangent;
                 outputSpine[i] = node;
             }
+
+            return true;
         }
 
         private void UploadGuideNodesAndUpdateBoundsZeroGc(PonytailState state, int baseGuideCount)
@@ -694,10 +700,14 @@ namespace Babinski.Unity.Rendering
                 }
             }
 
+            _hasValidBundleSpine = false;
             if (_bundleSpineBuffer != null && _bundleSpineBuffer.IsValid() && _bundleSpineStaging.IsCreated)
             {
-                ComputeBundleSpineZeroGc(state, _bundleSpineStaging);
-                _bundleSpineBuffer.SetData(_bundleSpineStaging, 0, 0, nodesPerRod);
+                if (ComputeBundleSpineZeroGc(state, _bundleSpineStaging))
+                {
+                    _bundleSpineBuffer.SetData(_bundleSpineStaging, 0, 0, nodesPerRod);
+                    _hasValidBundleSpine = true;
+                }
             }
 
             int totalGuideNodes = state.TotalNodeCount;
@@ -735,7 +745,7 @@ namespace Babinski.Unity.Rendering
             _expandComputeShader.SetBuffer(_expandKernel, GuideNodesId, _guideNodeBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, StrandSeedsId, _strandSeedBuffer);
             _expandComputeShader.SetBuffer(_expandKernel, RibbonPointsId, _ribbonPointBuffer);
-            if (_bundleSpineBuffer != null && _bundleSpineBuffer.IsValid())
+            if (_hasValidBundleSpine && _bundleSpineBuffer != null && _bundleSpineBuffer.IsValid())
             {
                 _expandComputeShader.SetBuffer(_expandKernel, BundleSpineId, _bundleSpineBuffer);
                 _expandComputeShader.SetInt(BundleSpineNodeCountId, state.NodesPerRod);
@@ -851,6 +861,7 @@ namespace Babinski.Unity.Rendering
             _allocatedMaxStrands = 0;
             _allocatedPointsPerStrand = 0;
             _hasValidOutput = false;
+            _hasValidBundleSpine = false;
         }
 
         private static void VerifyStructStrides()

@@ -26,6 +26,7 @@ namespace Babinski.Unity.Editor
         public int Height;
         public float SettleSeconds;
         public double TimeoutSeconds;
+        public string ValidationError;
 
         public static RenderComparisonOptions Default => new RenderComparisonOptions
         {
@@ -34,7 +35,8 @@ namespace Babinski.Unity.Editor
             Width = 1280,
             Height = 720,
             SettleSeconds = 1.2f,
-            TimeoutSeconds = 180.0
+            TimeoutSeconds = 180.0,
+            ValidationError = string.Empty
         };
     }
 
@@ -279,6 +281,7 @@ namespace Babinski.Unity.Editor
 
                 if (string.IsNullOrWhiteSpace(value))
                 {
+                    AppendValidationError(ref opts, $"Missing or empty value for {key}.");
                     continue;
                 }
 
@@ -290,29 +293,72 @@ namespace Babinski.Unity.Editor
                 {
                     opts.SceneAssetPath = value.Trim();
                 }
-                else if (isWidth && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w))
+                else if (isWidth)
                 {
-                    opts.Width = Mathf.Clamp(w, 320, 3840);
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) && w >= 320 && w <= 3840)
+                    {
+                        opts.Width = w;
+                    }
+                    else
+                    {
+                        AppendValidationError(ref opts, $"Invalid {key} value '{value}'. Allowed range is 320..3840.");
+                    }
                 }
-                else if (isHeight && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h))
+                else if (isHeight)
                 {
-                    opts.Height = Mathf.Clamp(h, 240, 2160);
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) && h >= 240 && h <= 2160)
+                    {
+                        opts.Height = h;
+                    }
+                    else
+                    {
+                        AppendValidationError(ref opts, $"Invalid {key} value '{value}'. Allowed range is 240..2160.");
+                    }
                 }
-                else if (isSettle && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float settle) && float.IsFinite(settle))
+                else if (isSettle)
                 {
-                    opts.SettleSeconds = Mathf.Clamp(settle, 0.2f, 10.0f);
+                    if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float settle) &&
+                        float.IsFinite(settle) && settle >= 0.2f && settle <= 10.0f)
+                    {
+                        opts.SettleSeconds = settle;
+                    }
+                    else
+                    {
+                        AppendValidationError(ref opts, $"Invalid {key} value '{value}'. Allowed range is 0.2..10.0.");
+                    }
                 }
-                else if (isTimeout && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double timeout) && double.IsFinite(timeout))
+                else if (isTimeout)
                 {
-                    opts.TimeoutSeconds = Math.Max(30.0, Math.Min(600.0, timeout));
+                    if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double timeout) &&
+                        double.IsFinite(timeout) && timeout >= 30.0 && timeout <= 600.0)
+                    {
+                        opts.TimeoutSeconds = timeout;
+                    }
+                    else
+                    {
+                        AppendValidationError(ref opts, $"Invalid {key} value '{value}'. Allowed range is 30.0..600.0.");
+                    }
                 }
             }
 
             return opts;
         }
 
+        private static void AppendValidationError(ref RenderComparisonOptions opts, string message)
+        {
+            opts.ValidationError = string.IsNullOrEmpty(opts.ValidationError)
+                ? message
+                : opts.ValidationError + " | " + message;
+        }
+
         private static void StartJob(RenderComparisonOptions opts, bool exitOnComplete)
         {
+            if (!string.IsNullOrEmpty(opts.ValidationError))
+            {
+                WriteFailureAndExitNow(opts, exitOnComplete, 1, $"Invalid CLI arguments: {opts.ValidationError}");
+                return;
+            }
+
             if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null)
             {
                 WriteFailureAndExitNow(opts, exitOnComplete, 2, "Render comparison requires a real GPU (-nographics is not supported).");
@@ -322,6 +368,16 @@ namespace Babinski.Unity.Editor
             if (string.IsNullOrWhiteSpace(opts.OutputDirectory))
             {
                 WriteFailureAndExitNow(opts, exitOnComplete, 1, "Output directory is empty.");
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(opts.OutputDirectory);
+            }
+            catch (Exception ex)
+            {
+                WriteFailureAndExitNow(opts, exitOnComplete, 1, $"Failed to create output directory '{opts.OutputDirectory}': {ex.Message}");
                 return;
             }
 
@@ -346,8 +402,6 @@ namespace Babinski.Unity.Editor
                 EditorSceneManager.OpenScene(sceneResult.SavedScenePath, OpenSceneMode.Single);
             }
 
-            Directory.CreateDirectory(opts.OutputDirectory);
-
             _options = opts;
             _exitOnComplete = exitOnComplete;
             _startUtcTicks = DateTime.UtcNow.Ticks;
@@ -369,7 +423,23 @@ namespace Babinski.Unity.Editor
         private static void RestoreStateFromSession()
         {
             string json = SessionState.GetString(KeyOptionsJson, string.Empty);
-            _options = string.IsNullOrEmpty(json) ? RenderComparisonOptions.Default : JsonUtility.FromJson<RenderComparisonOptions>(json);
+            if (string.IsNullOrEmpty(json))
+            {
+                _options = RenderComparisonOptions.Default;
+            }
+            else
+            {
+                try
+                {
+                    _options = JsonUtility.FromJson<RenderComparisonOptions>(json);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[Babinski RenderCompare] Failed to restore options from SessionState: {ex.Message}. Using defaults.");
+                    _options = RenderComparisonOptions.Default;
+                }
+            }
+
             _exitOnComplete = SessionState.GetBool(KeyExitOnComplete, false);
             string ticksStr = SessionState.GetString(KeyStartUtcTicks, string.Empty);
             _startUtcTicks = long.TryParse(ticksStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks)
@@ -408,15 +478,13 @@ namespace Babinski.Unity.Editor
                     }
 
                     string exitTicksStr = SessionState.GetString(KeyExitRequestedUtcTicks, string.Empty);
-                    if (long.TryParse(exitTicksStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long exitTicks))
+                    bool ticksValid = long.TryParse(exitTicksStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long exitTicks);
+                    if (!ticksValid || TimeSpan.FromTicks(DateTime.UtcNow.Ticks - exitTicks).TotalSeconds > EditModeExitFallbackSeconds)
                     {
-                        if (TimeSpan.FromTicks(DateTime.UtcNow.Ticks - exitTicks).TotalSeconds > EditModeExitFallbackSeconds)
-                        {
-                            int exitCode = SessionState.GetInt(KeyPendingBatchExitCode, 0);
-                            ClearSessionState();
-                            UnregisterEditorHooks();
-                            EditorApplication.Exit(exitCode);
-                        }
+                        int exitCode = SessionState.GetInt(KeyPendingBatchExitCode, 0);
+                        ClearSessionState();
+                        UnregisterEditorHooks();
+                        EditorApplication.Exit(exitCode);
                     }
 
                     return;
@@ -786,6 +854,7 @@ namespace Babinski.Unity.Editor
         private static void CompleteJob()
         {
             RestoreCameraOverrides();
+            _legacyReferencePixels = null;
             if (_hairRenderer != null)
             {
                 _hairRenderer.ApplyHighlightCurvePreset(HairHighlightCurvePreset.LegacyDefault);
@@ -817,6 +886,7 @@ namespace Babinski.Unity.Editor
                     {
                         failures.Add("Missing legacy equivalence diff metrics.");
                     }
+                    // GPU ドライバ間の 1-LSB 丸め差は許容しつつ、実シェーダ分岐ズレは即座に検知する閾値
                     else if (s.DiffVsLegacy.MaxChannelDiff > 1 || s.DiffVsLegacy.MeanAbsDiffNormalized >= 0.0005f)
                     {
                         failures.Add($"Legacy equivalence failed: maxChDiff={s.DiffVsLegacy.MaxChannelDiff}, meanAbs={s.DiffVsLegacy.MeanAbsDiffNormalized:F6}.");
@@ -862,6 +932,7 @@ namespace Babinski.Unity.Editor
         {
             ReleaseCaptureHook();
             RestoreCameraOverrides();
+            _legacyReferencePixels = null;
 
             if (_report == null) _report = CreateInitialReport(_options);
             _report.Status = "FAILED";
@@ -950,9 +1021,13 @@ namespace Babinski.Unity.Editor
 
         private static void RestoreCameraOverrides()
         {
-            if (_overrodeTaa && _cameraData != null)
+            if (_overrodeTaa)
             {
-                _cameraData.antialiasing = _savedAntialiasing;
+                if (_cameraData != null)
+                {
+                    _cameraData.antialiasing = _savedAntialiasing;
+                }
+
                 _overrodeTaa = false;
             }
 

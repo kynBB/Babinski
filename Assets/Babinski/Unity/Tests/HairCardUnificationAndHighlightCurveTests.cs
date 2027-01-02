@@ -147,7 +147,7 @@ namespace Babinski.Unity.Tests
                     }
                 }
 
-                StrandExpandController.ComputeBundleSpineZeroGc(state, spineTight);
+                Assert.IsTrue(StrandExpandController.ComputeBundleSpineZeroGc(state, spineTight));
                 for (int i = 0; i < nodes; i++)
                 {
                     Assert.IsTrue(math.all(math.isfinite(spineTight[i].Center)));
@@ -161,7 +161,7 @@ namespace Babinski.Unity.Tests
                 // 2. 1 本だけ大きく外れ値（+0.50m X）へ飛んでも Huber 重みで中心線が引きずられにくいこと
                 int tipIdx = state.GetNodeIndex(0, nodes - 1);
                 state.Positions[tipIdx] = new float3(0.50f, 1.5f - (nodes - 1) * 0.02f, 0.0f);
-                StrandExpandController.ComputeBundleSpineZeroGc(state, spineOutlier);
+                Assert.IsTrue(StrandExpandController.ComputeBundleSpineZeroGc(state, spineOutlier));
                 float naiveMeanX = 0.50f / rods;
                 Assert.Less(spineOutlier[nodes - 1].Center.x, naiveMeanX * 0.70f, "Huber weighting must resist a single outlier rod.");
 
@@ -177,7 +177,7 @@ namespace Babinski.Unity.Tests
                     }
                 }
 
-                StrandExpandController.ComputeBundleSpineZeroGc(state, spineFanned);
+                Assert.IsTrue(StrandExpandController.ComputeBundleSpineZeroGc(state, spineFanned));
                 Assert.Greater(spineFanned[nodes - 1].Radius, spineTight[nodes - 1].Radius + 0.05f);
                 Assert.Greater(spineFanned[nodes - 1].Spread, spineTight[nodes - 1].Spread + 0.5f);
             }
@@ -362,13 +362,15 @@ namespace Babinski.Unity.Tests
                 "-babinskiSettleSeconds=2.5",
                 "-babinskiTimeoutSeconds=300"
             });
+            Assert.IsTrue(string.IsNullOrEmpty(defaults.ValidationError));
+            Assert.IsTrue(string.IsNullOrEmpty(parsed.ValidationError));
             Assert.AreEqual("Logs/CustomCmp", parsed.OutputDirectory);
             Assert.AreEqual(1920, parsed.Width);
             Assert.AreEqual(1080, parsed.Height);
             Assert.AreEqual(2.5f, parsed.SettleSeconds, 1e-4f);
             Assert.AreEqual(300.0, parsed.TimeoutSeconds, 1e-4);
 
-            RenderComparisonOptions clamped = BabinskiRenderComparisonCli.ParseCommandLineArgs(new[]
+            RenderComparisonOptions invalid = BabinskiRenderComparisonCli.ParseCommandLineArgs(new[]
             {
                 "-babinskiOutDir=Logs/AliasCmp",
                 "-babinskiWidth=10",
@@ -376,11 +378,12 @@ namespace Babinski.Unity.Tests
                 "-babinskiSettleSeconds=NaN",
                 "-babinskiTimeoutSeconds=1"
             });
-            Assert.AreEqual("Logs/AliasCmp", clamped.OutputDirectory);
-            Assert.AreEqual(320, clamped.Width);
-            Assert.AreEqual(2160, clamped.Height);
-            Assert.AreEqual(defaults.SettleSeconds, clamped.SettleSeconds, 1e-4f);
-            Assert.AreEqual(30.0, clamped.TimeoutSeconds, 1e-4);
+            Assert.AreEqual("Logs/AliasCmp", invalid.OutputDirectory);
+            Assert.IsFalse(string.IsNullOrEmpty(invalid.ValidationError), "Invalid/out-of-range CLI arguments must populate ValidationError.");
+            StringAssert.Contains("-babinskiWidth", invalid.ValidationError);
+            StringAssert.Contains("-babinskiHeight", invalid.ValidationError);
+            StringAssert.Contains("-babinskiSettleSeconds", invalid.ValidationError);
+            StringAssert.Contains("-babinskiTimeoutSeconds", invalid.ValidationError);
         }
     }
 }

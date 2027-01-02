@@ -125,6 +125,7 @@ namespace Babinski.Unity.Rendering
         private Texture2D _highlightCurveLutTex;
         private Color[] _highlightCurveScratchPixels;
         private bool _highlightCurveDirty = true;
+        private HairHighlightCurvePreset _lastValidatedPreset = HairHighlightCurvePreset.LegacyDefault;
 
         public StrandExpandController ExpandController => _expandController;
 
@@ -264,7 +265,7 @@ namespace Babinski.Unity.Rendering
 
         public AnimationCurve HighlightCurve
         {
-            get => _highlightCurve;
+            get => HairHighlightCurveUtility.CloneCurveOrNull(_highlightCurve);
             set
             {
                 _highlightCurve = HairHighlightCurveUtility.CloneCurveOrNull(value);
@@ -298,6 +299,7 @@ namespace Babinski.Unity.Rendering
             _highlightSecondaryCurveMix = cfg.SecondaryCurveMix;
             _useHighlightCurveTex = cfg.UseCurveTexture;
             _highlightCurve = HairHighlightCurveUtility.BuildPresetCurve(preset);
+            _lastValidatedPreset = preset;
             _highlightCurveDirty = true;
         }
 
@@ -305,6 +307,7 @@ namespace Babinski.Unity.Rendering
         {
             HairHighlightCurveConfig cfg = config.Sanitized();
             _highlightCurvePreset = HairHighlightCurvePreset.Custom;
+            _lastValidatedPreset = HairHighlightCurvePreset.Custom;
             _highlightCurveBlend = cfg.Blend;
             _highlightPositionOffset = cfg.PositionOffset;
             _highlightBandWidth = cfg.BandWidth;
@@ -482,6 +485,8 @@ namespace Babinski.Unity.Rendering
             }
 
             _propertyBlock = new MaterialPropertyBlock();
+            _lastValidatedPreset = _highlightCurvePreset;
+            EnsureHighlightCurveLutAllocated();
             EnsureIndirectBufferAllocated();
             RebuildRuntimeMaterialIfNeeded(forceRecreate: false);
         }
@@ -505,6 +510,18 @@ namespace Babinski.Unity.Rendering
             _opacity = math.clamp(_opacity, 0.1f, 1.0f);
             _bundleNormalCohesion = math.clamp(_bundleNormalCohesion, 0.0f, 1.0f);
             _cardSurfaceAlign = math.clamp(_cardSurfaceAlign, 0.0f, 1.0f);
+            if (_highlightCurvePreset != _lastValidatedPreset)
+            {
+                if (_highlightCurvePreset != HairHighlightCurvePreset.Custom)
+                {
+                    ApplyHighlightCurvePreset(_highlightCurvePreset);
+                }
+                else
+                {
+                    _lastValidatedPreset = _highlightCurvePreset;
+                }
+            }
+
             HairHighlightCurveConfig curveCfg = GetCurrentHighlightCurveConfig();
             _highlightCurveBlend = curveCfg.Blend;
             _highlightPositionOffset = curveCfg.PositionOffset;
@@ -585,6 +602,7 @@ namespace Babinski.Unity.Rendering
                 _propertyBlock.SetInt(GuideNodesPerRodId, guideNodesPerRod);
             }
 
+            // _BabinskiHasBundleSpine=0 のときシェーダ側で _BabinskiBundleSpine の参照自体をスキップする
             GraphicsBuffer spineBuffer = _expandController.BundleSpineBuffer;
             int spineCount = _expandController.BundleSpineNodeCount;
             bool hasSpine = spineBuffer != null && spineBuffer.IsValid() && spineCount >= 2;
@@ -703,7 +721,7 @@ namespace Babinski.Unity.Rendering
             ReleaseHighlightCurveLut();
         }
 
-        private void EnsureAndUpdateHighlightCurveLut()
+        private void EnsureHighlightCurveLutAllocated()
         {
             const int width = HairHighlightCurveUtility.DefaultLutResolution;
             if (_highlightCurveLutTex == null)
@@ -723,7 +741,12 @@ namespace Babinski.Unity.Rendering
                 _highlightCurveScratchPixels = new Color[width];
                 _highlightCurveDirty = true;
             }
+        }
 
+        private void EnsureAndUpdateHighlightCurveLut()
+        {
+            // Awake で事前確保済みのため通常フレームは Zero-GC / Texture2D 確保ゼロ
+            EnsureHighlightCurveLutAllocated();
             if (_highlightCurveDirty)
             {
                 HairHighlightCurveUtility.BakeCurveToTexture(_highlightCurve, _highlightCurveLutTex, _highlightCurveScratchPixels);
