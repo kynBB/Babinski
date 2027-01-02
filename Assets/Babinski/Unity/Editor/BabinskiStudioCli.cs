@@ -1143,14 +1143,17 @@ namespace Babinski.Unity.Editor
             }
 
             string trimmed = raw.Trim();
-            // 数値文字列（例: "1"）を Enum.TryParse が受理するのを防ぐ
-            if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            string[] names = Enum.GetNames(typeof(CameraViewPreset));
+            for (int i = 0; i < names.Length; i++)
             {
-                return false;
+                if (trimmed.Equals(names[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    preset = (CameraViewPreset)Enum.Parse(typeof(CameraViewPreset), names[i]);
+                    return true;
+                }
             }
 
-            return Enum.TryParse(trimmed, ignoreCase: true, out preset) &&
-                   Enum.IsDefined(typeof(CameraViewPreset), preset);
+            return false;
         }
 
         /// <summary>

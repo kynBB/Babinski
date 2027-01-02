@@ -655,6 +655,11 @@ namespace Babinski.Unity.Tests
             numericCam.GifOnly = true;
             numericCam.GifCamera = "1";
             Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(numericCam, out _));
+
+            CaptureCliOptions commaCam = CaptureCliOptions.Default;
+            commaCam.GifOnly = true;
+            commaCam.GifCamera = "Side, ThreeQuarter";
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(commaCam, out _));
         }
 
         [Test]
