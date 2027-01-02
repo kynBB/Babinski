@@ -353,14 +353,14 @@ namespace Babinski.Unity.Rendering
                 float u2 = HashToUnitFloat(h2);
                 float u3 = HashToUnitFloat(h3);
 
-                // 層化横分布で束幅内を均一に埋め、厚み方向（Y）は薄く丸みを持たせる
+                // 層化横分布で束幅内を均一に埋め、厚み方向（Y）のばらつきを抑えて滑らかなアニメ調毛束にする
                 float stratumX = ((layer + u0) / math.max(1, strandsPerLock)) * 2.0f - 1.0f;
                 float edgeSoften = 1.0f - 0.14f * stratumX * stratumX;
-                float yArch = math.sqrt(math.max(0.0f, 1.0f - stratumX * stratumX)) * 0.55f + (u1 - 0.5f) * 0.50f;
-                float2 localOffset = new float2(stratumX * edgeSoften, math.clamp(yArch, -0.45f, 1.0f));
+                float yArch = math.sqrt(math.max(0.0f, 1.0f - stratumX * stratumX)) * 0.50f + (u1 - 0.5f) * 0.24f;
+                float2 localOffset = new float2(stratumX * edgeSoften, math.clamp(yArch, -0.35f, 0.90f));
 
-                float lengthScale = math.lerp(0.86f, 1.04f, u2) - math.abs(stratumX) * 0.05f;
-                lengthScale = math.clamp(lengthScale, 0.82f, 1.04f);
+                float lengthScale = math.lerp(0.90f, 1.03f, u2) - math.abs(stratumX) * 0.07f;
+                lengthScale = math.clamp(lengthScale, 0.84f, 1.04f);
 
                 outputSeeds[startIndex + s] = new StrandSeedGpu
                 {

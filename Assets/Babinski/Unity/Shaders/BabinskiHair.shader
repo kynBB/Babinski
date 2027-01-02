@@ -9,20 +9,20 @@ Shader "Babinski/URP/HairRibbon"
 
         [Header(Kajiya Kay Dual Specular)]
         _PrimarySpecColor ("Primary Specular Color (White)", Color) = (0.95, 0.96, 1.0, 1.0)
-        _PrimarySpecShift ("Primary Tangent Shift", Range(-0.5, 0.5)) = -0.08
-        _PrimarySpecExponent ("Primary Specular Exponent", Range(8.0, 256.0)) = 148.0
-        _PrimarySpecIntensity ("Primary Specular Intensity", Range(0.0, 2.0)) = 0.28
+        _PrimarySpecShift ("Primary Tangent Shift", Range(-0.5, 0.5)) = -0.06
+        _PrimarySpecExponent ("Primary Specular Exponent", Range(8.0, 256.0)) = 80.0
+        _PrimarySpecIntensity ("Primary Specular Intensity", Range(0.0, 2.0)) = 0.56
 
         _SecondarySpecColor ("Secondary Specular Tint", Color) = (0.85, 0.62, 0.48, 1.0)
-        _SecondarySpecShift ("Secondary Tangent Shift", Range(-0.5, 0.5)) = 0.12
-        _SecondarySpecExponent ("Secondary Specular Exponent", Range(4.0, 128.0)) = 48.0
-        _SecondarySpecIntensity ("Secondary Specular Intensity", Range(0.0, 2.0)) = 0.16
-        _SpecShiftJitter ("Per Strand Shift Jitter", Range(0.0, 0.25)) = 0.015
+        _SecondarySpecShift ("Secondary Tangent Shift", Range(-0.5, 0.5)) = 0.10
+        _SecondarySpecExponent ("Secondary Specular Exponent", Range(4.0, 128.0)) = 32.0
+        _SecondarySpecIntensity ("Secondary Specular Intensity", Range(0.0, 2.0)) = 0.24
+        _SpecShiftJitter ("Per Strand Shift Jitter", Range(0.0, 0.25)) = 0.012
 
         [Header(Marschner TT Backlight Transmission)]
         _TransmissionColor ("Transmission Tint", Color) = (0.95, 0.58, 0.36, 1.0)
         _TransmissionPower ("Transmission Focus Power", Range(1.0, 16.0)) = 4.5
-        _TransmissionIntensity ("Transmission Intensity", Range(0.0, 2.0)) = 0.20
+        _TransmissionIntensity ("Transmission Intensity", Range(0.0, 2.0)) = 0.14
 
         [Header(Self Occlusion and Wetness)]
         _RootOcclusion ("Root Occlusion", Range(0.0, 1.0)) = 0.46
@@ -339,10 +339,12 @@ Shader "Babinski/URP/HairRibbon"
             }
 
             float absCross = abs(uAcross * 2.0 - 1.0);
-            float edgeProfile = 1.0 - smoothstep(0.68, 1.0, absCross) * 0.25;
-            float stableFade = lerp(1.0, coverageFade, 0.25);
-            float tipFade = smoothstep(1.0, 0.94, vCoord);
-            float rootFade = (regionKind > 0.5) ? smoothstep(0.0, 0.03, vCoord) : 1.0;
+            float edgeProfile = 1.0 - smoothstep(0.82, 1.0, absCross) * 0.16;
+            float stableFade = lerp(1.0, coverageFade, 0.12);
+            float tipFade = smoothstep(1.0, 0.96, vCoord);
+            float rootFade = (regionKind > 1.5)
+                ? smoothstep(0.0, 0.18, vCoord)
+                : ((regionKind > 0.5) ? smoothstep(0.0, 0.04, vCoord) : 1.0);
             return saturate((half)(stableFade * edgeProfile * tipFade * rootFade) * _Opacity);
         }
 
@@ -440,16 +442,17 @@ Shader "Babinski/URP/HairRibbon"
                 half shadowAtten = light.distanceAttenuation * light.shadowAttenuation;
                 half3 radiance = light.color * shadowAtten;
 
-                // 1. 3D マクロ法線ベースの滑らかな拡散陰影＋多重散乱シャドウ彩度維持
+                // 1. 3D マクロ法線ベースの滑らかな拡散陰影＋多重散乱シャドウ彩度維持（アニメ調 MToon 調和ランプ）
                 float dotTL = dot(tangentWS, L);
                 float sinTL = sqrt(saturate(1.0 - dotTL * dotTL));
                 float ndotl = dot(shadingNormalWS, L);
                 float halfLambert = saturate(ndotl * 0.5 + 0.5);
                 float wrapNdotL = saturate((ndotl + _DiffuseWrap) / (1.0 + _DiffuseWrap));
-                float diffuseTerm = lerp(wrapNdotL, sinTL * lerp(0.32, 1.0, halfLambert), 0.28);
+                float rawDiffuseTerm = lerp(wrapNdotL, sinTL * lerp(0.32, 1.0, halfLambert), 0.24);
+                float diffuseTerm = lerp(rawDiffuseTerm, smoothstep(0.08, 0.72, rawDiffuseTerm), 0.35);
 
-                half3 richShadowAlbedo = pow(max(baseAlbedo, (half3)1e-4), (half)1.28) * (half)1.15;
-                half3 diffuseAlbedo = lerp(richShadowAlbedo, baseAlbedo, (half)smoothstep(0.12, 0.78, diffuseTerm));
+                half3 richShadowAlbedo = pow(max(baseAlbedo, (half3)1e-4), (half)1.35) * (half)1.08;
+                half3 diffuseAlbedo = lerp(richShadowAlbedo, baseAlbedo, (half)smoothstep(0.14, 0.80, diffuseTerm));
                 half3 diffuse = diffuseAlbedo * (half)diffuseTerm * radiance * occlusion;
 
                 // 2. Kajiya-Kay Dual Specular（滑らかな天使の輪＋毛束単位の微シフト）
@@ -457,28 +460,32 @@ Shader "Babinski/URP/HairRibbon"
                 float3 tPrimary = BabinskiShiftTangent(tangentWS, specNormalWS, _PrimarySpecShift + jitter);
                 float3 tSecondary = BabinskiShiftTangent(tangentWS, specNormalWS, _SecondarySpecShift + jitter * 1.15);
 
-                float wetSpecBoost = lerp(1.0, 1.60, wetness);
-                float wetExpBoost = lerp(1.0, 1.40, wetness);
+                float wetSpecBoost = lerp(1.0, 1.55, wetness);
+                float wetExpBoost = lerp(1.0, 1.35, wetness);
 
                 float specPrimary = KajiyaKaySpecular(tPrimary, viewDirWS, L, _PrimarySpecExponent * wetExpBoost);
                 float specSecondary = KajiyaKaySpecular(tSecondary, viewDirWS, L, _SecondarySpecExponent);
 
-                half3 scatterTint = lerp(baseAlbedo, sqrt(max(baseAlbedo, (half3)1e-4)), (half)0.45);
+                // 色相を維持した飽和ハイライトティント（Linear sqrt による灰紫への白濁退色を解消）
+                half maxAlbedo = max(baseAlbedo.r, max(baseAlbedo.g, max(baseAlbedo.b, (half)1e-4)));
+                half3 pureHue = baseAlbedo / maxAlbedo;
+                half baseAlbedoLum = dot(baseAlbedo, half3(0.2126, 0.7152, 0.0722));
+                half3 scatterTint = lerp(baseAlbedo, pureHue * max(baseAlbedoLum * (half)2.2, (half)0.18), (half)0.45);
                 half3 primaryColor = _PrimarySpecColor.rgb * (_PrimarySpecIntensity * wetSpecBoost);
                 half3 secondaryColor = (_SecondarySpecColor.rgb * scatterTint) * (_SecondarySpecIntensity * lerp(1.0, 0.78, wetness));
                 half specAtten = (half)(sinTL * smoothstep(-0.18, 0.52, dot(specNormalWS, L)));
                 half3 specular = (primaryColor * (half)specPrimary + secondaryColor * (half)specSecondary) * radiance * lerp(occlusion, (half)1.0, (half)0.45) * specAtten;
 
-                // 3. Marschner 近似 透過（TT）バックライト項＋微細なフレネルリム分離
+                // 3. Marschner 近似 透過（TT）バックライト項＋逆光グレーズ角限定の飽和フレネルリム
                 float backAlign = saturate(dot(viewDirWS, -L));
                 float ttLobe = pow(max(backAlign, 1e-4), _TransmissionPower) * lerp(0.35, 1.0, sinTL);
                 float tipTransmission = lerp(0.55, 1.0, smoothstep(0.25, 0.95, vCoord));
-                half3 transRadiance = light.color * light.distanceAttenuation * lerp((half)0.28, (half)1.0, light.shadowAttenuation);
+                half3 transRadiance = light.color * light.distanceAttenuation * lerp((half)0.24, (half)1.0, light.shadowAttenuation);
                 half3 transmission = (_TransmissionColor.rgb * scatterTint) * (_TransmissionIntensity * (half)(ttLobe * tipTransmission)) * transRadiance;
 
                 float ndotv = saturate(dot(shadingNormalWS, viewDirWS));
-                float fresnelRim = pow(max(1.0 - ndotv, 1e-4), 3.6) * smoothstep(-0.25, 0.65, -ndotl);
-                half3 rimGlow = lerp(scatterTint, _PrimarySpecColor.rgb, (half)0.35) * (half)(fresnelRim * 0.22) * transRadiance;
+                float fresnelRim = pow(max(1.0 - ndotv, 1e-4), 4.2) * smoothstep(0.10, 0.78, -ndotl);
+                half3 rimGlow = scatterTint * (half)(fresnelRim * 0.10) * transRadiance;
 
                 return diffuse + specular + transmission + rimGlow;
             }
@@ -510,16 +517,18 @@ Shader "Babinski/URP/HairRibbon"
                 float3 sideWS = SafeNormalize3(input.sideWS, float3(1.0, 0.0, 0.0));
                 float3 faceNormalWS = SafeNormalize3(input.faceNormalWS, viewDirWS);
 
-                // リボン疑似円柱法線と 3D マクロボリューム法線を融合し、ちらつきを抑えつつ立体的な艶・陰影を生成
+                // リボン疑似円柱法線と 3D マクロボリューム法線を融合し、頭皮／前髪の筋ノイズを抑えつつ艶やかな立体陰影を生成
                 float3 cylNormalWS = ComputeCylindricalNormalWS(sideWS, faceNormalWS, uAcross);
-                float3 shadingNormalWS = SafeNormalize3(lerp(cylNormalWS, macroNormalWS, 0.84), cylNormalWS);
-                float3 specNormalWS = SafeNormalize3(lerp(cylNormalWS, macroNormalWS, 0.90), macroNormalWS);
+                float macroShadeBlend = (regionKind > 0.5) ? 0.94 : 0.90;
+                float macroSpecBlend = (regionKind > 0.5) ? 0.96 : 0.93;
+                float3 shadingNormalWS = SafeNormalize3(lerp(cylNormalWS, macroNormalWS, macroShadeBlend), cylNormalWS);
+                float3 specNormalWS = SafeNormalize3(lerp(cylNormalWS, macroNormalWS, macroSpecBlend), macroNormalWS);
 
                 half wetness = saturate(_Wetness);
 
-                // 根元→毛先グラデーション＋毛束コヒーレントな微個体差＋湿り気暗化（砂嵐ノイズを除去）
+                // 根元→毛先グラデーション＋控えめな毛束コヒーレント個体差＋湿り気暗化（シルク状の均一感）
                 half3 rawAlbedo = lerp(_BaseColor.rgb, _TipColor.rgb, (half)smoothstep(0.25, 1.0, vCoord));
-                half strandTint = (half)(lerp(0.92, 1.08, clumpHash) * lerp(0.96, 1.04, strandHash));
+                half strandTint = (half)(lerp(0.96, 1.04, clumpHash) * lerp(0.985, 1.015, strandHash));
                 half wetDarken = (half)lerp(1.0, 0.58, wetness);
                 half3 baseAlbedo = rawAlbedo * strandTint * wetDarken;
 
@@ -576,10 +585,10 @@ Shader "Babinski/URP/HairRibbon"
 
                 color = MixFog(color, input.radialFog.y);
                 half ditheredAlpha = alpha;
-                if (alpha < (half)0.95)
+                if (alpha < (half)0.85)
                 {
                     float ign = frac(52.9829189 * frac(dot(input.positionCS.xy, float2(0.06711056, 0.00583715))));
-                    half dither = (half)((frac(ign + clumpHash) - 0.5) * 0.04);
+                    half dither = (half)((frac(ign + clumpHash) - 0.5) * 0.02);
                     ditheredAlpha = saturate(alpha + dither);
                 }
                 return half4(color, ditheredAlpha);

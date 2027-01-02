@@ -29,24 +29,24 @@ namespace Babinski.Unity.Rendering
         [Header("Hair Tie Geometry (SI Units)")]
         [SerializeField] private bool _renderEnabled = true;
         [Range(0.008f, 0.030f)]
-        [SerializeField] private float _baseInnerRadiusMeters = 0.0135f;
+        [SerializeField] private float _baseInnerRadiusMeters = 0.0195f;
         [Range(0.002f, 0.015f)]
-        [SerializeField] private float _tubeMinorRadiusMeters = 0.0068f;
+        [SerializeField] private float _tubeMinorRadiusMeters = 0.0110f;
         [Range(-0.015f, 0.015f)]
-        [SerializeField] private float _axialOffsetMeters = -0.0015f;
+        [SerializeField] private float _axialOffsetMeters = 0.0055f;
         [Range(0.0f, 0.003f)]
-        [SerializeField] private float _scrunchieRippleAmplitudeMeters = 0.0011f;
+        [SerializeField] private float _scrunchieRippleAmplitudeMeters = 0.0022f;
         [Range(0, 21)]
-        [SerializeField] private int _scrunchieRippleCount = 12;
+        [SerializeField] private int _scrunchieRippleCount = 14;
         [Range(12, 64)]
         [SerializeField] private int _radialSegments = 48;
         [Range(8, 24)]
         [SerializeField] private int _tubeSegments = 14;
 
         [Header("Appearance")]
-        [SerializeField] private Color _hairTieColor = new Color(0.14f, 0.13f, 0.18f, 1.0f);
+        [SerializeField] private Color _hairTieColor = new Color(0.26f, 0.58f, 0.84f, 1.0f);
         [Range(0.0f, 1.0f)]
-        [SerializeField] private float _smoothness = 0.42f;
+        [SerializeField] private float _smoothness = 0.56f;
         [SerializeField] private bool _castShadows = true;
         [SerializeField] private bool _receiveShadows = true;
 

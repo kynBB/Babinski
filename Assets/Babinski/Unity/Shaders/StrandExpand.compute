@@ -201,10 +201,10 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
 
         if (!isScalpBase)
         {
-            // 急旋回時などに隣接ガイド同士が大きく離隔・逆向き化した際、空間をまたぐ扇状シート化を防ぐ
+            // 急旋回時などに隣接ガイド同士が大きく離隔・逆向き化した際、空間をまたぐ扇状シート化を防ぎつつ静止時の隙間を緩和する
             float guideDist = distance(posA, posB);
             float pairSpan = max(radA + radB, 0.012);
-            float distGate = 1.0 - smoothstep(pairSpan * 1.35, pairSpan * 2.65, guideDist);
+            float distGate = 1.0 - smoothstep(pairSpan * 1.60, pairSpan * 3.35, guideDist);
 
             float3 tanA = QuatRotate(rotA, float3(0.0, 0.0, 1.0));
             float3 tanB = QuatRotate(rotB, float3(0.0, 0.0, 1.0));
@@ -233,18 +233,18 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
 
     if (isBangs)
     {
-        // 前髪・顔周りサイドバング: 束同士が柔らかく重なるフェザー感を持たせ、鋸歯状にならず毛先を自然に先細りさせる
-        float rootPinch = lerp(0.92, 1.0, smoothstep(0.0, 0.08, u));
-        float tipPinch = lerp(1.0, 0.48, smoothstep(0.60, 1.0, u));
-        float clumpPull = lerp(1.0, 0.84, wetness * smoothstep(0.20, 1.0, u));
+        // 前髪・顔周りサイドバング: 束同士が滑らかに重なる眉ライン流しバング（針状・鋸歯状の割れを防止）
+        float rootPinch = lerp(0.84, 1.0, smoothstep(0.0, 0.16, u));
+        float tipPinch = lerp(1.0, 0.55, smoothstep(0.72, 1.0, u));
+        float clumpPull = lerp(1.0, 0.88, wetness * smoothstep(0.20, 1.0, u));
         localOffset2D = float2(
-            seed.rootLocalOffset.x * baseRadius * 1.24 * rootPinch * tipPinch * clumpPull,
-            seed.rootLocalOffset.y * baseRadius * 0.40 * tipPinch);
+            seed.rootLocalOffset.x * baseRadius * 1.65 * rootPinch * tipPinch * clumpPull,
+            seed.rootLocalOffset.y * baseRadius * 0.28 * tipPinch);
 
-        float phase = u * (_WaveFrequency * 0.60) * TWO_PI + seed.frizzPhase;
-        float bangsWaveAmp = _WaveAmplitude * 0.14 * seed.frizzAmp * sin(PI * u) * (1.0 - 0.50 * wetness);
-        waveLocal = float2(sin(phase), cos(phase * 0.83 + 0.91) * 0.18) * bangsWaveAmp;
-        widthTaper = lerp(1.02, 1.18, smoothstep(0.0, 0.14, u)) * lerp(1.0, 0.42, smoothstep(0.62, 1.0, u));
+        float phase = u * (_WaveFrequency * 0.50) * TWO_PI + seed.frizzPhase;
+        float bangsWaveAmp = _WaveAmplitude * 0.09 * seed.frizzAmp * sin(PI * u) * (1.0 - 0.50 * wetness);
+        waveLocal = float2(sin(phase), cos(phase * 0.83 + 0.91) * 0.12) * bangsWaveAmp;
+        widthTaper = lerp(1.04, 1.36, smoothstep(0.0, 0.20, u)) * lerp(1.0, 0.42, smoothstep(0.78, 1.0, u));
     }
     else if (isScalpBase)
     {
@@ -260,16 +260,16 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         localOffset2D = float2(seed.rootLocalOffset.x * radialScale * rootSpread, outwardLayer);
 
         float phase = u * (_WaveFrequency * 0.70) * TWO_PI + seed.frizzPhase;
-        float scalpWaveAmp = _WaveAmplitude * 0.24 * seed.frizzAmp * scalpMidArc * (1.0 - 0.50 * wetness);
-        waveLocal = float2(sin(phase), abs(cos(phase * 0.87 + 1.13)) * 0.16) * scalpWaveAmp;
-        widthTaper = lerp(0.92, 1.16, smoothstep(0.0, 0.14, u)) * lerp(1.0, 0.78, smoothstep(0.55, 1.0, u));
+        float scalpWaveAmp = _WaveAmplitude * 0.14 * seed.frizzAmp * scalpMidArc * (1.0 - 0.50 * wetness);
+        waveLocal = float2(sin(phase), abs(cos(phase * 0.87 + 1.13)) * 0.14) * scalpWaveAmp;
+        widthTaper = lerp(1.10, 1.28, smoothstep(0.0, 0.16, u)) * lerp(1.0, 0.84, smoothstep(0.55, 1.0, u));
     }
     else
     {
-        // 2. ポニーテール本体: 結び目の引き締め＋3分割サブクランプ造形（流麗な先細り毛束）＋ほつれ毛
+        // 2. ポニーテール本体: 結び目の引き締め＋艶やかな中腹ボリューム＋滑らかな3分割サブクランプ＋ほつれ毛
         float rootToMid = smoothstep(0.0, 0.16, u);
-        float midToTip = lerp(1.0, 0.14, smoothstep(0.42, 1.0, u));
-        float lengthEnvelope = lerp(0.36, 1.0, rootToMid) * midToTip;
+        float midToTip = lerp(1.0, 0.22, smoothstep(0.60, 1.0, u));
+        float lengthEnvelope = lerp(0.42, 1.0, rootToMid) * midToTip;
 
         float wetCohesion = 1.0 + 2.5 * wetness;
         float clumpCoeff = _ClumpStrength * wetCohesion * seed.clumpWeight;
@@ -285,13 +285,13 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
         }
         else
         {
-            // 構造体変更ゼロの決定論的3分割サブクランプ（frizzPhase 由来で各ガイドを3本の繊細な毛束へ造形）
+            // 構造体変更ゼロの決定論的3分割サブクランプ（frizzPhase 由来で各ガイドを柔らかく連なった毛束へ造形）
             float subIdx = min(floor(frac(seed.frizzPhase * 0.4774648) * 3.0), 2.0);
             float subAngle = subIdx * (TWO_PI / 3.0) + (float)seed.primaryGuideId * 0.73;
             float subSpread = smoothstep(0.06, 0.42, u) * lerp(1.0, 0.55, smoothstep(0.65, 1.0, u)) * (1.0 - wetness * 0.55);
-            float2 subCenter = float2(cos(subAngle), sin(subAngle)) * (0.45 * subSpread);
+            float2 subCenter = float2(cos(subAngle), sin(subAngle)) * (0.36 * subSpread);
 
-            float clumpPull = exp(-clumpCoeff * 0.72 * clumpProfile);
+            float clumpPull = exp(-clumpCoeff * 0.58 * clumpProfile);
             float2 clumpedLocal = lerp(subCenter, seed.rootLocalOffset, clumpPull);
             localOffset2D = clumpedLocal * radialScale;
         }
