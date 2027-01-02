@@ -18,7 +18,8 @@ namespace Babinski.Unity.Rendering
         private const float MinHeadRadiusMeters = 0.03f;
         private const float FrontMinClearanceMeters = 0.0025f;
         private const float SideMinClearanceMeters = 0.0075f;
-        private const float PartCenterNormX = 0.24f;
+        // 前髪 xNorm in [-0.70, +0.70]（幅 1.40）上で左 0.84 / 右 0.56 の厳密な 6:4 分け目位置
+        private const float PartCenterNormX = 0.14f;
 
         /// <summary>
         /// 指定した頭楕円球パラメータに適合する前髪・サイドバングガイドカーブ群を outputNodes へ書き込む。
