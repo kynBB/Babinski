@@ -187,7 +187,16 @@ void SampleGuideRod(uint rodId, float uRaw, out float3 outPos, out float outRadi
 
 void SampleBundleSpine(float uRaw, out float3 outCenter, out float outRadius, out float3 outTangent, out float outSpread)
 {
-    uint lastLocal = max(_BundleSpineNodeCount, 2u) - 1u;
+    if (_BundleSpineNodeCount < 2u)
+    {
+        outCenter = float3(0.0, 0.0, 0.0);
+        outRadius = 0.02;
+        outTangent = float3(0.0, -1.0, 0.0);
+        outSpread = 0.0;
+        return;
+    }
+
+    uint lastLocal = _BundleSpineNodeCount - 1u;
     float uClamped = saturate(uRaw);
     float f = uClamped * (float)lastLocal;
     uint i1 = min((uint)floor(f), lastLocal - 1u);
@@ -225,7 +234,7 @@ void EvaluateStrandPoint(StrandSeedGpu seed, float u, out float3 outPos, out flo
     bool isBangs = isScalpBase && ((seed.strandFlags & FLAG_BANGS) != 0u);
     bool isFlyaway = !isScalpBase && ((seed.strandFlags & FLAG_FLYAWAY) != 0u);
     bool isShellCard = !isScalpBase && !isFlyaway && ((seed.strandFlags & FLAG_SHELL_CARD) != 0u);
-    bool isCoreBridge = !isScalpBase && !isFlyaway && ((seed.strandFlags & FLAG_CORE_BRIDGE) != 0u);
+    bool isCoreBridge = !isScalpBase && !isFlyaway && !isShellCard && ((seed.strandFlags & FLAG_CORE_BRIDGE) != 0u);
 
     // 1. ガイドロッド上のスプライン補間＋マテリアルフレーム q(u) 補間
     // 頭頂部ベース髪は必ず u in [0, 1] で生え際〜結び目開口へ収束させ、前髪・サイドバングは lengthScale で自然な段差を付与する

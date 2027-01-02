@@ -239,6 +239,13 @@ namespace Babinski.Unity.Editor
                 return opts;
             }
 
+            bool seenOutDir = false;
+            bool seenScene = false;
+            bool seenWidth = false;
+            bool seenHeight = false;
+            bool seenSettle = false;
+            bool seenTimeout = false;
+
             for (int i = 0; i < args.Length; i++)
             {
                 string raw = args[i];
@@ -266,6 +273,11 @@ namespace Babinski.Unity.Editor
 
                 if (!isOutDir && !isScene && !isWidth && !isHeight && !isSettle && !isTimeout)
                 {
+                    if (key.StartsWith("-babinski", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppendValidationError(ref opts, $"Unknown Babinski CLI argument '{key}'.");
+                    }
+
                     continue;
                 }
 
@@ -287,16 +299,37 @@ namespace Babinski.Unity.Editor
 
                 if (isOutDir)
                 {
-                    opts.OutputDirectory = value.Trim();
+                    if (seenOutDir)
+                    {
+                        AppendValidationError(ref opts, $"Duplicate or conflicting output directory argument '{key}'.");
+                    }
+                    else
+                    {
+                        seenOutDir = true;
+                        opts.OutputDirectory = value.Trim();
+                    }
                 }
                 else if (isScene)
                 {
-                    opts.SceneAssetPath = value.Trim();
+                    if (seenScene)
+                    {
+                        AppendValidationError(ref opts, $"Duplicate argument '{key}'.");
+                    }
+                    else
+                    {
+                        seenScene = true;
+                        opts.SceneAssetPath = value.Trim();
+                    }
                 }
                 else if (isWidth)
                 {
-                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) && w >= 320 && w <= 3840)
+                    if (seenWidth)
                     {
+                        AppendValidationError(ref opts, $"Duplicate argument '{key}'.");
+                    }
+                    else if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) && w >= 320 && w <= 3840)
+                    {
+                        seenWidth = true;
                         opts.Width = w;
                     }
                     else
@@ -306,8 +339,13 @@ namespace Babinski.Unity.Editor
                 }
                 else if (isHeight)
                 {
-                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) && h >= 240 && h <= 2160)
+                    if (seenHeight)
                     {
+                        AppendValidationError(ref opts, $"Duplicate argument '{key}'.");
+                    }
+                    else if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) && h >= 240 && h <= 2160)
+                    {
+                        seenHeight = true;
                         opts.Height = h;
                     }
                     else
@@ -317,9 +355,14 @@ namespace Babinski.Unity.Editor
                 }
                 else if (isSettle)
                 {
-                    if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float settle) &&
+                    if (seenSettle)
+                    {
+                        AppendValidationError(ref opts, $"Duplicate argument '{key}'.");
+                    }
+                    else if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float settle) &&
                         float.IsFinite(settle) && settle >= 0.2f && settle <= 10.0f)
                     {
+                        seenSettle = true;
                         opts.SettleSeconds = settle;
                     }
                     else
@@ -329,9 +372,14 @@ namespace Babinski.Unity.Editor
                 }
                 else if (isTimeout)
                 {
-                    if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double timeout) &&
+                    if (seenTimeout)
+                    {
+                        AppendValidationError(ref opts, $"Duplicate argument '{key}'.");
+                    }
+                    else if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double timeout) &&
                         double.IsFinite(timeout) && timeout >= 30.0 && timeout <= 600.0)
                     {
+                        seenTimeout = true;
                         opts.TimeoutSeconds = timeout;
                     }
                     else
@@ -353,6 +401,12 @@ namespace Babinski.Unity.Editor
 
         private static void StartJob(RenderComparisonOptions opts, bool exitOnComplete)
         {
+            if (SessionState.GetBool(KeyActive, false) || _phase != JobPhase.Idle)
+            {
+                Debug.LogError("[Babinski RenderCompare] A render comparison job is already running. Ignoring re-entrant StartJob call.");
+                return;
+            }
+
             if (!string.IsNullOrEmpty(opts.ValidationError))
             {
                 WriteFailureAndExitNow(opts, exitOnComplete, 1, $"Invalid CLI arguments: {opts.ValidationError}");
@@ -601,9 +655,10 @@ namespace Babinski.Unity.Editor
                 return;
             }
 
-            if (elapsedFrames >= MaxSettleFrames)
+            int maxSettleFrames = Mathf.Max(MaxSettleFrames, Mathf.CeilToInt(_options.SettleSeconds * 240.0f) + 120);
+            if (elapsedFrames >= maxSettleFrames)
             {
-                FailJob(1, $"Idle settle reached frame cap ({MaxSettleFrames}) at {simTime:F3}s.");
+                FailJob(1, $"Idle settle reached frame cap ({maxSettleFrames}) at {simTime:F3}s.");
             }
         }
 

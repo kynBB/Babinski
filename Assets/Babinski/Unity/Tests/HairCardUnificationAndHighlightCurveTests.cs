@@ -384,6 +384,16 @@ namespace Babinski.Unity.Tests
             StringAssert.Contains("-babinskiHeight", invalid.ValidationError);
             StringAssert.Contains("-babinskiSettleSeconds", invalid.ValidationError);
             StringAssert.Contains("-babinskiTimeoutSeconds", invalid.ValidationError);
+
+            RenderComparisonOptions typoAndConflict = BabinskiRenderComparisonCli.ParseCommandLineArgs(new[]
+            {
+                "-babinskiCompareOutDir=Logs/A",
+                "-babinskiOutDir=Logs/B",
+                "-babinskiWidht=800"
+            });
+            Assert.IsFalse(string.IsNullOrEmpty(typoAndConflict.ValidationError), "Unknown -babinski* flags and conflicting outDir flags must populate ValidationError.");
+            StringAssert.Contains("-babinskiWidht", typoAndConflict.ValidationError);
+            StringAssert.Contains("Duplicate or conflicting", typoAndConflict.ValidationError);
         }
     }
 }
