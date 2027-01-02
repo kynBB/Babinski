@@ -10,6 +10,7 @@ using Babinski.Physics.Solver;
 using NUnit.Framework;
 using Unity.Collections;
 using Unity.Jobs;
+using Unity.Jobs.LowLevel.Unsafe;
 using Unity.Mathematics;
 
 namespace Babinski.Physics.Tests
@@ -36,19 +37,128 @@ namespace Babinski.Physics.Tests
             TieFrame tie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
             using var solver = new PonytailSolver(profile, SolverConfig.Default, tie, Allocator.Temp);
 
-            Assert.AreEqual(SolverExecutionMode.BurstJob, solver.ExecutionMode);
+            // Issue #102: 既定 ExecutionMode を BurstParallelFor へ切替（RodCount=4 は ParallelFor 経路で実行）
+            Assert.AreEqual(SolverExecutionMode.BurstParallelFor, solver.ExecutionMode);
             Assert.DoesNotThrow(() =>
                 solver.StepFrame(1.0f / 60.0f, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+            Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, solver.LastBurstParallelDispatchPath);
             Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(solver.State));
             Assert.AreEqual(16, solver.LastSubstepCount);
 
             // Allocator.TempJob も Job 安全な Persistent へ昇格され、複数フレーム寿命で問題なく動作することを確認
             using var tempJobSolver = new PonytailSolver(profile, SolverConfig.Default, tie, Allocator.TempJob);
-            Assert.AreEqual(SolverExecutionMode.BurstJob, tempJobSolver.ExecutionMode);
+            Assert.AreEqual(SolverExecutionMode.BurstParallelFor, tempJobSolver.ExecutionMode);
             Assert.DoesNotThrow(() =>
                 tempJobSolver.StepFrame(1.0f / 60.0f, TieFramePair.Stationary(tie), BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty));
+            Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, tempJobSolver.LastBurstParallelDispatchPath);
             Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(tempJobSolver.State));
             Assert.AreEqual(16, tempJobSolver.LastSubstepCount);
+        }
+
+        [Test]
+        public void DefaultExecutionMode_IsBurstParallelFor_DispatchesParallelAndFallbackAndMatchesBurstJobBitExact()
+        {
+            bool prevDebugger = JobsUtility.JobDebuggerEnabled;
+            try
+            {
+                JobsUtility.JobDebuggerEnabled = true;
+
+                SolverConfig config = SolverConfig.Default;
+                const float frameDt = 1.0f / 60.0f;
+                TieFrame startTie = new TieFrame(new float3(0.0f, 1.5f, 0.0f), quaternion.identity);
+                TieFrame endTie = new TieFrame(new float3(0.05f, 1.51f, -0.03f), quaternion.RotateY(math.radians(24.0f)));
+                TieFramePair tiePair = new TieFramePair(startTie, endTie);
+                BodySdfRigPair bodyRig = BodySdfEvaluator.CreateDummyUpperBodyRigPair(
+                    new float3(0.0f, 1.25f, 0.08f),
+                    quaternion.identity,
+                    new float3(0.03f, 1.26f, 0.06f),
+                    quaternion.RotateY(math.radians(15.0f)));
+
+                // 1. 並列既定経路 (16x20 >= MinParallelForRodCount) vs 明示 BurstJob の 0-ULP ビット完全一致
+                HairProfile parallelProfile = HairProfile.Default;
+                parallelProfile.RodCount = 16;
+                parallelProfile.SegmentsPerRod = 20;
+
+                using (var defaultSolver = new PonytailSolver(parallelProfile, config, startTie, Allocator.Persistent))
+                using (var explicitBurstJob = new PonytailSolver(parallelProfile, config, startTie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+                {
+                    Assert.AreEqual(SolverExecutionMode.BurstParallelFor, defaultSolver.ExecutionMode);
+                    Assert.AreEqual(SolverExecutionMode.BurstJob, explicitBurstJob.ExecutionMode);
+
+                    for (int f = 0; f < 8; f++)
+                    {
+                        WindField wind = new WindField
+                        {
+                            BaseVelocity = new float3(1.2f, -0.2f, -0.6f),
+                            TurbulenceAmplitude = 0.5f,
+                            TurbulenceFrequency = 1.5f,
+                            Time = f * frameDt
+                        };
+
+                        int stepsDefault = defaultSolver.StepFrame(frameDt, tiePair, bodyRig, wind, Stage2Input.Empty);
+                        int stepsBurst = explicitBurstJob.StepFrame(frameDt, tiePair, bodyRig, wind, Stage2Input.Empty);
+                        Assert.AreEqual(stepsBurst, stepsDefault);
+                        Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, defaultSolver.LastBurstParallelDispatchPath);
+                        Assert.AreEqual(BurstParallelDispatchPath.None, explicitBurstJob.LastBurstParallelDispatchPath);
+                    }
+
+                    AssertSolversBitExact(explicitBurstJob, defaultSolver, "DefaultParallel16x20_vs_BurstJob");
+                }
+
+                // 2. フォールバック既定経路 (3x12 < MinParallelForRodCount) vs 明示 BurstJob の 0-ULP ビット完全一致 + UpdateProfile 遷移 (3 -> 4 -> 3)
+                HairProfile profile3 = HairProfile.Default;
+                profile3.RodCount = PonytailSolver.MinParallelForRodCount - 1;
+                profile3.SegmentsPerRod = 12;
+
+                HairProfile profile4 = HairProfile.Default;
+                profile4.RodCount = PonytailSolver.MinParallelForRodCount;
+                profile4.SegmentsPerRod = 12;
+
+                using (var fallbackDefault = new PonytailSolver(profile3, config, startTie, Allocator.Persistent))
+                using (var fallbackBurstJob = new PonytailSolver(profile3, config, startTie, Allocator.Persistent, SolverExecutionMode.BurstJob))
+                {
+                    Assert.AreEqual(SolverExecutionMode.BurstParallelFor, fallbackDefault.ExecutionMode);
+                    Assert.AreEqual(SolverExecutionMode.BurstJob, fallbackBurstJob.ExecutionMode);
+
+                    for (int f = 0; f < 8; f++)
+                    {
+                        WindField wind = new WindField
+                        {
+                            BaseVelocity = new float3(-0.8f, 0.1f, 0.5f),
+                            TurbulenceAmplitude = 0.35f,
+                            TurbulenceFrequency = 1.3f,
+                            Time = f * frameDt
+                        };
+
+                        int stepsDefault = fallbackDefault.StepFrame(frameDt, tiePair, bodyRig, wind, Stage2Input.Empty);
+                        int stepsBurst = fallbackBurstJob.StepFrame(frameDt, tiePair, bodyRig, wind, Stage2Input.Empty);
+                        Assert.AreEqual(stepsBurst, stepsDefault);
+                        Assert.AreEqual(BurstParallelDispatchPath.SingleJobFallback, fallbackDefault.LastBurstParallelDispatchPath);
+                        Assert.AreEqual(BurstParallelDispatchPath.None, fallbackBurstJob.LastBurstParallelDispatchPath);
+                    }
+
+                    AssertSolversBitExact(fallbackBurstJob, fallbackDefault, "DefaultFallback3x12_vs_BurstJob");
+
+                    // UpdateProfile 遷移: 3 -> 4 -> 3
+                    fallbackDefault.UpdateProfile(profile4, startTie);
+                    Assert.AreEqual(BurstParallelDispatchPath.None, fallbackDefault.LastBurstParallelDispatchPath);
+                    fallbackDefault.StepFrame(frameDt, tiePair, bodyRig, WindField.Calm, Stage2Input.Empty);
+                    Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, fallbackDefault.LastBurstParallelDispatchPath);
+
+                    fallbackDefault.UpdateProfile(profile3, startTie);
+                    Assert.AreEqual(BurstParallelDispatchPath.None, fallbackDefault.LastBurstParallelDispatchPath);
+                    fallbackDefault.StepFrame(frameDt, tiePair, bodyRig, WindField.Calm, Stage2Input.Empty);
+                    Assert.AreEqual(BurstParallelDispatchPath.SingleJobFallback, fallbackDefault.LastBurstParallelDispatchPath);
+                }
+
+                // 3. 既定 BurstParallelFor における不正コンプライアンス例外契約（並列・フォールバック双方で LastBurstParallelDispatchPath 非汚染）
+                AssertDefaultInvalidComplianceDoesNotPolluteDispatchPath(profile4, config, startTie, tiePair, "Parallel4");
+                AssertDefaultInvalidComplianceDoesNotPolluteDispatchPath(profile3, config, startTie, tiePair, "Fallback3");
+            }
+            finally
+            {
+                JobsUtility.JobDebuggerEnabled = prevDebugger;
+            }
         }
 
         [Test]
@@ -578,6 +688,91 @@ namespace Babinski.Physics.Tests
             Assert.LessOrEqual(maxVelDiff, VelocityToleranceMetersPerSec, $"{scenario}: max velocity diff={maxVelDiff:E3} m/s exceeded {VelocityToleranceMetersPerSec:E1} m/s.");
             Assert.GreaterOrEqual(minRotDot, OrientationDotMin, $"{scenario}: min orientation |dot|={minRotDot:F6} fell below {OrientationDotMin:F5}.");
             Assert.LessOrEqual(maxAngVelDiff, AngularVelocityToleranceRadPerSec, $"{scenario}: max angular velocity diff={maxAngVelDiff:E3} rad/s exceeded {AngularVelocityToleranceRadPerSec:E1} rad/s.");
+        }
+
+        private static void AssertDefaultInvalidComplianceDoesNotPolluteDispatchPath(
+            in HairProfile profile,
+            in SolverConfig config,
+            in TieFrame startTie,
+            in TieFramePair tiePair,
+            string label)
+        {
+            SolverConfig localConfig = config;
+            TieFramePair localTiePair = tiePair;
+            using var solver = new PonytailSolver(profile, localConfig, startTie, Allocator.Persistent);
+            Assert.AreEqual(SolverExecutionMode.BurstParallelFor, solver.ExecutionMode, label);
+
+            solver.Reset(startTie);
+            Assert.AreEqual(BurstParallelDispatchPath.None, solver.LastBurstParallelDispatchPath, label);
+            solver.State.BendCompliances[0] = float.NaN;
+            Assert.Throws<ArgumentException>(() =>
+                solver.StepSubsteps(1, localConfig.FixedSubstepDt, localTiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty),
+                $"{label}: NaN BendCompliance should throw ArgumentException.");
+            Assert.AreEqual(BurstParallelDispatchPath.None, solver.LastBurstParallelDispatchPath,
+                $"{label}: LastBurstParallelDispatchPath must remain None after NaN ArgumentException.");
+
+            solver.State.ApplyProfileParameters(profile);
+            solver.Reset(startTie);
+            Assert.AreEqual(BurstParallelDispatchPath.None, solver.LastBurstParallelDispatchPath, label);
+            solver.State.TwistCompliances[0] = float.NegativeInfinity;
+            Assert.Throws<ArgumentException>(() =>
+                solver.StepSubsteps(1, localConfig.FixedSubstepDt, localTiePair, BodySdfRigPair.Empty, WindField.Calm, Stage2Input.Empty),
+                $"{label}: -Infinity TwistCompliance should throw ArgumentException.");
+            Assert.AreEqual(BurstParallelDispatchPath.None, solver.LastBurstParallelDispatchPath,
+                $"{label}: LastBurstParallelDispatchPath must remain None after -Infinity ArgumentException.");
+        }
+
+        private static void AssertSolversBitExact(PonytailSolver expected, PonytailSolver actual, string scenario)
+        {
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(expected.State), $"{scenario}: expected state non-finite.");
+            Assert.IsTrue(PhysicsKpiMetrics.AreAllValuesFinite(actual.State), $"{scenario}: actual state non-finite.");
+            Assert.AreEqual(expected.TotalSimulatedTime, actual.TotalSimulatedTime, $"{scenario}: TotalSimulatedTime mismatch.");
+            Assert.AreEqual(expected.LastSubstepCount, actual.LastSubstepCount, $"{scenario}: LastSubstepCount mismatch.");
+
+            FinalConstraintViolations ev = expected.LastFinalViolations;
+            FinalConstraintViolations av = actual.LastFinalViolations;
+            Assert.AreEqual(math.asuint(ev.MaxRodTotalLengthRelError), math.asuint(av.MaxRodTotalLengthRelError), $"{scenario}: MaxRodTotalLengthRelError");
+            Assert.AreEqual(math.asuint(ev.MaxSegmentLengthRelError), math.asuint(av.MaxSegmentLengthRelError), $"{scenario}: MaxSegmentLengthRelError");
+            Assert.AreEqual(math.asuint(ev.MaxBodySdfNodePenetration), math.asuint(av.MaxBodySdfNodePenetration), $"{scenario}: MaxBodySdfNodePenetration");
+            Assert.AreEqual(math.asuint(ev.MaxBodySdfMidpointPenetration), math.asuint(av.MaxBodySdfMidpointPenetration), $"{scenario}: MaxBodySdfMidpointPenetration");
+            Assert.AreEqual(math.asuint(ev.MaxDynamicSpherePenetration), math.asuint(av.MaxDynamicSpherePenetration), $"{scenario}: MaxDynamicSpherePenetration");
+            Assert.AreEqual(math.asuint(ev.MaxRepulsionOverlapRatio), math.asuint(av.MaxRepulsionOverlapRatio), $"{scenario}: MaxRepulsionOverlapRatio");
+            Assert.AreEqual(ev.HasLengthViolation, av.HasLengthViolation, $"{scenario}: HasLengthViolation");
+            Assert.AreEqual(ev.HasBodySdfViolation, av.HasBodySdfViolation, $"{scenario}: HasBodySdfViolation");
+            Assert.AreEqual(ev.HasDynamicSphereViolation, av.HasDynamicSphereViolation, $"{scenario}: HasDynamicSphereViolation");
+            Assert.AreEqual(ev.HasRepulsionViolation, av.HasRepulsionViolation, $"{scenario}: HasRepulsionViolation");
+
+            PonytailState es = expected.State;
+            PonytailState aState = actual.State;
+            Assert.AreEqual(es.TotalNodeCount, aState.TotalNodeCount, $"{scenario}: TotalNodeCount");
+            Assert.AreEqual(es.TotalSegmentCount, aState.TotalSegmentCount, $"{scenario}: TotalSegmentCount");
+
+            for (int i = 0; i < es.TotalNodeCount; i++)
+            {
+                AssertFloat3BitExact(es.Positions[i], aState.Positions[i], $"{scenario}: Positions[{i}]");
+                AssertFloat3BitExact(es.Velocities[i], aState.Velocities[i], $"{scenario}: Velocities[{i}]");
+            }
+
+            for (int j = 0; j < es.TotalSegmentCount; j++)
+            {
+                AssertFloat4BitExact(es.Orientations[j].value, aState.Orientations[j].value, $"{scenario}: Orientations[{j}]");
+                AssertFloat3BitExact(es.AngularVelocities[j], aState.AngularVelocities[j], $"{scenario}: AngularVelocities[{j}]");
+            }
+        }
+
+        private static void AssertFloat3BitExact(float3 expected, float3 actual, string label)
+        {
+            Assert.AreEqual(math.asuint(expected.x), math.asuint(actual.x), $"{label}.x");
+            Assert.AreEqual(math.asuint(expected.y), math.asuint(actual.y), $"{label}.y");
+            Assert.AreEqual(math.asuint(expected.z), math.asuint(actual.z), $"{label}.z");
+        }
+
+        private static void AssertFloat4BitExact(float4 expected, float4 actual, string label)
+        {
+            Assert.AreEqual(math.asuint(expected.x), math.asuint(actual.x), $"{label}.x");
+            Assert.AreEqual(math.asuint(expected.y), math.asuint(actual.y), $"{label}.y");
+            Assert.AreEqual(math.asuint(expected.z), math.asuint(actual.z), $"{label}.z");
+            Assert.AreEqual(math.asuint(expected.w), math.asuint(actual.w), $"{label}.w");
         }
     }
 }

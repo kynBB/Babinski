@@ -65,8 +65,8 @@ namespace Babinski.Physics.Solver
     /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
     /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
-    /// 既定で <see cref="SolverExecutionMode.BurstJob"/>（<see cref="PonytailSubstepBurstJob"/>）を使用し、
-    /// 数値等価性監査向けに既存の <see cref="SolverExecutionMode.Managed"/> 経路も切替可能に保持する。
+    /// 既定で <see cref="SolverExecutionMode.BurstParallelFor"/>（<c>IJobParallelFor</c> ロッド並列、<c>RodCount &lt; 4</c> は単一 <see cref="PonytailSubstepBurstJob"/> へ自動フォールバック）を使用し、
+    /// <see cref="SolverExecutionMode.BurstJob"/> および数値等価性監査向けの <see cref="SolverExecutionMode.Managed"/> 経路も切替可能に保持する。
     /// </summary>
     public sealed class PonytailSolver : IDisposable
     {
@@ -88,7 +88,7 @@ namespace Babinski.Physics.Solver
         public HairProfile Profile { get; private set; }
         public SolverConfig Config { get; private set; }
 
-        /// <summary>サブステップの実行バックエンド（既定: BurstCompile 対応 IJob）。</summary>
+        /// <summary>サブステップの実行バックエンド（既定: BurstCompile 対応 IJobParallelFor ロッド並列、RodCount &lt; 4 は単一 IJob へ自動フォールバック）。</summary>
         public SolverExecutionMode ExecutionMode { get; set; }
 
         /// <summary><see cref="SolverExecutionMode.BurstParallelFor"/> 実行時の innerloopBatchCount（既定: 1）。</summary>
@@ -168,7 +168,7 @@ namespace Babinski.Physics.Solver
             in SolverConfig config,
             in TieFrame initialTieFrame,
             Allocator allocator = Allocator.Persistent,
-            SolverExecutionMode executionMode = SolverExecutionMode.BurstJob)
+            SolverExecutionMode executionMode = SolverExecutionMode.BurstParallelFor)
         {
             _allocator = (allocator == Allocator.Temp || allocator == Allocator.TempJob)
                 ? Allocator.Persistent
@@ -334,7 +334,6 @@ namespace Babinski.Physics.Solver
             {
                 if (State.RodCount < MinParallelForRodCount)
                 {
-                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.SingleJobFallback;
                     PonytailSubstepBurstJob fallbackJob = CreateSubstepBurstJob(
                         substepCount,
                         dt,
@@ -343,12 +342,13 @@ namespace Babinski.Physics.Solver
                         windField,
                         stage2Input);
 
+                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.SingleJobFallback;
                     fallbackJob.Run();
                 }
                 else
                 {
-                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.ParallelFor;
                     ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
+                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.ParallelFor;
                     NativeArray<float3> rootOffsets = ResolveJobSafeRootOffsets(tieFramePair.RodRootOffsets);
                     int batchCount = math.clamp(ParallelForBatchCount, 1, State.RodCount);
                     int iterations = Config.ConstraintIterations;
