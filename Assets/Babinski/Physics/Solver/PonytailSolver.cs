@@ -430,6 +430,7 @@ namespace Babinski.Physics.Solver
                                 Dt = dt,
                                 CurrTau = currTau,
                                 RepulsionRelaxation = repulsionRelaxation,
+                                ApplyCohesionViscosity = iter == 0 ? (byte)1 : (byte)0,
                                 Profile = pfProfile,
                                 Config = pfConfig,
                                 Stage2Input = stage2Input,
@@ -448,7 +449,9 @@ namespace Babinski.Physics.Solver
                                 EnableRepulsionDiagnostics = EnableRepulsionDiagnostics ? (byte)1 : (byte)0,
                                 RepulsionPairCache = State.RepulsionPairCache,
                                 RepulsionPass2RollbackPositions = State.RepulsionPass2RollbackPositions,
-                                RepulsionDiagnosticsBuffer = State.RepulsionDiagnosticsBuffer
+                                RepulsionDiagnosticsBuffer = State.RepulsionDiagnosticsBuffer,
+                                CohesionScratchWeights = State.CohesionScratchWeights,
+                                CohesionScratchDeltas = State.CohesionScratchDeltas
                             }.Schedule(handle);
 
                             handle = new PonytailSubstepRodConstraintsParallelJob
@@ -738,6 +741,9 @@ namespace Babinski.Physics.Solver
                 RepulsionPass2RollbackPositions = State.RepulsionPass2RollbackPositions,
                 RepulsionDiagnosticsBuffer = State.RepulsionDiagnosticsBuffer,
 
+                CohesionScratchWeights = State.CohesionScratchWeights,
+                CohesionScratchDeltas = State.CohesionScratchDeltas,
+
                 SdfSafeSphereNodes = State.SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = State.SdfSafeSphereMidpoints,
 
@@ -836,6 +842,10 @@ namespace Babinski.Physics.Solver
             {
                 Stage2Constraints.ProjectGrabPins(ref buffers, in stage2Input, dt, currTau);
                 RodRepulsionConstraints.Project(ref buffers, in profile, in config, dt, repulsionRelaxation);
+                if (iter == 0)
+                {
+                    HairCohesionViscosity.Apply(ref buffers, in profile, in config, dt);
+                }
 
                 for (int elasticSub = 0; elasticSub < ElasticSubIterationsPerConstraintIteration; elasticSub++)
                 {

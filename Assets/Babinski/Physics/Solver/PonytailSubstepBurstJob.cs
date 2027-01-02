@@ -115,6 +115,10 @@ namespace Babinski.Physics.Solver
         internal NativeArray<float3> RepulsionPass2RollbackPositions;
         internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
 
+        // Issue #113: 毛束凝集・粘性スクラッチバッファ（長さ: RodCount）
+        public NativeArray<double> CohesionScratchWeights;
+        public NativeArray<double3> CohesionScratchDeltas;
+
         // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
@@ -185,6 +189,9 @@ namespace Babinski.Physics.Solver
                 RepulsionDiagnosticsBuffer = RepulsionDiagnosticsBuffer,
                 RepulsionPass2Mode = RepulsionPass2Mode,
                 EnableRepulsionDiagnostics = EnableRepulsionDiagnostics,
+
+                CohesionScratchWeights = CohesionScratchWeights,
+                CohesionScratchDeltas = CohesionScratchDeltas,
 
                 SdfSafeSphereNodes = SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,

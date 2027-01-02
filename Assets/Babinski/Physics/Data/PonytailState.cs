@@ -404,6 +404,10 @@ namespace Babinski.Physics.Data
         public RepulsionPass2Mode RepulsionPass2Mode;
         public byte EnableRepulsionDiagnostics;
 
+        // Issue #113: 毛束凝集・粘性 Zero-GC スクラッチバッファ（長さ: RodCount）
+        public NativeArray<double> CohesionScratchWeights;
+        public NativeArray<double3> CohesionScratchDeltas;
+
         // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
@@ -657,6 +661,10 @@ namespace Babinski.Physics.Data
         internal NativeArray<float3> RepulsionPass2RollbackPositions;
         internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
 
+        // Issue #113: 毛束凝集・粘性 Zero-GC スクラッチバッファ（長さ: RodCount）
+        internal NativeArray<double> CohesionScratchWeights;
+        internal NativeArray<double3> CohesionScratchDeltas;
+
         // ボディ SDF サブステップ内セーフスフィア（xyz=評価点, w=安全半径; w<=0 は無効）
         public NativeArray<float4> SdfSafeSphereNodes;
         public NativeArray<float4> SdfSafeSphereMidpoints;
@@ -740,6 +748,9 @@ namespace Babinski.Physics.Data
                 RepulsionPairCache = new NativeArray<int2>(pairCacheCap, allocator, NativeArrayOptions.ClearMemory);
                 RepulsionPass2RollbackPositions = new NativeArray<float3>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 RepulsionDiagnosticsBuffer = new NativeArray<RepulsionPass2StatsNative>(1, allocator, NativeArrayOptions.ClearMemory);
+
+                CohesionScratchWeights = new NativeArray<double>(RodCount, allocator, NativeArrayOptions.ClearMemory);
+                CohesionScratchDeltas = new NativeArray<double3>(RodCount, allocator, NativeArrayOptions.ClearMemory);
 
                 SdfSafeSphereNodes = new NativeArray<float4>(TotalNodeCount, allocator, NativeArrayOptions.ClearMemory);
                 SdfSafeSphereMidpoints = new NativeArray<float4>(TotalSegmentCount, allocator, NativeArrayOptions.ClearMemory);
@@ -1060,6 +1071,9 @@ namespace Babinski.Physics.Data
                 RepulsionPass2Mode = RepulsionPass2Mode.NearPairCache,
                 EnableRepulsionDiagnostics = 0,
 
+                CohesionScratchWeights = CohesionScratchWeights,
+                CohesionScratchDeltas = CohesionScratchDeltas,
+
                 SdfSafeSphereNodes = SdfSafeSphereNodes,
                 SdfSafeSphereMidpoints = SdfSafeSphereMidpoints,
 
@@ -1170,6 +1184,9 @@ namespace Babinski.Physics.Data
             if (RepulsionPairCache.IsCreated) RepulsionPairCache.Dispose();
             if (RepulsionPass2RollbackPositions.IsCreated) RepulsionPass2RollbackPositions.Dispose();
             if (RepulsionDiagnosticsBuffer.IsCreated) RepulsionDiagnosticsBuffer.Dispose();
+
+            if (CohesionScratchWeights.IsCreated) CohesionScratchWeights.Dispose();
+            if (CohesionScratchDeltas.IsCreated) CohesionScratchDeltas.Dispose();
 
             if (SdfSafeSphereNodes.IsCreated) SdfSafeSphereNodes.Dispose();
             if (SdfSafeSphereMidpoints.IsCreated) SdfSafeSphereMidpoints.Dispose();

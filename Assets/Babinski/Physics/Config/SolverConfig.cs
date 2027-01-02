@@ -55,6 +55,21 @@ namespace Babinski.Physics.Config
         /// <summary>ガイドロッド間ソフト体積保存反発のコンプライアンス。</summary>
         public float RodRepulsionCompliance;
 
+        /// <summary>毛束断面内の横方向凝集強度 k_c [1/s^2]（既定: 140.0）。</summary>
+        public float HairCohesionStrength;
+
+        /// <summary>凝集デッドゾーン半径 R_rest(u) のパック半径倍率（既定: 1.0）。</summary>
+        public float HairCohesionRestRadiusScale;
+
+        /// <summary>毛束スライス重心からの凝集・粘性スムース切断距離 R_cut [m]（既定: 0.10 m、肩割り2束で相互引き込みゼロ）。</summary>
+        public float HairCohesionCutoffMeters;
+
+        /// <summary>毛束断面内（半径方向）の相対速度粘性減衰率 gamma_perp [1/s]（既定: 12.0）。</summary>
+        public float HairViscosityRadial;
+
+        /// <summary>毛束接線（せん断）方向の相対速度粘性減衰率 gamma_para [1/s]（既定: 4.0）。</summary>
+        public float HairViscosityShear;
+
         /// <summary>異常発散防止用の速度・角速度上限クランプ [m/s], [rad/s]。</summary>
         public float MaxLinearSpeed;
         public float MaxAngularSpeed;
@@ -78,6 +93,11 @@ namespace Babinski.Physics.Config
             EnableSegmentMidpointSdfProjection = false,
             HairFriction = 0.15f,
             RodRepulsionCompliance = HairBundlePhysicsSpec.Default.BundleRodRepulsionCompliance * HairBundlePhysicsSpec.ReferenceRodCount,
+            HairCohesionStrength = 140.0f,
+            HairCohesionRestRadiusScale = 1.0f,
+            HairCohesionCutoffMeters = 0.10f,
+            HairViscosityRadial = 12.0f,
+            HairViscosityShear = 4.0f,
             MaxLinearSpeed = 40.0f,
             MaxAngularSpeed = 250.0f
         };
@@ -154,6 +174,21 @@ namespace Babinski.Physics.Config
             result.BodySurfaceClearanceMeters = math.clamp(result.BodySurfaceClearanceMeters, 0.0f, 0.015f);
             result.HairFriction = math.max(0.0f, result.HairFriction);
             result.RodRepulsionCompliance = math.max(0.0f, result.RodRepulsionCompliance);
+            result.HairCohesionStrength = math.isfinite(result.HairCohesionStrength)
+                ? math.clamp(result.HairCohesionStrength, 0.0f, 5000.0f)
+                : Default.HairCohesionStrength;
+            result.HairCohesionRestRadiusScale = math.isfinite(result.HairCohesionRestRadiusScale)
+                ? math.clamp(result.HairCohesionRestRadiusScale, 0.5f, 3.0f)
+                : Default.HairCohesionRestRadiusScale;
+            result.HairCohesionCutoffMeters = math.isfinite(result.HairCohesionCutoffMeters)
+                ? math.clamp(result.HairCohesionCutoffMeters, 0.01f, 0.50f)
+                : Default.HairCohesionCutoffMeters;
+            result.HairViscosityRadial = math.isfinite(result.HairViscosityRadial)
+                ? math.clamp(result.HairViscosityRadial, 0.0f, 500.0f)
+                : Default.HairViscosityRadial;
+            result.HairViscosityShear = math.isfinite(result.HairViscosityShear)
+                ? math.clamp(result.HairViscosityShear, 0.0f, 500.0f)
+                : Default.HairViscosityShear;
             result.MaxLinearSpeed = math.max(1.0f, result.MaxLinearSpeed);
             result.MaxAngularSpeed = math.max(1.0f, result.MaxAngularSpeed);
             return result;

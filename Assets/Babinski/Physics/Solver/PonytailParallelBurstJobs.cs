@@ -194,6 +194,7 @@ namespace Babinski.Physics.Solver
         public float Dt;
         public float CurrTau;
         public float RepulsionRelaxation;
+        public byte ApplyCohesionViscosity;
 
         public HairProfile Profile;
         public SolverConfig Config;
@@ -218,6 +219,9 @@ namespace Babinski.Physics.Solver
         internal NativeArray<int2> RepulsionPairCache;
         internal NativeArray<float3> RepulsionPass2RollbackPositions;
         internal NativeArray<RepulsionPass2StatsNative> RepulsionDiagnosticsBuffer;
+
+        public NativeArray<double> CohesionScratchWeights;
+        public NativeArray<double3> CohesionScratchDeltas;
 
         public void Execute()
         {
@@ -248,11 +252,18 @@ namespace Babinski.Physics.Solver
                 RepulsionPass2RollbackPositions = RepulsionPass2RollbackPositions,
                 RepulsionDiagnosticsBuffer = RepulsionDiagnosticsBuffer,
                 RepulsionPass2Mode = RepulsionPass2Mode,
-                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics
+                EnableRepulsionDiagnostics = EnableRepulsionDiagnostics,
+
+                CohesionScratchWeights = CohesionScratchWeights,
+                CohesionScratchDeltas = CohesionScratchDeltas
             };
 
             Stage2Constraints.ProjectGrabPins(ref buffers, in Stage2Input, Dt, CurrTau);
             RodRepulsionConstraints.Project(ref buffers, in Profile, in Config, Dt, RepulsionRelaxation);
+            if (ApplyCohesionViscosity != 0)
+            {
+                HairCohesionViscosity.Apply(ref buffers, in Profile, in Config, Dt);
+            }
         }
     }
 
