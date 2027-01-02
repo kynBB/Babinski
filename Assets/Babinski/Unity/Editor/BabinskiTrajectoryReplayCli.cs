@@ -656,6 +656,23 @@ namespace Babinski.Unity.Editor
             _runner.StepPausedFrame(fixedFrameDt);
             _physicsStopwatch.Stop();
             _lastPhysicsStepMs = (float)_physicsStopwatch.Elapsed.TotalMilliseconds;
+
+            // Audit finiteness and max length error on EVERY simulation step (not only GIF-captured frames)
+            PonytailState stepState = _runner.State;
+            if (stepState != null && stepState.IsCreated)
+            {
+                bool stepFinite = PhysicsKpiMetrics.AreAllValuesFinite(stepState);
+                float stepLenErr = PhysicsKpiMetrics.ComputeMaxRelativeLengthError(stepState, _runner.Solver.Profile.LengthMeters);
+                if (!stepFinite || !math.isfinite(stepLenErr))
+                {
+                    _report.AllFinite = false;
+                }
+                else
+                {
+                    _report.MaxLengthErrorRatioOverall = math.max(_report.MaxLengthErrorRatioOverall, stepLenErr);
+                }
+            }
+
             UpdateCameraForSample();
 
             bool shouldCaptureNow = simTime + 1e-5f >= _nextGifTime;
@@ -706,11 +723,20 @@ namespace Babinski.Unity.Editor
 
                 ReplayFrameTelemetry telemetry = ComputeTelemetry(state, _rig, _runner.CurrentMotionSample.TieFrame, frameIndex, simTime, physMs);
                 _report.Frames.Add(telemetry);
-                _report.AllFinite &= telemetry.IsAllFinite;
-                _report.MaxLengthErrorRatioOverall = math.max(_report.MaxLengthErrorRatioOverall, telemetry.MaxLengthErrorRatio);
-                _report.MaxTipSpreadRadiusMeters = math.max(_report.MaxTipSpreadRadiusMeters, telemetry.TipSpreadRadiusMeters);
-                _report.MinTipElevDeg = math.min(_report.MinTipElevDeg, telemetry.TipElevDeg);
-                _report.MaxTipElevDeg = math.max(_report.MaxTipElevDeg, telemetry.TipElevDeg);
+                if (!telemetry.IsAllFinite ||
+                    !math.isfinite(telemetry.MaxLengthErrorRatio) ||
+                    !math.isfinite(telemetry.TipSpreadRadiusMeters) ||
+                    !math.isfinite(telemetry.TipElevDeg))
+                {
+                    _report.AllFinite = false;
+                }
+                else
+                {
+                    _report.MaxLengthErrorRatioOverall = math.max(_report.MaxLengthErrorRatioOverall, telemetry.MaxLengthErrorRatio);
+                    _report.MaxTipSpreadRadiusMeters = math.max(_report.MaxTipSpreadRadiusMeters, telemetry.TipSpreadRadiusMeters);
+                    _report.MinTipElevDeg = math.min(_report.MinTipElevDeg, telemetry.TipElevDeg);
+                    _report.MaxTipElevDeg = math.max(_report.MaxTipElevDeg, telemetry.TipElevDeg);
+                }
 
                 tex = BabinskiStudioCli.CaptureCameraToTexture2D(_camera, _options.Width, _options.Height, requestedMsaa: 1, out _);
                 NativeArray<Color32> raw = tex.GetRawTextureData<Color32>();
@@ -997,13 +1023,13 @@ namespace Babinski.Unity.Editor
                 TrajectorySample s = new TrajectorySample
                 {
                     Time = sampleTime,
-                    DxForward = ReadCol(parts, col, "dx_forward_m"),
-                    DyUp = ReadCol(parts, col, "dy_up_m"),
-                    DzLateral = ReadCol(parts, col, "dz_lateral_m"),
-                    SpinePitchDeg = ReadCol(parts, col, "spine_pitch_deg"),
-                    NeckPitchDeg = ReadCol(parts, col, "neck_pitch_deg"),
-                    HeadPitchDeg = ReadCol(parts, col, "head_pitch_deg"),
-                    HeadYawDeg = ReadCol(parts, col, "head_yaw_deg")
+                    DxForward = ReadOptionalColStrict(parts, col, "dx_forward_m", row + 1, path),
+                    DyUp = ReadOptionalColStrict(parts, col, "dy_up_m", row + 1, path),
+                    DzLateral = ReadOptionalColStrict(parts, col, "dz_lateral_m", row + 1, path),
+                    SpinePitchDeg = ReadOptionalColStrict(parts, col, "spine_pitch_deg", row + 1, path),
+                    NeckPitchDeg = ReadOptionalColStrict(parts, col, "neck_pitch_deg", row + 1, path),
+                    HeadPitchDeg = ReadOptionalColStrict(parts, col, "head_pitch_deg", row + 1, path),
+                    HeadYawDeg = ReadOptionalColStrict(parts, col, "head_yaw_deg", row + 1, path)
                 };
                 list.Add(s);
             }
@@ -1025,9 +1051,30 @@ namespace Babinski.Unity.Editor
             return false;
         }
 
-        private static float ReadCol(string[] parts, Dictionary<string, int> col, string name)
+        private static float ReadOptionalColStrict(string[] parts, Dictionary<string, int> col, string name, int rowNumber, string path)
         {
-            return TryReadCol(parts, col, name, out float val) ? val : 0.0f;
+            if (!col.TryGetValue(name, out int idx))
+            {
+                return 0.0f;
+            }
+
+            if (idx < 0 || idx >= parts.Length)
+            {
+                throw new InvalidDataException($"Trajectory CSV '{path}' row {rowNumber} is missing value for column '{name}'.");
+            }
+
+            string token = parts[idx].Trim();
+            if (string.IsNullOrEmpty(token))
+            {
+                throw new InvalidDataException($"Trajectory CSV '{path}' row {rowNumber} has empty value for column '{name}'.");
+            }
+
+            if (!float.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) || !math.isfinite(parsed))
+            {
+                throw new InvalidDataException($"Trajectory CSV '{path}' row {rowNumber} has non-finite or invalid value '{token}' for column '{name}'.");
+            }
+
+            return parsed;
         }
 
         private static TrajectorySample EvaluateSampleAt(float t)
