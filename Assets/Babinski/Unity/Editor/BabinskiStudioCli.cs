@@ -2,14 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using Babinski.Unity.Editor.Gif;
 using Babinski.Unity.Harness;
 using Babinski.Unity.Rendering;
 using Babinski.Unity.UI;
 using Babinski.Unity.Visualization;
+using Unity.Collections;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 namespace Babinski.Unity.Editor
 {
@@ -30,6 +33,16 @@ namespace Babinski.Unity.Editor
         public bool UseExistingScene;
         public bool AllowCpuFallback;
         public bool ShowHud;
+        public bool CaptureGif;
+        public bool GifOnly;
+        public int GifFps;
+        public float GifDurationSeconds;
+        public int GifWidth;
+        public int GifHeight;
+        public string GifFileName;
+        public string GifCamera;
+        public float GifPreRollSeconds;
+        public string GifValidationError;
 
         public static CaptureCliOptions Default => new CaptureCliOptions
         {
@@ -43,7 +56,17 @@ namespace Babinski.Unity.Editor
             TimeoutSeconds = 180.0,
             UseExistingScene = false,
             AllowCpuFallback = false,
-            ShowHud = false
+            ShowHud = false,
+            CaptureGif = false,
+            GifOnly = false,
+            GifFps = 25,
+            GifDurationSeconds = 3.0f,
+            GifWidth = 1280,
+            GifHeight = 720,
+            GifFileName = string.Empty,
+            GifCamera = string.Empty,
+            GifPreRollSeconds = -1.0f,
+            GifValidationError = string.Empty
         };
     }
 
@@ -84,6 +107,24 @@ namespace Babinski.Unity.Editor
     }
 
     [Serializable]
+    public struct GifCaptureMetadata
+    {
+        public bool Enabled;
+        public string FileName;
+        public string FilePath;
+        public int Width;
+        public int Height;
+        public int Fps;
+        public int FrameCount;
+        public float DurationSeconds;
+        public long FileSizeBytes;
+        public long EncodeMilliseconds;
+        public string CameraPreset;
+        public int CaptureMsaaSamples;
+        public int PaletteColorCount;
+    }
+
+    [Serializable]
     public sealed class VerificationCaptureReport
     {
         public string Status;
@@ -108,6 +149,8 @@ namespace Babinski.Unity.Editor
         public int BufferReallocationCount;
         public bool GpuStrandOutputValid;
         public List<CapturedShotReport> Shots = new List<CapturedShotReport>();
+        public string GifPath;
+        public GifCaptureMetadata GifInfo;
     }
 
     /// <summary>
@@ -140,6 +183,24 @@ namespace Babinski.Unity.Editor
         private const int ModeWarmupFrames = 2;
         private const int RenderCallbackTimeoutFrames = 5;
         private const double EditModeExitFallbackSeconds = 10.0;
+        private const int MinGifFps = 10;
+        private const int MaxGifFps = 30;
+        private const float MinGifDurationSeconds = 0.5f;
+        private const float MaxGifDurationSeconds = 10.0f;
+        private const int MinGifWidth = 320;
+        private const int MaxGifWidth = 1920;
+        private const int MinGifHeight = 240;
+        private const int MaxGifHeight = 1080;
+        private const int MaxGifTotalFrames = 300;
+        private const float MaxGifPreRollSeconds = 10.0f;
+        private const float MinGifSimFramerate = 48.0f;
+
+        private static readonly HashSet<string> WindowsReservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
 
         private enum CapturePhase
         {
@@ -150,7 +211,9 @@ namespace Babinski.Unity.Editor
             CapturingStaticShots = 4,
             SettlingMotion = 5,
             CapturingMotionShots = 6,
-            Finishing = 7
+            Finishing = 7,
+            PreparingMotionGif = 8,
+            CapturingMotionGif = 9
         }
 
         private enum ShotKind
@@ -223,6 +286,27 @@ namespace Babinski.Unity.Editor
         private static bool _retryWithNonMsaaRequested;
         private static int _captureAttemptCount;
         private static ShotSpec _activeShotSpec;
+
+        private static bool _hasSavedCaptureFramerate;
+        private static int _savedCaptureFramerate;
+        private static UniversalAdditionalCameraData _gifCameraData;
+        private static bool _gifOverrodeTaa;
+        private static AntialiasingMode _gifSavedAntialiasingMode;
+        private static RenderTexture _gifCaptureRt;
+        private static RenderTexture _gifResolveRt;
+        private static Texture2D _gifReadTex;
+        private static int _gifActualMsaaSamples = 1;
+        private static bool _gifRequiresGpuStrands;
+        private static int _gifSimFramerate;
+        private static int _gifCaptureIntervalFrames = 1;
+        private static int _gifPreRollFrames;
+        private static int _gifTargetFrameCount;
+        private static int _gifHookTickCount;
+        private static int _gifPhaseStartFrame;
+        private static bool _gifCaptureCompleted;
+        private static bool _gifRetriedNonMsaa;
+        private static string _gifCameraPresetLabel = "Default";
+        private static List<byte[]> _gifFrames;
 
         private static VerificationCaptureReport _report;
 
@@ -344,6 +428,18 @@ namespace Babinski.Unity.Editor
                     continue;
                 }
 
+                if (key.Equals("-babinskiCaptureGif", StringComparison.OrdinalIgnoreCase))
+                {
+                    opts.CaptureGif = ConsumeBoolFlag(args, ref i, value, key, opts.CaptureGif);
+                    continue;
+                }
+
+                if (key.Equals("-babinskiGifOnly", StringComparison.OrdinalIgnoreCase))
+                {
+                    opts.GifOnly = ConsumeBoolFlag(args, ref i, value, key, opts.GifOnly);
+                    continue;
+                }
+
                 bool isOutDir = key.Equals("-babinskiOutDir", StringComparison.OrdinalIgnoreCase);
                 bool isScenePath = !isOutDir && key.Equals("-babinskiScenePath", StringComparison.OrdinalIgnoreCase);
                 bool isWidth = !isOutDir && !isScenePath && key.Equals("-babinskiWidth", StringComparison.OrdinalIgnoreCase);
@@ -352,13 +448,21 @@ namespace Babinski.Unity.Editor
                 bool isMotionSample = !isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && key.Equals("-babinskiMotionSampleSeconds", StringComparison.OrdinalIgnoreCase);
                 bool isTimeout = !isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && key.Equals("-babinskiTimeoutSeconds", StringComparison.OrdinalIgnoreCase);
                 bool isMotionPreset = !isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && !isTimeout && key.Equals("-babinskiMotionPreset", StringComparison.OrdinalIgnoreCase);
+                bool isGifFps = key.Equals("-babinskiGifFps", StringComparison.OrdinalIgnoreCase);
+                bool isGifDuration = key.Equals("-babinskiGifDuration", StringComparison.OrdinalIgnoreCase);
+                bool isGifWidth = key.Equals("-babinskiGifWidth", StringComparison.OrdinalIgnoreCase);
+                bool isGifHeight = key.Equals("-babinskiGifHeight", StringComparison.OrdinalIgnoreCase);
+                bool isGifFileName = key.Equals("-babinskiGifFileName", StringComparison.OrdinalIgnoreCase);
+                bool isGifCamera = key.Equals("-babinskiGifCamera", StringComparison.OrdinalIgnoreCase);
+                bool isGifPreRoll = key.Equals("-babinskiGifPreRollSeconds", StringComparison.OrdinalIgnoreCase);
 
-                if (!isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && !isTimeout && !isMotionPreset)
+                bool isGifOption = isGifFps || isGifDuration || isGifWidth || isGifHeight || isGifFileName || isGifCamera || isGifPreRoll;
+                if (!isOutDir && !isScenePath && !isWidth && !isHeight && !isSettle && !isMotionSample && !isTimeout && !isMotionPreset && !isGifOption)
                 {
                     continue;
                 }
 
-                bool isNumericOption = isWidth || isHeight || isSettle || isMotionSample || isTimeout;
+                bool isNumericOption = isWidth || isHeight || isSettle || isMotionSample || isTimeout || isGifFps || isGifDuration || isGifWidth || isGifHeight || isGifPreRoll;
                 if (value == null && i + 1 < args.Length && !string.IsNullOrEmpty(args[i + 1]))
                 {
                     string nextToken = args[i + 1];
@@ -370,7 +474,101 @@ namespace Babinski.Unity.Editor
 
                 if (string.IsNullOrWhiteSpace(value))
                 {
-                    Debug.LogWarning($"[Babinski Studio CLI] Missing or empty value for {key}. Keeping default/current value.");
+                    string msg = $"Missing or empty value for {key}.";
+                    Debug.LogWarning($"[Babinski Studio CLI] {msg} Keeping default/current value.");
+                    if (isGifOption)
+                    {
+                        AppendGifValidationError(ref opts, msg);
+                    }
+                    continue;
+                }
+
+                if (isGifFps)
+                {
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gifFps))
+                    {
+                        opts.GifFps = gifFps;
+                    }
+                    else
+                    {
+                        string msg = $"Invalid -babinskiGifFps value '{value}'.";
+                        Debug.LogWarning($"[Babinski Studio CLI] {msg}");
+                        AppendGifValidationError(ref opts, msg);
+                    }
+                    continue;
+                }
+
+                if (isGifDuration)
+                {
+                    if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float gifDur) &&
+                        !float.IsNaN(gifDur) && !float.IsInfinity(gifDur))
+                    {
+                        opts.GifDurationSeconds = gifDur;
+                    }
+                    else
+                    {
+                        string msg = $"Invalid -babinskiGifDuration value '{value}'.";
+                        Debug.LogWarning($"[Babinski Studio CLI] {msg}");
+                        AppendGifValidationError(ref opts, msg);
+                    }
+                    continue;
+                }
+
+                if (isGifWidth)
+                {
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gifW))
+                    {
+                        opts.GifWidth = gifW;
+                    }
+                    else
+                    {
+                        string msg = $"Invalid -babinskiGifWidth value '{value}'.";
+                        Debug.LogWarning($"[Babinski Studio CLI] {msg}");
+                        AppendGifValidationError(ref opts, msg);
+                    }
+                    continue;
+                }
+
+                if (isGifHeight)
+                {
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gifH))
+                    {
+                        opts.GifHeight = gifH;
+                    }
+                    else
+                    {
+                        string msg = $"Invalid -babinskiGifHeight value '{value}'.";
+                        Debug.LogWarning($"[Babinski Studio CLI] {msg}");
+                        AppendGifValidationError(ref opts, msg);
+                    }
+                    continue;
+                }
+
+                if (isGifFileName)
+                {
+                    opts.GifFileName = value.Trim();
+                    continue;
+                }
+
+                if (isGifCamera)
+                {
+                    opts.GifCamera = value.Trim();
+                    continue;
+                }
+
+                if (isGifPreRoll)
+                {
+                    if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float preRoll) &&
+                        !float.IsNaN(preRoll) && !float.IsInfinity(preRoll))
+                    {
+                        opts.GifPreRollSeconds = preRoll;
+                    }
+                    else
+                    {
+                        string msg = $"Invalid -babinskiGifPreRollSeconds value '{value}'.";
+                        Debug.LogWarning($"[Babinski Studio CLI] {msg}");
+                        AppendGifValidationError(ref opts, msg);
+                    }
                     continue;
                 }
 
@@ -731,6 +929,203 @@ namespace Babinski.Unity.Editor
             return true;
         }
 
+        /// <summary>
+        /// GIF 書き出しモードが有効かどうかを返す。
+        /// </summary>
+        public static bool IsGifCaptureRequested(in CaptureCliOptions opts)
+        {
+            return opts.CaptureGif || opts.GifOnly;
+        }
+
+        /// <summary>
+        /// GIF 出力ファイル名（パス区切り・トラバーサル・Windows 予約語・不正拡張子を拒否）を検証する。
+        /// </summary>
+        public static bool ValidateGifFileName(string rawFileName, out string normalizedFileName, out string error)
+        {
+            normalizedFileName = string.Empty;
+            error = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(rawFileName))
+            {
+                error = "GIF file name is empty.";
+                return false;
+            }
+
+            if (rawFileName[0] == ' ' || rawFileName[rawFileName.Length - 1] == ' ' || rawFileName[rawFileName.Length - 1] == '.')
+            {
+                error = $"GIF file name must not have leading/trailing whitespace or a trailing dot: '{rawFileName}'.";
+                return false;
+            }
+
+            if (rawFileName.Contains("/") || rawFileName.Contains("\\") || rawFileName.Contains(".."))
+            {
+                error = $"GIF file name must be a plain file name without path separators or traversal: '{rawFileName}'.";
+                return false;
+            }
+
+            for (int i = 0; i < rawFileName.Length; i++)
+            {
+                char ch = rawFileName[i];
+                if (ch < 0x20 || ch == ':' || ch == '*' || ch == '?' || ch == '<' || ch == '>' || ch == '|' || ch == '"')
+                {
+                    error = $"GIF file name contains an invalid character: '{rawFileName}'.";
+                    return false;
+                }
+            }
+
+            if (!rawFileName.EndsWith(".gif", StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"GIF file name must end with '.gif': '{rawFileName}'.";
+                return false;
+            }
+
+            string stem = rawFileName.Substring(0, rawFileName.Length - 4);
+            if (string.IsNullOrEmpty(stem) || stem[stem.Length - 1] == ' ' || stem[stem.Length - 1] == '.')
+            {
+                error = $"GIF file name has an invalid stem: '{rawFileName}'.";
+                return false;
+            }
+
+            int firstDot = rawFileName.IndexOf('.');
+            string deviceToken = firstDot > 0 ? rawFileName.Substring(0, firstDot) : rawFileName;
+            if (WindowsReservedNames.Contains(deviceToken))
+            {
+                error = $"GIF file name uses a reserved Windows device name: '{rawFileName}'.";
+                return false;
+            }
+
+            normalizedFileName = rawFileName;
+            return true;
+        }
+
+        /// <summary>
+        /// 明示指定があればその GIF ファイル名を、未指定なら motion_{MotionPreset}.gif を返す。
+        /// </summary>
+        public static string ResolveGifFileName(in CaptureCliOptions opts)
+        {
+            return string.IsNullOrWhiteSpace(opts.GifFileName)
+                ? $"motion_{opts.MotionPreset}.gif"
+                : opts.GifFileName.Trim();
+        }
+
+        /// <summary>
+        /// GIF 書き出しオプション一式の整合性・安全上限を検証する。GIF 無効時は常に true を返す。
+        /// </summary>
+        public static bool ValidateGifOptions(in CaptureCliOptions opts, out string error)
+        {
+            error = string.Empty;
+            if (!IsGifCaptureRequested(opts))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(opts.GifValidationError))
+            {
+                error = opts.GifValidationError;
+                return false;
+            }
+
+            if (opts.GifFps < MinGifFps || opts.GifFps > MaxGifFps)
+            {
+                error = $"Invalid -babinskiGifFps ({opts.GifFps}). Allowed range is {MinGifFps}..{MaxGifFps}.";
+                return false;
+            }
+
+            if (float.IsNaN(opts.GifDurationSeconds) || float.IsInfinity(opts.GifDurationSeconds) ||
+                opts.GifDurationSeconds < MinGifDurationSeconds || opts.GifDurationSeconds > MaxGifDurationSeconds)
+            {
+                error = $"Invalid -babinskiGifDuration ({opts.GifDurationSeconds}). Allowed range is {MinGifDurationSeconds:F1}..{MaxGifDurationSeconds:F1} seconds.";
+                return false;
+            }
+
+            if (opts.GifWidth < MinGifWidth || opts.GifWidth > MaxGifWidth)
+            {
+                error = $"Invalid -babinskiGifWidth ({opts.GifWidth}). Allowed range is {MinGifWidth}..{MaxGifWidth}.";
+                return false;
+            }
+
+            if (opts.GifHeight < MinGifHeight || opts.GifHeight > MaxGifHeight)
+            {
+                error = $"Invalid -babinskiGifHeight ({opts.GifHeight}). Allowed range is {MinGifHeight}..{MaxGifHeight}.";
+                return false;
+            }
+
+            int totalFrames = Mathf.RoundToInt(opts.GifDurationSeconds * opts.GifFps);
+            if (totalFrames < 2 || totalFrames > MaxGifTotalFrames)
+            {
+                error = $"Requested GIF frame count ({totalFrames} = {opts.GifDurationSeconds:F2}s * {opts.GifFps}fps) is out of range (2..{MaxGifTotalFrames}).";
+                return false;
+            }
+
+            if (float.IsNaN(opts.GifPreRollSeconds) || float.IsInfinity(opts.GifPreRollSeconds) ||
+                opts.GifPreRollSeconds > MaxGifPreRollSeconds)
+            {
+                error = $"Invalid -babinskiGifPreRollSeconds ({opts.GifPreRollSeconds}). Must be finite and <= {MaxGifPreRollSeconds:F1} seconds (negative = auto).";
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(opts.GifFileName) && !ValidateGifFileName(opts.GifFileName, out _, out string nameErr))
+            {
+                error = nameErr;
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(opts.GifCamera) &&
+                !opts.GifCamera.Trim().Equals("Default", StringComparison.OrdinalIgnoreCase))
+            {
+                string camToken = opts.GifCamera.Trim();
+                if (!Enum.TryParse(camToken, ignoreCase: true, out CameraViewPreset parsedCam) ||
+                    !Enum.IsDefined(typeof(CameraViewPreset), parsedCam))
+                {
+                    error = $"Invalid -babinskiGifCamera value '{opts.GifCamera}'. Use 'Default' or a CameraViewPreset name (Back, Side, ThreeQuarter, Front, Top).";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// SolverConfig.Default の 1 フレームあたり最大サブステップ枠（32/960 = 1/30s）および
+        /// PonytailSimulationRunner の dt 上限（0.05s）を超えないよう、
+        /// 物理シミュレーション用 Time.captureFramerate と撮影間引き間隔を算出する。
+        /// </summary>
+        public static void ComputeGifSimulationStepping(int gifFps, out int captureFramerate, out int captureIntervalFrames)
+        {
+            int clampedFps = Mathf.Clamp(gifFps, MinGifFps, MaxGifFps);
+            captureIntervalFrames = Mathf.Max(2, Mathf.CeilToInt(MinGifSimFramerate / clampedFps));
+            captureFramerate = clampedFps * captureIntervalFrames;
+        }
+
+        /// <summary>
+        /// 録画開始前にモーションと物理を 1 周期静定させるためのプリセット別デフォルトプレロール秒数を返す。
+        /// </summary>
+        public static float ResolveDefaultGifPreRollSeconds(MotionPreset preset)
+        {
+            switch (preset)
+            {
+                case MotionPreset.SuddenTurn90: return 2.6f;
+                case MotionPreset.JumpLanding: return 1.8f;
+                case MotionPreset.Idle: return 1.2f;
+                case MotionPreset.Nodding: return 2.0f / 1.35f;
+                case MotionPreset.FigureEightJogging: return 0.0f;
+                case MotionPreset.ShoulderTiltTest: return 1.2f;
+                default: return 1.2f;
+            }
+        }
+
+        private static void AppendGifValidationError(ref CaptureCliOptions opts, string message)
+        {
+            if (string.IsNullOrEmpty(opts.GifValidationError))
+            {
+                opts.GifValidationError = message;
+            }
+            else
+            {
+                opts.GifValidationError = opts.GifValidationError + "; " + message;
+            }
+        }
+
         private static void StartCaptureJob(CaptureCliOptions opts, bool exitOnComplete)
         {
             ClearSessionState();
@@ -741,6 +1136,12 @@ namespace Babinski.Unity.Editor
             if (string.IsNullOrWhiteSpace(opts.OutputDirectory))
             {
                 WriteFailureAndExitNow(opts, exitOnComplete, exitCode: 1, "Output directory is empty.");
+                return;
+            }
+
+            if (!ValidateGifOptions(opts, out string gifErr))
+            {
+                WriteFailureAndExitNow(opts, exitOnComplete, exitCode: 1, gifErr);
                 return;
             }
 
@@ -998,7 +1399,19 @@ namespace Babinski.Unity.Editor
                         break;
 
                     case CapturePhase.CapturingMotionShots:
-                        StepShotSequence(MotionShots, nextPhase: CapturePhase.Finishing);
+                        StepShotSequence(
+                            MotionShots,
+                            nextPhase: IsGifCaptureRequested(_options)
+                                ? CapturePhase.PreparingMotionGif
+                                : CapturePhase.Finishing);
+                        break;
+
+                    case CapturePhase.PreparingMotionGif:
+                        StepPreparingMotionGif();
+                        break;
+
+                    case CapturePhase.CapturingMotionGif:
+                        StepCapturingMotionGif();
                         break;
 
                     case CapturePhase.Finishing:
@@ -1053,6 +1466,13 @@ namespace Babinski.Unity.Editor
                 Debug.LogWarning(
                     "[Babinski Studio CLI] GraphicsSettings.currentRenderPipeline is null (Built-in Render Pipeline active). " +
                     "BabinskiHair.shader targets 'UniversalPipeline' (URP) and will not render GPU hair strands unless a URP Asset is assigned in Project Settings > Graphics / Quality.");
+            }
+
+            if (_options.GifOnly)
+            {
+                _phaseStartFrame = -1;
+                _phase = CapturePhase.PreparingMotionGif;
+                return;
             }
 
             _runner.IsPaused = false;
@@ -1532,6 +1952,8 @@ namespace Babinski.Unity.Editor
             _pendingHookCapture = false;
             _retryWithNonMsaaRequested = false;
 
+            ReleaseGifResources();
+
             if (_captureHook != null)
             {
                 _captureHook.ClearCallback();
@@ -1542,6 +1964,463 @@ namespace Babinski.Unity.Editor
 
                 _captureHook = null;
             }
+        }
+
+        private static void StepPreparingMotionGif()
+        {
+            bool gpuAvailable = _hairRenderer != null && _strandExpand != null && SystemInfo.supportsComputeShaders;
+            if (!gpuAvailable && !_options.AllowCpuFallback)
+            {
+                FailJob(
+                    exitCode: 1,
+                    $"GIF capture requires GPU strand pipeline, but compute/renderer is unavailable (supportsCompute={SystemInfo.supportsComputeShaders}, expand={_strandExpand != null}, hairRenderer={_hairRenderer != null}).");
+                return;
+            }
+
+            ReleaseCaptureResources();
+
+            _gifRequiresGpuStrands = gpuAvailable;
+            ApplyShotVisualMode(gpuAvailable ? ShotKind.GpuStrands : ShotKind.WhiteLines);
+
+            _gifCameraPresetLabel = "Default";
+            if (_orbitCamera != null)
+            {
+                _orbitCamera.FollowTiePosition = false;
+                _orbitCamera.ResetCamera();
+                ApplyGifCameraPresetIfSpecified(_options.GifCamera, out _gifCameraPresetLabel);
+            }
+
+            // TAA が有効だと静止背景が毎フレーム揺れて差分透過が効かなくなるため、録画中のみ無効化して復元する
+            _gifCameraData = _captureCamera != null ? _captureCamera.GetComponent<UniversalAdditionalCameraData>() : null;
+            _gifOverrodeTaa = false;
+            if (_gifCameraData != null && _gifCameraData.antialiasing == AntialiasingMode.TemporalAntiAliasing)
+            {
+                _gifSavedAntialiasingMode = _gifCameraData.antialiasing;
+                _gifCameraData.antialiasing = AntialiasingMode.None;
+                _gifOverrodeTaa = true;
+            }
+
+            ComputeGifSimulationStepping(_options.GifFps, out _gifSimFramerate, out _gifCaptureIntervalFrames);
+            if (!_hasSavedCaptureFramerate)
+            {
+                _savedCaptureFramerate = Time.captureFramerate;
+                _hasSavedCaptureFramerate = true;
+            }
+
+            Time.captureFramerate = _gifSimFramerate;
+
+            if (!AllocateGifRenderTargets(_options.GifWidth, _options.GifHeight, requestedMsaa: 4, out string rtErr))
+            {
+                FailJob(exitCode: 1, rtErr);
+                return;
+            }
+
+            float preRollSec = _options.GifPreRollSeconds >= 0.0f
+                ? _options.GifPreRollSeconds
+                : ResolveDefaultGifPreRollSeconds(_options.MotionPreset);
+            _gifPreRollFrames = Mathf.Max(ModeWarmupFrames, Mathf.RoundToInt(preRollSec * _gifSimFramerate));
+            _gifTargetFrameCount = Mathf.RoundToInt(_options.GifDurationSeconds * _options.GifFps);
+            _gifHookTickCount = 0;
+            _gifCaptureCompleted = false;
+            _gifRetriedNonMsaa = false;
+            _gifFrames = new List<byte[]>(_gifTargetFrameCount);
+            _gifPhaseStartFrame = Time.frameCount;
+
+            _runner.IsPaused = false;
+            _runner.TimeScale = 1.0f;
+            _runner.SelectMotionPreset(_options.MotionPreset, resetSimulation: true);
+            if (_visualizer != null)
+            {
+                _visualizer.ClearTrailHistory();
+            }
+
+            Debug.Log(
+                $"[Babinski Studio CLI] Starting GIF capture: preset={_options.MotionPreset}, {_options.GifWidth}x{_options.GifHeight}, " +
+                $"fps={_options.GifFps}, frames={_gifTargetFrameCount}, simHz={_gifSimFramerate}, interval={_gifCaptureIntervalFrames}, " +
+                $"preRoll={preRollSec:F2}s ({_gifPreRollFrames}f), camera={_gifCameraPresetLabel}, msaa={_gifActualMsaaSamples}x.");
+
+            EnsureGifCaptureHookAttached();
+            _phase = CapturePhase.CapturingMotionGif;
+        }
+
+        private static void StepCapturingMotionGif()
+        {
+            if (_gifCaptureCompleted)
+            {
+                _phase = CapturePhase.Finishing;
+                return;
+            }
+
+            int elapsedFrames = Time.frameCount - _gifPhaseStartFrame;
+            if (elapsedFrames >= StallCheckFrames && _gifHookTickCount == 0)
+            {
+                FailJob(exitCode: 1, $"GIF capture hook did not tick after {elapsedFrames} frames.");
+            }
+        }
+
+        private static void EnsureGifCaptureHookAttached()
+        {
+            if (_captureHook != null)
+            {
+                _captureHook.SetCallback(OnGifHookLateUpdate);
+                return;
+            }
+
+            GameObject hookGo = new GameObject("BabinskiCliCaptureHook")
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            _captureHook = hookGo.AddComponent<BabinskiCliCaptureHook>();
+            if (_captureHook == null)
+            {
+                UnityEngine.Object.DestroyImmediate(hookGo);
+                throw new InvalidOperationException(
+                    "Failed to attach BabinskiCliCaptureHook for GIF capture.");
+            }
+
+            _captureHook.SetCallback(OnGifHookLateUpdate);
+        }
+
+        private static void OnGifHookLateUpdate()
+        {
+            if (_gifCaptureCompleted || _captureCamera == null || _gifFrames == null)
+            {
+                return;
+            }
+
+            try
+            {
+                _gifHookTickCount++;
+                if (_gifHookTickCount <= _gifPreRollFrames)
+                {
+                    return;
+                }
+
+                if (_gifRequiresGpuStrands && (_strandExpand == null || !_strandExpand.HasValidOutput))
+                {
+                    FailJob(exitCode: 1, $"StrandExpandController.HasValidOutput is false during GIF capture (tick={_gifHookTickCount}).");
+                    return;
+                }
+
+                int recTick = _gifHookTickCount - _gifPreRollFrames - 1;
+                if (recTick % _gifCaptureIntervalFrames != 0)
+                {
+                    return;
+                }
+
+                byte[] frameRgb24 = CaptureGifFrameRgb24(checkBlankFrame: _gifFrames.Count == 0, out bool wasFlat);
+                if (_gifFrames.Count == 0 && wasFlat)
+                {
+                    if (_gifActualMsaaSamples > 1 && !_gifRetriedNonMsaa)
+                    {
+                        Debug.LogWarning(
+                            $"[Babinski Studio CLI] GIF frame 0 captured flat with {_gifActualMsaaSamples}x MSAA. Retrying once with 1x non-MSAA RT.");
+                        _gifRetriedNonMsaa = true;
+                        ReleaseGifRenderTargetsOnly();
+                        if (!AllocateGifRenderTargets(_options.GifWidth, _options.GifHeight, requestedMsaa: 1, out string retryRtErr))
+                        {
+                            FailJob(exitCode: 1, retryRtErr);
+                            return;
+                        }
+
+                        frameRgb24 = CaptureGifFrameRgb24(checkBlankFrame: true, out wasFlat);
+                    }
+
+                    if (wasFlat)
+                    {
+                        FailJob(exitCode: 1, "GIF frame 0 captured flat/blank after rendering.");
+                        return;
+                    }
+                }
+
+                _gifFrames.Add(frameRgb24);
+
+                if (_gifFrames.Count >= _gifTargetFrameCount)
+                {
+                    FinishGifCaptureAndEncode();
+                }
+            }
+            catch (Exception ex)
+            {
+                FailJob(exitCode: 1, $"Unhandled exception during GIF LateUpdate capture: {ex}");
+            }
+        }
+
+        private static byte[] CaptureGifFrameRgb24(bool checkBlankFrame, out bool isFlat)
+        {
+            isFlat = false;
+            int width = _options.GifWidth;
+            int height = _options.GifHeight;
+
+            RenderTexture prevActive = RenderTexture.active;
+            RenderTexture savedCameraTarget = _captureCamera.targetTexture;
+            bool savedAllowMsaa = _captureCamera.allowMSAA;
+
+            try
+            {
+                try
+                {
+                    _captureCamera.targetTexture = _gifCaptureRt;
+                    _captureCamera.allowMSAA = _gifActualMsaaSamples > 1;
+                    _captureCamera.Render();
+                }
+                finally
+                {
+                    _captureCamera.targetTexture = savedCameraTarget;
+                    _captureCamera.allowMSAA = savedAllowMsaa;
+                }
+
+                RenderTexture readSource = _gifCaptureRt;
+                if (_gifActualMsaaSamples > 1 && _gifResolveRt != null)
+                {
+                    RenderTexture.active = null;
+                    _gifCaptureRt.ResolveAntiAliasedSurface(_gifResolveRt);
+                    readSource = _gifResolveRt;
+                }
+
+                RenderTexture.active = readSource;
+                _gifReadTex.ReadPixels(new Rect(0.0f, 0.0f, width, height), 0, 0, recalculateMipMaps: false);
+
+                NativeArray<Color32> raw = _gifReadTex.GetRawTextureData<Color32>();
+                if (checkBlankFrame)
+                {
+                    PixelAnalysisResult analysis = AnalyzeCapturedPixels(raw.ToArray());
+                    isFlat = analysis.IsFlatImage;
+                    if (isFlat)
+                    {
+                        return null;
+                    }
+                }
+
+                byte[] rgb24 = new byte[width * height * 3];
+                GifWriter.CopyFlipVerticalRgba32ToRgb24(raw, width, height, rgb24);
+                return rgb24;
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+            }
+        }
+
+        private static void FinishGifCaptureAndEncode()
+        {
+            if (_runner != null)
+            {
+                _runner.IsPaused = true;
+            }
+
+            List<byte[]> framesToEncode = _gifFrames;
+            _gifFrames = null;
+            int msaaUsed = _gifActualMsaaSamples;
+            string cameraLabel = _gifCameraPresetLabel;
+
+            // エンコード前にフック・RT・TAA・Time.captureFramerate を解放復元する
+            ReleaseCaptureResources();
+
+            string fileName = ResolveGifFileName(_options);
+            string fullPath = Path.GetFullPath(Path.Combine(_options.OutputDirectory, fileName));
+
+            GifEncodeResult encodeResult;
+            try
+            {
+                encodeResult = GifWriter.EncodeToFile(
+                    fullPath,
+                    _options.GifWidth,
+                    _options.GifHeight,
+                    _options.GifFps,
+                    framesToEncode);
+            }
+            finally
+            {
+                if (framesToEncode != null)
+                {
+                    framesToEncode.Clear();
+                }
+            }
+
+            if (_report == null)
+            {
+                _report = CreateInitialReport(_options);
+            }
+
+            _report.GifPath = fullPath;
+            _report.GifInfo = new GifCaptureMetadata
+            {
+                Enabled = true,
+                FileName = fileName,
+                FilePath = fullPath,
+                Width = encodeResult.Width,
+                Height = encodeResult.Height,
+                Fps = encodeResult.Fps,
+                FrameCount = encodeResult.FrameCount,
+                DurationSeconds = encodeResult.Fps > 0 ? (float)encodeResult.FrameCount / encodeResult.Fps : 0.0f,
+                FileSizeBytes = encodeResult.FileSizeBytes,
+                EncodeMilliseconds = encodeResult.EncodeMilliseconds,
+                CameraPreset = cameraLabel,
+                CaptureMsaaSamples = msaaUsed,
+                PaletteColorCount = encodeResult.PaletteColorCount
+            };
+
+            Debug.Log(
+                $"[Babinski Studio CLI] Encoded GIF '{fileName}' -> {fullPath} " +
+                $"({encodeResult.Width}x{encodeResult.Height}, {encodeResult.FrameCount}f @ {encodeResult.Fps}fps, " +
+                $"{encodeResult.FileSizeBytes / (1024.0 * 1024.0):F2} MB, colors={encodeResult.PaletteColorCount}, encode={encodeResult.EncodeMilliseconds} ms).");
+
+            _gifCaptureCompleted = true;
+        }
+
+        private static bool AllocateGifRenderTargets(int width, int height, int requestedMsaa, out string error)
+        {
+            error = string.Empty;
+            ReleaseGifRenderTargetsOnly();
+
+            bool useSrgb = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            int msaa = ResolveCaptureMsaaSamples(width, height, requestedMsaa);
+            RenderTextureDescriptor captureDesc = new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 24)
+            {
+                msaaSamples = msaa,
+                sRGB = useSrgb,
+                useMipMap = false,
+                autoGenerateMips = false
+            };
+
+            _gifCaptureRt = new RenderTexture(captureDesc)
+            {
+                name = "BabinskiCliGifCaptureRT"
+            };
+            if (!_gifCaptureRt.Create())
+            {
+                ReleaseGifRenderTargetsOnly();
+                error = $"Failed to create GIF capture RenderTexture ({width}x{height}, msaa={msaa}, sRGB={useSrgb}).";
+                return false;
+            }
+
+            _gifActualMsaaSamples = _gifCaptureRt.antiAliasing;
+            if (_gifActualMsaaSamples > 1)
+            {
+                RenderTextureDescriptor resolveDesc = new RenderTextureDescriptor(width, height, _gifCaptureRt.graphicsFormat, 0)
+                {
+                    msaaSamples = 1,
+                    useMipMap = false,
+                    autoGenerateMips = false
+                };
+                _gifResolveRt = new RenderTexture(resolveDesc)
+                {
+                    name = "BabinskiCliGifResolveRT"
+                };
+                if (!_gifResolveRt.Create())
+                {
+                    ReleaseGifRenderTargetsOnly();
+                    error = $"Failed to create GIF resolve RenderTexture ({width}x{height}, msaa=1, format={_gifCaptureRt.graphicsFormat}).";
+                    return false;
+                }
+            }
+
+            _gifReadTex = new Texture2D(width, height, TextureFormat.RGBA32, mipChain: false, linear: false);
+            return true;
+        }
+
+        private static void ReleaseGifRenderTargetsOnly()
+        {
+            if (_gifReadTex != null)
+            {
+                UnityEngine.Object.DestroyImmediate(_gifReadTex);
+                _gifReadTex = null;
+            }
+
+            if (_gifResolveRt != null)
+            {
+                _gifResolveRt.Release();
+                UnityEngine.Object.DestroyImmediate(_gifResolveRt);
+                _gifResolveRt = null;
+            }
+
+            if (_gifCaptureRt != null)
+            {
+                _gifCaptureRt.Release();
+                UnityEngine.Object.DestroyImmediate(_gifCaptureRt);
+                _gifCaptureRt = null;
+            }
+        }
+
+        private static void ReleaseGifResources()
+        {
+            ReleaseGifRenderTargetsOnly();
+
+            if (_gifFrames != null)
+            {
+                _gifFrames.Clear();
+                _gifFrames = null;
+            }
+
+            if (_gifOverrodeTaa)
+            {
+                if (_gifCameraData != null)
+                {
+                    _gifCameraData.antialiasing = _gifSavedAntialiasingMode;
+                }
+
+                _gifOverrodeTaa = false;
+            }
+
+            _gifCameraData = null;
+
+            if (_hasSavedCaptureFramerate)
+            {
+                Time.captureFramerate = _savedCaptureFramerate;
+                _hasSavedCaptureFramerate = false;
+            }
+        }
+
+        private static void ApplyGifCameraPresetIfSpecified(string cameraOption, out string label)
+        {
+            label = "Default";
+            if (string.IsNullOrWhiteSpace(cameraOption))
+            {
+                return;
+            }
+
+            string trimmed = cameraOption.Trim();
+            if (trimmed.Equals("Default", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (!Enum.TryParse(trimmed, ignoreCase: true, out CameraViewPreset preset) ||
+                !Enum.IsDefined(typeof(CameraViewPreset), preset))
+            {
+                return;
+            }
+
+            float yaw;
+            float pitch;
+            float dist;
+            switch (preset)
+            {
+                case CameraViewPreset.Back:
+                    yaw = 180.0f; pitch = 10.0f; dist = 1.05f;
+                    break;
+                case CameraViewPreset.Side:
+                    yaw = 90.0f; pitch = 8.0f; dist = 1.10f;
+                    break;
+                case CameraViewPreset.ThreeQuarter:
+                    yaw = 140.0f; pitch = 14.0f; dist = 1.15f;
+                    break;
+                case CameraViewPreset.Front:
+                    yaw = 0.0f; pitch = 10.0f; dist = 1.15f;
+                    break;
+                case CameraViewPreset.Top:
+                    yaw = 180.0f; pitch = 68.0f; dist = 1.15f;
+                    break;
+                default:
+                    return;
+            }
+
+            SerializedObject so = new SerializedObject(_orbitCamera);
+            SerializedProperty targetProp = so.FindProperty("_targetPosition");
+            Vector3 targetPos = targetProp != null ? targetProp.vector3Value : new Vector3(0.0f, 1.38f, -0.08f);
+            _orbitCamera.ConfigureInitialView(targetPos, yaw, pitch, dist);
+            label = preset.ToString();
         }
 
         private static void ResetVisualOverrides()
@@ -1584,35 +2463,54 @@ namespace Babinski.Unity.Editor
                 failures.Add("Simulation KPI reported non-finite state.");
             }
 
-            // 期待する全 5 ShotId の過不足・重複を厳密検査する
-            HashSet<string> expectedIds = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < StaticShots.Length; i++) expectedIds.Add(StaticShots[i].ShotId);
-            for (int i = 0; i < MotionShots.Length; i++) expectedIds.Add(MotionShots[i].ShotId);
-
-            HashSet<string> seenIds = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < _report.Shots.Count; i++)
+            if (!_options.GifOnly)
             {
-                CapturedShotReport shot = _report.Shots[i];
-                if (!seenIds.Add(shot.ShotId))
+                // 期待する全 5 ShotId の過不足・重複を厳密検査する
+                HashSet<string> expectedIds = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < StaticShots.Length; i++) expectedIds.Add(StaticShots[i].ShotId);
+                for (int i = 0; i < MotionShots.Length; i++) expectedIds.Add(MotionShots[i].ShotId);
+
+                HashSet<string> seenIds = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < _report.Shots.Count; i++)
                 {
-                    failures.Add($"Duplicate shot entry recorded for '{shot.ShotId}'.");
+                    CapturedShotReport shot = _report.Shots[i];
+                    if (!seenIds.Add(shot.ShotId))
+                    {
+                        failures.Add($"Duplicate shot entry recorded for '{shot.ShotId}'.");
+                    }
+
+                    if (shot.Captured && !string.IsNullOrEmpty(shot.Warning))
+                    {
+                        failures.Add(shot.Warning);
+                    }
+                    else if (!shot.Captured && !shot.Skipped)
+                    {
+                        failures.Add($"Shot '{shot.ShotId}' was neither captured nor skipped.");
+                    }
                 }
 
-                if (shot.Captured && !string.IsNullOrEmpty(shot.Warning))
+                foreach (string expectedId in expectedIds)
                 {
-                    failures.Add(shot.Warning);
-                }
-                else if (!shot.Captured && !shot.Skipped)
-                {
-                    failures.Add($"Shot '{shot.ShotId}' was neither captured nor skipped.");
+                    if (!seenIds.Contains(expectedId))
+                    {
+                        failures.Add($"Expected shot '{expectedId}' is missing from capture_report.json.");
+                    }
                 }
             }
 
-            foreach (string expectedId in expectedIds)
+            if (IsGifCaptureRequested(_options))
             {
-                if (!seenIds.Contains(expectedId))
+                if (!_report.GifInfo.Enabled || string.IsNullOrEmpty(_report.GifPath))
                 {
-                    failures.Add($"Expected shot '{expectedId}' is missing from capture_report.json.");
+                    failures.Add("GIF export was requested, but no GIF output was recorded.");
+                }
+                else if (!File.Exists(_report.GifPath) || _report.GifInfo.FileSizeBytes <= 0)
+                {
+                    failures.Add($"Recorded GIF file is missing or empty: '{_report.GifPath}'.");
+                }
+                else if (_report.GifInfo.FrameCount < 2)
+                {
+                    failures.Add($"Recorded GIF has fewer than 2 frames ({_report.GifInfo.FrameCount}).");
                 }
             }
 
@@ -1645,7 +2543,7 @@ namespace Babinski.Unity.Editor
                     return;
                 }
 
-                Debug.Log($"[Babinski Studio CLI] Verification capture PASS ({_report.Shots.Count} shots written to '{Path.GetFullPath(_options.OutputDirectory)}').");
+                Debug.Log($"[Babinski Studio CLI] Verification capture PASS ({_report.Shots.Count} shots, gif={_report.GifInfo.Enabled}, output='{Path.GetFullPath(_options.OutputDirectory)}').");
                 FinishAndScheduleExit(exitCode: 0);
             }
         }
@@ -1746,7 +2644,9 @@ namespace Babinski.Unity.Editor
                 ScenePath = opts.SceneAssetPath,
                 OutputDirectory = string.IsNullOrWhiteSpace(opts.OutputDirectory) ? string.Empty : Path.GetFullPath(opts.OutputDirectory),
                 MotionPreset = opts.MotionPreset.ToString(),
-                Shots = new List<CapturedShotReport>()
+                Shots = new List<CapturedShotReport>(),
+                GifPath = string.Empty,
+                GifInfo = default
             };
         }
 
