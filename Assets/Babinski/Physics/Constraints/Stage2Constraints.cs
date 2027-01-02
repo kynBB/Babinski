@@ -199,6 +199,56 @@ namespace Babinski.Physics.Constraints
             ProjectDynamicSpheres(ref buffers, in stage2Input, prevTau, currTau);
         }
 
+        private struct PreparedDynamicSphere
+        {
+            public double3 CurrCenterD;
+            public double3 DeltaSphereD;
+            public float3 DeltaSphere;
+            public double SphereRadiusD;
+            public float MuStatic;
+            public float MuDynamic;
+        }
+
+        private static bool TryPrepareDynamicSphere(
+            in Stage2Input stage2Input,
+            int sphereIndex,
+            float prevTau,
+            float currTau,
+            out PreparedDynamicSphere prepared)
+        {
+            DynamicSphereInput sphere = stage2Input.GetDynamicSphereOrDefault(sphereIndex);
+            if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
+            {
+                prepared = default;
+                return false;
+            }
+
+            float3 prevCenter = sphere.EvaluateCenter(prevTau);
+            float3 currCenter = sphere.EvaluateCenter(currTau);
+            if (!math.all(math.isfinite(prevCenter)) || !math.all(math.isfinite(currCenter)))
+            {
+                prepared = default;
+                return false;
+            }
+
+            double3 prevCenterD = (double3)prevCenter;
+            double3 currCenterD = (double3)currCenter;
+            double3 deltaSphereD = currCenterD - prevCenterD;
+            double muStaticD = math.max(0.0, (double)sphere.Friction);
+            double muDynamicD = muStaticD * (2.0 / 3.0);
+
+            prepared = new PreparedDynamicSphere
+            {
+                CurrCenterD = currCenterD,
+                DeltaSphereD = deltaSphereD,
+                DeltaSphere = (float3)deltaSphereD,
+                SphereRadiusD = sphere.Radius,
+                MuStatic = (float)muStaticD,
+                MuDynamic = (float)muDynamicD
+            };
+            return true;
+        }
+
         internal static bool ProjectDynamicSpheres(
             ref PonytailStateBuffers buffers,
             in Stage2Input stage2Input,
@@ -214,41 +264,22 @@ namespace Babinski.Physics.Constraints
 
             for (int s = 0; s < count; s++)
             {
-                DynamicSphereInput sphere = stage2Input.GetDynamicSphereOrDefault(s);
-                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
+                if (!TryPrepareDynamicSphere(in stage2Input, s, prevTau, currTau, out PreparedDynamicSphere prepared))
                 {
                     continue;
                 }
-
-                float3 prevCenter = sphere.EvaluateCenter(prevTau);
-                float3 currCenter = sphere.EvaluateCenter(currTau);
-                if (!math.all(math.isfinite(prevCenter)) || !math.all(math.isfinite(currCenter)))
-                {
-                    continue;
-                }
-
-                double3 prevCenterD = (double3)prevCenter;
-                double3 currCenterD = (double3)currCenter;
-                double3 deltaSphereD = currCenterD - prevCenterD;
-                float3 deltaSphere = (float3)deltaSphereD;
-
-                double muStaticD = math.max(0.0, (double)sphere.Friction);
-                double muDynamicD = muStaticD * (2.0 / 3.0);
-                float muStatic = (float)muStaticD;
-                float muDynamic = (float)muDynamicD;
-                double sphereRadiusD = sphere.Radius;
 
                 for (int r = 0; r < buffers.RodCount; r++)
                 {
                     anyMoved |= ProjectSingleDynamicSphereForRod(
                         ref buffers,
                         r,
-                        currCenterD,
-                        deltaSphereD,
-                        deltaSphere,
-                        sphereRadiusD,
-                        muStatic,
-                        muDynamic);
+                        prepared.CurrCenterD,
+                        prepared.DeltaSphereD,
+                        prepared.DeltaSphere,
+                        prepared.SphereRadiusD,
+                        prepared.MuStatic,
+                        prepared.MuDynamic);
                 }
             }
 
@@ -271,39 +302,20 @@ namespace Babinski.Physics.Constraints
 
             for (int s = 0; s < count; s++)
             {
-                DynamicSphereInput sphere = stage2Input.GetDynamicSphereOrDefault(s);
-                if (!sphere.Active || !math.isfinite(sphere.Radius) || sphere.Radius <= 0.0f)
+                if (!TryPrepareDynamicSphere(in stage2Input, s, prevTau, currTau, out PreparedDynamicSphere prepared))
                 {
                     continue;
                 }
-
-                float3 prevCenter = sphere.EvaluateCenter(prevTau);
-                float3 currCenter = sphere.EvaluateCenter(currTau);
-                if (!math.all(math.isfinite(prevCenter)) || !math.all(math.isfinite(currCenter)))
-                {
-                    continue;
-                }
-
-                double3 prevCenterD = (double3)prevCenter;
-                double3 currCenterD = (double3)currCenter;
-                double3 deltaSphereD = currCenterD - prevCenterD;
-                float3 deltaSphere = (float3)deltaSphereD;
-
-                double muStaticD = math.max(0.0, (double)sphere.Friction);
-                double muDynamicD = muStaticD * (2.0 / 3.0);
-                float muStatic = (float)muStaticD;
-                float muDynamic = (float)muDynamicD;
-                double sphereRadiusD = sphere.Radius;
 
                 anyMoved |= ProjectSingleDynamicSphereForRod(
                     ref buffers,
                     rodIndex,
-                    currCenterD,
-                    deltaSphereD,
-                    deltaSphere,
-                    sphereRadiusD,
-                    muStatic,
-                    muDynamic);
+                    prepared.CurrCenterD,
+                    prepared.DeltaSphereD,
+                    prepared.DeltaSphere,
+                    prepared.SphereRadiusD,
+                    prepared.MuStatic,
+                    prepared.MuDynamic);
             }
 
             return anyMoved;

@@ -11,11 +11,13 @@ namespace Babinski.Physics.Solver
 {
     /// <summary>
     /// サブステップ準備 Job: 補間 TieFrame・BodySDF 事前補間・実効減衰係数を
-    /// <see cref="EvalCache"/> に記録し、掴みピンのサブステップ初期化を行う（Zero-GC / Burst Strict / allowUnsafeCode=false）。
+    /// <see cref="EvalCache"/> に記録し、グローバル乗数（<c>LambdaGrabPin</c> および <c>LambdaRootOrientation</c> 末尾領域）の
+    /// ゼロクリアと掴みピンのサブステップ初期化を行う（Zero-GC / Burst Strict / allowUnsafeCode=false）。
     /// </summary>
     [BurstCompile(FloatPrecision.High, FloatMode.Strict, CompileSynchronously = true)]
     internal struct PonytailSubstepPrepJob : IJob
     {
+        public int RodCount;
         public float PrevTau;
         public float CurrTau;
         public HairProfile Profile;
@@ -28,6 +30,7 @@ namespace Babinski.Physics.Solver
         public Stage2Input Stage2Input;
 
         [WriteOnly] public NativeArray<SubstepEvalCacheNative> EvalCache;
+        public NativeArray<float3> LambdaRootOrientation;
         public NativeArray<float> LambdaGrabPin;
         public NativeArray<float> GrabPinTensionsNewtons;
         public NativeArray<byte> GrabPinSlipped;
@@ -62,10 +65,13 @@ namespace Babinski.Physics.Solver
 
             PonytailStateBuffers buffers = new PonytailStateBuffers
             {
+                RodCount = RodCount,
+                LambdaRootOrientation = LambdaRootOrientation,
                 LambdaGrabPin = LambdaGrabPin,
                 GrabPinTensionsNewtons = GrabPinTensionsNewtons,
                 GrabPinSlipped = GrabPinSlipped
             };
+            PonytailStateBuffers.ClearGlobalLagrangeMultipliers(ref buffers);
             Stage2Constraints.PrepareGrabPinsForSubstep(ref buffers, in Stage2Input);
         }
     }
@@ -374,6 +380,10 @@ namespace Babinski.Physics.Solver
 
     /// <summary>
     /// Step 4.5 共存保証ループ・最終違反計測 Job（単一ソース <see cref="PonytailSolver.ExecuteStep45Coexistence"/> を共有）。
+    /// 毎サブステップ末尾で実行され、逐次 <see cref="PonytailSolver.ExecuteSingleSubstep"/> と同一の
+    /// 最終共存パス定数（<c>MaxFinalCoexistencePasses</c> / <c>FinalRepulsionMaxOverlapRatio</c> /
+    /// <c>FinalDynamicSphereViolationToleranceMeters</c> / <c>FinalSdfViolationToleranceMeters</c>）と反復数をそのまま適用する
+    /// （サブステップループ外での追加ポストパスは存在しない）。
     /// 診断カウンタバッファはサブステップ連鎖で累積するため読み書き保持する。
     /// </summary>
     [BurstCompile(FloatPrecision.High, FloatMode.Strict, CompileSynchronously = true)]

@@ -53,6 +53,16 @@ namespace Babinski.Physics.Solver
     }
 
     /// <summary>
+    /// <see cref="SolverExecutionMode.BurstParallelFor"/> 実行時に選択されたディスパッチ経路（境界・フォールバック検証用）。
+    /// </summary>
+    internal enum BurstParallelDispatchPath : byte
+    {
+        None = 0,
+        SingleJobFallback = 1,
+        ParallelFor = 2
+    }
+
+    /// <summary>
     /// Babinski 物理コアの XPBD + Cosserat Rod 固定サブステップソルバ（UnityEngine 非依存）。
     /// 弾性制約・異方性空気抵抗・Smooth-Min ボディ SDF 衝突・クーロン摩擦・ロッド間体積保存・Stage 2 フックを統合実行する。
     /// 既定で <see cref="SolverExecutionMode.BurstJob"/>（<see cref="PonytailSubstepBurstJob"/>）を使用し、
@@ -69,7 +79,7 @@ namespace Babinski.Physics.Solver
         private const float FinalDynamicSphereViolationToleranceMeters = 5.0e-4f;
         private const float FinalRepulsionMaxOverlapRatio = 0.45f;
         private const int MaxFinalCoexistencePasses = 4;
-        private const int MinParallelForRodCount = 4;
+        internal const int MinParallelForRodCount = 4;
         private const int MaxQueuedSubstepsPerFlush = 16;
 
         private readonly Allocator _allocator;
@@ -83,6 +93,9 @@ namespace Babinski.Physics.Solver
 
         /// <summary><see cref="SolverExecutionMode.BurstParallelFor"/> 実行時の innerloopBatchCount（既定: 1）。</summary>
         public int ParallelForBatchCount { get; set; } = 1;
+
+        /// <summary>直近の <see cref="StepSubsteps"/> で選択された BurstParallelFor ディスパッチ経路（テスト監査用）。</summary>
+        internal BurstParallelDispatchPath LastBurstParallelDispatchPath { get; private set; }
 
         /// <summary>固定サブステップ用の時間アキュムレータ [s]。</summary>
         public float TimeAccumulator { get; private set; }
@@ -169,6 +182,7 @@ namespace Babinski.Physics.Solver
                 LastSubstepCount = 0;
                 LastEvaluatedTieFrame = frame;
                 LastFinalViolations = default;
+                LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
                 State.ResetPose(frame);
             }
             else
@@ -192,6 +206,7 @@ namespace Babinski.Physics.Solver
             LastSubstepCount = 0;
             LastEvaluatedTieFrame = tieFrame;
             LastFinalViolations = default;
+            LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
             State.ResetPose(tieFrame, customRootOffsets);
         }
 
@@ -263,6 +278,7 @@ namespace Babinski.Physics.Solver
             if (substepCount <= 0 || dt <= 0.0f || !math.isfinite(dt))
             {
                 LastSubstepCount = 0;
+                LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
                 return;
             }
 
@@ -270,6 +286,7 @@ namespace Babinski.Physics.Solver
 
             if (ExecutionMode == SolverExecutionMode.BurstJob)
             {
+                LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
                 PonytailSubstepBurstJob job = CreateSubstepBurstJob(
                     substepCount,
                     dt,
@@ -294,6 +311,7 @@ namespace Babinski.Physics.Solver
             {
                 if (State.RodCount < MinParallelForRodCount)
                 {
+                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.SingleJobFallback;
                     PonytailSubstepBurstJob fallbackJob = CreateSubstepBurstJob(
                         substepCount,
                         dt,
@@ -306,6 +324,7 @@ namespace Babinski.Physics.Solver
                 }
                 else
                 {
+                    LastBurstParallelDispatchPath = BurstParallelDispatchPath.ParallelFor;
                     ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);
                     NativeArray<float3> rootOffsets = ResolveJobSafeRootOffsets(tieFramePair.RodRootOffsets);
                     int batchCount = math.clamp(ParallelForBatchCount, 1, State.RodCount);
@@ -325,6 +344,7 @@ namespace Babinski.Physics.Solver
 
                         handle = new PonytailSubstepPrepJob
                         {
+                            RodCount = State.RodCount,
                             PrevTau = prevTau,
                             CurrTau = currTau,
                             Profile = pfProfile,
@@ -336,6 +356,7 @@ namespace Babinski.Physics.Solver
                             BodySdfRigPair = bodySdfRigPair,
                             Stage2Input = stage2Input,
                             EvalCache = State.SubstepEvalCacheBuffer,
+                            LambdaRootOrientation = State.LambdaRootOrientation,
                             LambdaGrabPin = State.LambdaGrabPin,
                             GrabPinTensionsNewtons = State.GrabPinTensionsNewtons,
                             GrabPinSlipped = State.GrabPinSlipped
@@ -508,6 +529,9 @@ namespace Babinski.Physics.Solver
                     }
                 }
 
+                // Step 4.5 最終共存保証ループはサブステップループ内の PonytailSubstepStep45CoexistenceJob が
+                // ExecuteStep45Coexistence をそのまま呼ぶため、ループ外の追加ポストパスは存在しない。
+                // また TotalSimulatedTime は Managed / BurstJob と同じ丸め順序（毎サブステップ += dt）で加算し 0-ULP 一致を維持する。
                 LastFinalViolations = ConvertFromNative(State.LastFinalViolationsBuffer[0]);
                 LastEvaluatedTieFrame = tieFramePair.Evaluate(1.0f);
                 for (int k = 0; k < substepCount; k++)
@@ -518,6 +542,7 @@ namespace Babinski.Physics.Solver
                 return;
             }
 
+            LastBurstParallelDispatchPath = BurstParallelDispatchPath.None;
             // Managed / BurstJob ともに同一の非例外共通カーネル ExecuteSingleSubstep を呼ぶため、
             // 事前検証で NaN / -Infinity コンプライアンスに対する ArgumentException 契約を維持する。
             ValidateCompliancesForBurstJob(State, Config.RootOrientationCompliance);

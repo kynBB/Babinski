@@ -64,9 +64,9 @@ namespace Babinski.Physics.Tests
                         label: $"24x24_batch{batchCount}");
                 }
 
-                // 3. RodCount = 3 (< MinParallelForRodCount = 4 フォールバック経路)
+                // 3. RodCount = MinParallelForRodCount - 1 (= 3) フォールバック経路
                 AssertRichFixtureMatchesBurstJob(
-                    rodCount: 3,
+                    rodCount: PonytailSolver.MinParallelForRodCount - 1,
                     segsPerRod: 16,
                     constraintIterations: SolverConfig.Default.ConstraintIterations,
                     batchCount: 1,
@@ -74,6 +74,22 @@ namespace Babinski.Physics.Tests
                     substepsPerFrame: SubstepsPerFrame,
                     useCustomTempOffsets: true,
                     label: "3x16_fallback");
+
+                // 3b. RodCount = MinParallelForRodCount (= 4) 並列ディスパッチ境界（3 -> 4 遷移確認）
+                int[] boundaryBatches = { 1, 2 };
+                for (int b = 0; b < boundaryBatches.Length; b++)
+                {
+                    int batchCount = boundaryBatches[b];
+                    AssertRichFixtureMatchesBurstJob(
+                        rodCount: PonytailSolver.MinParallelForRodCount,
+                        segsPerRod: 16,
+                        constraintIterations: SolverConfig.Default.ConstraintIterations,
+                        batchCount: batchCount,
+                        frameCount: 10,
+                        substepsPerFrame: SubstepsPerFrame,
+                        useCustomTempOffsets: true,
+                        label: $"4x16_parallelBoundary_batch{batchCount}");
+                }
 
                 // 4. ConstraintIterations = 0 エッジケース
                 AssertRichFixtureMatchesBurstJob(
@@ -110,6 +126,162 @@ namespace Babinski.Physics.Tests
                     substepsPerFrame: 40,
                     useCustomTempOffsets: true,
                     label: "12x16_multiFlush40");
+            }
+            finally
+            {
+                JobsUtility.JobDebuggerEnabled = prevDebugger;
+            }
+        }
+
+        [Test]
+        public void BurstParallelFor_ClearsGlobalGrabPinAndTailMultipliers_MatchesBurstJobAndManagedBitExact()
+        {
+            // Direct unit check on ClearGlobalLagrangeMultipliers for LambdaGrabPin and oversized LambdaRootOrientation tail
+            NativeArray<float3> oversizedRootLambda = new NativeArray<float3>(6, Allocator.Persistent);
+            NativeArray<float> grabLambda = new NativeArray<float>(Stage2Input.MaxGrabPins, Allocator.Persistent);
+            try
+            {
+                for (int r = 0; r < oversizedRootLambda.Length; r++)
+                {
+                    oversizedRootLambda[r] = new float3(r + 1.0f, r + 2.0f, r + 3.0f);
+                }
+
+                for (int p = 0; p < grabLambda.Length; p++)
+                {
+                    grabLambda[p] = 10.0f + p;
+                }
+
+                PonytailStateBuffers tailBuffers = new PonytailStateBuffers
+                {
+                    RodCount = 4,
+                    LambdaRootOrientation = oversizedRootLambda,
+                    LambdaGrabPin = grabLambda
+                };
+                PonytailStateBuffers.ClearGlobalLagrangeMultipliers(ref tailBuffers);
+
+                for (int r = 0; r < 4; r++)
+                {
+                    Assert.AreEqual(new float3(r + 1.0f, r + 2.0f, r + 3.0f), oversizedRootLambda[r], $"Active rod {r} must be untouched.");
+                }
+
+                for (int r = 4; r < oversizedRootLambda.Length; r++)
+                {
+                    Assert.AreEqual(float3.zero, oversizedRootLambda[r], $"Tail slot {r} must be cleared.");
+                }
+
+                for (int p = 0; p < grabLambda.Length; p++)
+                {
+                    Assert.AreEqual(0u, math.asuint(grabLambda[p]), $"LambdaGrabPin[{p}] must be cleared.");
+                }
+            }
+            finally
+            {
+                if (oversizedRootLambda.IsCreated)
+                {
+                    oversizedRootLambda.Dispose();
+                }
+
+                if (grabLambda.IsCreated)
+                {
+                    grabLambda.Dispose();
+                }
+            }
+
+            // End-to-end check: seed sentinel values into LambdaGrabPin before stepping Managed / BurstJob / BurstParallelFor
+            bool prevDebugger = JobsUtility.JobDebuggerEnabled;
+            try
+            {
+                JobsUtility.JobDebuggerEnabled = true;
+
+                HumanoidBonePoseSnapshot restPose = BodySdfBoneRigBuilder.CreateSyntheticHumanoidPose(float3.zero, quaternion.identity);
+                BodySdfFitProfile fit = BodySdfBoneRigBuilder.AutoFitProfileFromPose(restPose, BodyCollisionTuningProfile.Hs2ShoulderTuned.SmoothMinK);
+
+                HairProfile profile = HairProfile.Default;
+                profile.RodCount = 8;
+                profile.SegmentsPerRod = 12;
+                profile.LengthMeters = 0.36f;
+                profile.Wetness = 0.40f;
+
+                SolverConfig config = SolverConfig.Default;
+                BodyCollisionTuningProfile.Hs2ShoulderTuned.ApplyTo(ref config);
+                TieFrame initialTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(restPose, fit, 22.0f);
+
+                using var mgdSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.Managed);
+                using var bjSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstJob);
+                using var pfSolver = new PonytailSolver(profile, config, initialTie, Allocator.Persistent, SolverExecutionMode.BurstParallelFor);
+                pfSolver.ParallelForBatchCount = 2;
+                mgdSolver.EnableStep45Diagnostics = true;
+                bjSolver.EnableStep45Diagnostics = true;
+                pfSolver.EnableStep45Diagnostics = true;
+
+                float dt = config.FixedSubstepDt;
+                HumanoidBonePoseSnapshot prevPose = restPose;
+                TieFrame prevTie = initialTie;
+                float3 pinBase = mgdSolver.State.Positions[mgdSolver.State.GetNodeIndex(1, 5)];
+                bool sawSlip = false;
+
+                for (int f = 1; f <= 8; f++)
+                {
+                    // Inject stale non-zero sentinel values into LambdaGrabPin before every frame
+                    for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+                    {
+                        float sentinel = (p + 1) * (0.25f * f);
+                        mgdSolver.State.LambdaGrabPin[p] = sentinel;
+                        bjSolver.State.LambdaGrabPin[p] = sentinel;
+                        pfSolver.State.LambdaGrabPin[p] = sentinel;
+                    }
+
+                    float simTime = f * FrameDt;
+                    HumanoidMotionPoseDelta delta = StandardMotionKinematics.EvaluateHumanoidDelta(StandardMotionPresetId.SuddenTurn90, simTime);
+                    HumanoidBonePoseSnapshot currPose = StandardMotionKinematics.ApplyDeltaToPose(restPose, delta);
+                    TieFrame currTie = BodySdfBoneRigBuilder.ComputeHeadTieFrame(currPose, fit, 22.0f);
+                    TieFramePair tiePair = new TieFramePair(prevTie, currTie);
+                    BodySdfRigPair sdfPair = BodySdfBoneRigBuilder.BuildRigPair(prevPose, currPose, fit);
+
+                    Stage2Input stage2 = Stage2Input.Empty;
+                    if (f <= 5)
+                    {
+                        stage2.SetGrabPin(0, new GrabPinInput
+                        {
+                            RodIndex = 1,
+                            NodeIndex = 5,
+                            PrevTargetWorldPos = pinBase + new float3(0.0f, 0.0f, (f - 1) * 0.03f),
+                            TargetWorldPos = pinBase + new float3(0.0f, 0.0f, f * 0.03f),
+                            InterpolateTarget = true,
+                            Compliance = 1.0e-4f,
+                            MaxTensionNewtons = 0.015f,
+                            Active = true
+                        });
+                    }
+
+                    mgdSolver.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                    bjSolver.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+                    pfSolver.StepSubsteps(SubstepsPerFrame, dt, tiePair, sdfPair, WindField.Calm, stage2);
+
+                    Assert.AreEqual(BurstParallelDispatchPath.ParallelFor, pfSolver.LastBurstParallelDispatchPath, $"frame {f}: expected ParallelFor dispatch.");
+                    AssertBitExactFull(mgdSolver, bjSolver, $"ClearGlobal_MgdVsBj_f{f}");
+                    AssertBitExactFull(mgdSolver, pfSolver, $"ClearGlobal_MgdVsPf_f{f}");
+
+                    for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
+                    {
+                        Assert.AreEqual(math.asuint(mgdSolver.State.LambdaGrabPin[p]), math.asuint(bjSolver.State.LambdaGrabPin[p]), $"f{f}: Mgd vs Bj LambdaGrabPin[{p}]");
+                        Assert.AreEqual(math.asuint(mgdSolver.State.LambdaGrabPin[p]), math.asuint(pfSolver.State.LambdaGrabPin[p]), $"f{f}: Mgd vs Pf LambdaGrabPin[{p}]");
+                        if (f > 5)
+                        {
+                            Assert.AreEqual(0u, math.asuint(pfSolver.State.LambdaGrabPin[p]), $"f{f}: inactive LambdaGrabPin[{p}] must be zero.");
+                        }
+                    }
+
+                    if (mgdSolver.State.GrabPinSlipped[0] != 0)
+                    {
+                        sawSlip = true;
+                    }
+
+                    prevPose = currPose;
+                    prevTie = currTie;
+                }
+
+                Assert.IsTrue(sawSlip, "ClearGlobal test should trigger GrabPin slip.");
             }
             finally
             {
@@ -244,6 +416,11 @@ namespace Babinski.Physics.Tests
                     sawGrabPinSlip = true;
                 }
 
+                BurstParallelDispatchPath expectedPath = rodCount < PonytailSolver.MinParallelForRodCount
+                    ? BurstParallelDispatchPath.SingleJobFallback
+                    : BurstParallelDispatchPath.ParallelFor;
+                Assert.AreEqual(expectedPath, parSolver.LastBurstParallelDispatchPath, $"{label}_f{f}: unexpected BurstParallelFor dispatch path.");
+
                 AssertBitExactFull(refSolver, parSolver, $"{label}_f{f}");
 
                 prevPose = currPose;
@@ -273,14 +450,14 @@ namespace Babinski.Physics.Tests
                 BenchResult pf1 = MeasureMode(SolverExecutionMode.BurstParallelFor, 1, rodCount, segsPerRod, wetness, useBodySdf, enableRepulsion, warmupFrames, measureFrames, out PonytailState pf1State);
                 try
                 {
-                    AssertBitExactStateOnly(refState, pf1State, $"{name}_batch1");
+                    AssertBitExactSnapshotFull(in bj, refState, in pf1, pf1State, $"{name}_batch1");
                     Assert.AreEqual(bj.EndOverlapPairs, pf1.EndOverlapPairs, $"{name}_batch1: endOverlapPairs mismatch.");
                     Assert.AreEqual(bj.EndOverlapNodes, pf1.EndOverlapNodes, $"{name}_batch1: endOverlapNodes mismatch.");
 
                     BenchResult pf2 = MeasureMode(SolverExecutionMode.BurstParallelFor, 2, rodCount, segsPerRod, wetness, useBodySdf, enableRepulsion, warmupFrames, measureFrames, out PonytailState pf2State);
                     try
                     {
-                        AssertBitExactStateOnly(refState, pf2State, $"{name}_batch2");
+                        AssertBitExactSnapshotFull(in bj, refState, in pf2, pf2State, $"{name}_batch2");
                         Assert.AreEqual(bj.EndOverlapPairs, pf2.EndOverlapPairs, $"{name}_batch2: endOverlapPairs mismatch.");
                         Assert.AreEqual(bj.EndOverlapNodes, pf2.EndOverlapNodes, $"{name}_batch2: endOverlapNodes mismatch.");
 
@@ -309,6 +486,8 @@ namespace Babinski.Physics.Tests
             public double MedianMs;
             public int EndOverlapPairs;
             public int EndOverlapNodes;
+            public FinalConstraintViolations FinalViolations;
+            public double TotalSimulatedTime;
         }
 
         private static BenchResult MeasureMode(
@@ -396,12 +575,26 @@ namespace Babinski.Physics.Tests
             snapshotState.Orientations.CopyFrom(solver.State.Orientations);
             snapshotState.PrevOrientations.CopyFrom(solver.State.PrevOrientations);
             snapshotState.AngularVelocities.CopyFrom(solver.State.AngularVelocities);
+            snapshotState.BodyContactSlotCounts.CopyFrom(solver.State.BodyContactSlotCounts);
+            snapshotState.BodyContactSlots.CopyFrom(solver.State.BodyContactSlots);
+            snapshotState.GrabPinTensionsNewtons.CopyFrom(solver.State.GrabPinTensionsNewtons);
+            snapshotState.GrabPinSlipped.CopyFrom(solver.State.GrabPinSlipped);
+
+            if (mode == SolverExecutionMode.BurstParallelFor)
+            {
+                BurstParallelDispatchPath expectedPath = rodCount < PonytailSolver.MinParallelForRodCount
+                    ? BurstParallelDispatchPath.SingleJobFallback
+                    : BurstParallelDispatchPath.ParallelFor;
+                Assert.AreEqual(expectedPath, solver.LastBurstParallelDispatchPath, $"{mode} batch={batchCount}: unexpected dispatch path.");
+            }
 
             return new BenchResult
             {
                 MedianMs = medianMs,
                 EndOverlapPairs = overlapPairs,
-                EndOverlapNodes = overlapNodes
+                EndOverlapNodes = overlapNodes,
+                FinalViolations = solver.LastFinalViolations,
+                TotalSimulatedTime = solver.TotalSimulatedTime
             };
         }
 
@@ -475,19 +668,33 @@ namespace Babinski.Physics.Tests
             }
         }
 
-        private static void AssertBitExactFull(PonytailSolver expected, PonytailSolver actual, string label)
+        private static void AssertBitExactSnapshotFull(
+            in BenchResult expectedBench,
+            PonytailState expectedState,
+            in BenchResult actualBench,
+            PonytailState actualState,
+            string label)
         {
-            AssertBitExactStateOnly(expected.State, actual.State, label);
+            AssertBitExactStateOnly(expectedState, actualState, label);
+            AssertBitExactAuxiliaryState(expectedState, actualState, label);
+            AssertBitExactFinalViolations(in expectedBench.FinalViolations, in actualBench.FinalViolations, label);
+            Assert.AreEqual(
+                BitConverter.DoubleToInt64Bits(expectedBench.TotalSimulatedTime),
+                BitConverter.DoubleToInt64Bits(actualBench.TotalSimulatedTime),
+                $"{label}: TotalSimulatedTime");
+        }
 
-            for (int i = 0; i < expected.State.TotalNodeCount; i++)
+        private static void AssertBitExactAuxiliaryState(PonytailState expected, PonytailState actual, string label)
+        {
+            for (int i = 0; i < expected.TotalNodeCount; i++)
             {
-                Assert.AreEqual(expected.State.BodyContactSlotCounts[i], actual.State.BodyContactSlotCounts[i], $"{label}: BodyContactSlotCounts[{i}]");
-                int count = expected.State.BodyContactSlotCounts[i];
+                Assert.AreEqual(expected.BodyContactSlotCounts[i], actual.BodyContactSlotCounts[i], $"{label}: BodyContactSlotCounts[{i}]");
+                int count = expected.BodyContactSlotCounts[i];
                 int baseIdx = i * PonytailState.MaxBodyContactSlotsPerNode;
                 for (int s = 0; s < count; s++)
                 {
-                    BodyContactFrictionSlot e = expected.State.BodyContactSlots[baseIdx + s];
-                    BodyContactFrictionSlot a = actual.State.BodyContactSlots[baseIdx + s];
+                    BodyContactFrictionSlot e = expected.BodyContactSlots[baseIdx + s];
+                    BodyContactFrictionSlot a = actual.BodyContactSlots[baseIdx + s];
                     Assert.AreEqual(e.PrimitiveIndex, a.PrimitiveIndex, $"{label}: slot[{i},{s}].PrimitiveIndex");
                     Assert.AreEqual(e.SubKey, a.SubKey, $"{label}: slot[{i},{s}].SubKey");
                     Assert.AreEqual(e.ContactKind, a.ContactKind, $"{label}: slot[{i},{s}].ContactKind");
@@ -501,12 +708,13 @@ namespace Babinski.Physics.Tests
 
             for (int p = 0; p < Stage2Input.MaxGrabPins; p++)
             {
-                Assert.AreEqual(math.asuint(expected.State.GrabPinTensionsNewtons[p]), math.asuint(actual.State.GrabPinTensionsNewtons[p]), $"{label}: GrabPinTensionsNewtons[{p}]");
-                Assert.AreEqual(expected.State.GrabPinSlipped[p], actual.State.GrabPinSlipped[p], $"{label}: GrabPinSlipped[{p}]");
+                Assert.AreEqual(math.asuint(expected.GrabPinTensionsNewtons[p]), math.asuint(actual.GrabPinTensionsNewtons[p]), $"{label}: GrabPinTensionsNewtons[{p}]");
+                Assert.AreEqual(expected.GrabPinSlipped[p], actual.GrabPinSlipped[p], $"{label}: GrabPinSlipped[{p}]");
             }
+        }
 
-            FinalConstraintViolations ev = expected.LastFinalViolations;
-            FinalConstraintViolations av = actual.LastFinalViolations;
+        private static void AssertBitExactFinalViolations(in FinalConstraintViolations ev, in FinalConstraintViolations av, string label)
+        {
             Assert.AreEqual(math.asuint(ev.MaxRodTotalLengthRelError), math.asuint(av.MaxRodTotalLengthRelError), $"{label}: MaxRodTotalLengthRelError");
             Assert.AreEqual(math.asuint(ev.MaxSegmentLengthRelError), math.asuint(av.MaxSegmentLengthRelError), $"{label}: MaxSegmentLengthRelError");
             Assert.AreEqual(math.asuint(ev.MaxBodySdfNodePenetration), math.asuint(av.MaxBodySdfNodePenetration), $"{label}: MaxBodySdfNodePenetration");
@@ -517,6 +725,16 @@ namespace Babinski.Physics.Tests
             Assert.AreEqual(ev.HasBodySdfViolation, av.HasBodySdfViolation, $"{label}: HasBodySdfViolation");
             Assert.AreEqual(ev.HasDynamicSphereViolation, av.HasDynamicSphereViolation, $"{label}: HasDynamicSphereViolation");
             Assert.AreEqual(ev.HasRepulsionViolation, av.HasRepulsionViolation, $"{label}: HasRepulsionViolation");
+        }
+
+        private static void AssertBitExactFull(PonytailSolver expected, PonytailSolver actual, string label)
+        {
+            AssertBitExactStateOnly(expected.State, actual.State, label);
+            AssertBitExactAuxiliaryState(expected.State, actual.State, label);
+
+            FinalConstraintViolations ev = expected.LastFinalViolations;
+            FinalConstraintViolations av = actual.LastFinalViolations;
+            AssertBitExactFinalViolations(in ev, in av, label);
 
             Step45DiagnosticsNative ed = expected.Step45Diagnostics;
             Step45DiagnosticsNative ad = actual.Step45Diagnostics;

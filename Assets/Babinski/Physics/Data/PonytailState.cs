@@ -410,7 +410,10 @@ namespace Babinski.Physics.Data
         }
 
         /// <summary>
-        /// 指定ロッドのラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする共通カーネル（Burst 互換 / 並列安全）。
+        /// 指定ロッドに閉じたラグランジュ乗数（<c>LambdaStretchShear</c> / <c>LambdaBendTwist</c> / <c>LambdaRootOrientation[rodIndex]</c>）および
+        /// ボディ接触累積履歴・空間ハッシュ接触数・厳格距離デルタを Zero-GC でゼロクリアする共通カーネル（Burst 互換 / 並列安全）。
+        /// クロスロッド・グローバルな乗数（<c>LambdaGrabPin</c> および <c>LambdaRootOrientation[RodCount..Length)</c> の末尾領域）は
+        /// <see cref="ClearGlobalLagrangeMultipliers"/> で直列にクリアする。
         /// </summary>
         internal static void ClearRodLagrangeMultipliers(ref PonytailStateBuffers buffers, int rodIndex)
         {
@@ -450,6 +453,30 @@ namespace Babinski.Physics.Data
         }
 
         /// <summary>
+        /// ロッド並列処理外（サブステップ前段の直列処理）で、グローバル・クロスロッドなラグランジュ乗数
+        /// （<c>LambdaRootOrientation[RodCount..Length)</c> の末尾領域および <c>LambdaGrabPin</c> 全要素）をゼロクリアする共通カーネル。
+        /// </summary>
+        internal static void ClearGlobalLagrangeMultipliers(ref PonytailStateBuffers buffers)
+        {
+            if (buffers.LambdaRootOrientation.IsCreated)
+            {
+                int start = math.max(0, buffers.RodCount);
+                for (int r = start; r < buffers.LambdaRootOrientation.Length; r++)
+                {
+                    buffers.LambdaRootOrientation[r] = float3.zero;
+                }
+            }
+
+            if (buffers.LambdaGrabPin.IsCreated)
+            {
+                for (int i = 0; i < buffers.LambdaGrabPin.Length; i++)
+                {
+                    buffers.LambdaGrabPin[i] = 0.0f;
+                }
+            }
+        }
+
+        /// <summary>
         /// サブステップ開始時に全ラグランジュ乗数およびボディ接触累積履歴を Zero-GC でゼロクリアする共通カーネル（Burst 互換）。
         /// </summary>
         internal static void ClearLagrangeMultipliers(ref PonytailStateBuffers buffers)
@@ -459,15 +486,7 @@ namespace Babinski.Physics.Data
                 ClearRodLagrangeMultipliers(ref buffers, r);
             }
 
-            for (int r = buffers.RodCount; r < buffers.LambdaRootOrientation.Length; r++)
-            {
-                buffers.LambdaRootOrientation[r] = float3.zero;
-            }
-
-            for (int i = 0; i < buffers.LambdaGrabPin.Length; i++)
-            {
-                buffers.LambdaGrabPin[i] = 0.0f;
-            }
+            ClearGlobalLagrangeMultipliers(ref buffers);
         }
 
         /// <summary>
