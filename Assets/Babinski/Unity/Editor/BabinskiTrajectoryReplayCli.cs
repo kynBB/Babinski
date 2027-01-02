@@ -177,6 +177,9 @@ namespace Babinski.Unity.Editor
         private static int _waitFrames;
         private static bool _capturePending;
         private static bool _captureCompleted;
+        private static int _pendingCaptureIndex;
+        private static float _pendingCaptureSimTime;
+        private static readonly Action CachedCaptureCallback = OnCaptureHookFired;
         private static int _pendingSimFrames;
         private static int _simStepIndex;
         private static int _preRollSteps;
@@ -229,7 +232,12 @@ namespace Babinski.Unity.Editor
             TrajectoryReplayOptions opts = TrajectoryReplayOptions.Default;
             if (args == null)
             {
-                return opts;
+                if (opts.GifFps > opts.SimHz)
+            {
+                opts.GifFps = opts.SimHz;
+            }
+
+            return opts;
             }
 
             for (int i = 0; i < args.Length; i++)
@@ -319,6 +327,11 @@ namespace Babinski.Unity.Editor
                 {
                     opts.TimeoutSeconds = math.clamp(timeoutSec, 30.0, 1200.0);
                 }
+            }
+
+            if (opts.GifFps > opts.SimHz)
+            {
+                opts.GifFps = opts.SimHz;
             }
 
             return opts;
@@ -662,16 +675,24 @@ namespace Babinski.Unity.Editor
             _nextGifTime += 1.0f / _options.GifFps;
             _capturedGifFrames++;
 
+            _pendingCaptureIndex = captureIdx;
+            _pendingCaptureSimTime = captureSimTime;
             _capturePending = true;
             _captureCompleted = false;
             _pendingSimFrames = 0;
 
-            _hook.SetCallback(() =>
+            _hook.SetCallback(CachedCaptureCallback);
+        }
+
+        private static void OnCaptureHookFired()
+        {
+            if (_hook != null)
             {
                 _hook.ClearCallback();
-                CaptureCurrentFrame(captureIdx, captureSimTime);
-                _captureCompleted = true;
-            });
+            }
+
+            CaptureCurrentFrame(_pendingCaptureIndex, _pendingCaptureSimTime);
+            _captureCompleted = true;
         }
 
         private static void CaptureCurrentFrame(int frameIndex, float simTime)
@@ -730,7 +751,6 @@ namespace Babinski.Unity.Editor
                 string gifPath = Path.Combine(_options.OutputDirectory, _options.GifFileName);
                 GifEncodeResult enc = GifWriter.EncodeToFile(gifPath, _options.Width, _options.Height, _options.GifFps, _gifFramesRgb24);
 
-                _report.Status = "PASS";
                 _report.GifPath = Path.GetFullPath(gifPath);
                 _report.GifSizeBytes = enc.FileSizeBytes;
                 _report.FrameCount = _gifFramesRgb24.Count;
@@ -739,9 +759,20 @@ namespace Babinski.Unity.Editor
                 _report.MeanPhysicsMs = mean;
                 _report.P95PhysicsMs = p95;
 
-                if (!math.isfinite(_report.MinTipElevDeg)) _report.MinTipElevDeg = 0.0f;
-                if (!math.isfinite(_report.MaxTipElevDeg)) _report.MaxTipElevDeg = 0.0f;
+                bool metricsFinite =
+                    _report.AllFinite &&
+                    math.isfinite(_report.MaxLengthErrorRatioOverall) &&
+                    math.isfinite(_report.MaxTipSpreadRadiusMeters) &&
+                    math.isfinite(_report.MinTipElevDeg) &&
+                    math.isfinite(_report.MaxTipElevDeg);
 
+                if (!metricsFinite)
+                {
+                    FailJob(1, "Replay produced non-finite simulation state or metrics.");
+                    return;
+                }
+
+                _report.Status = "PASS";
                 string jsonPath = Path.Combine(_options.OutputDirectory, "replay_telemetry.json");
                 File.WriteAllText(jsonPath, JsonUtility.ToJson(_report, prettyPrint: true));
 
@@ -937,6 +968,12 @@ namespace Babinski.Unity.Editor
                 col[headers[i].Trim()] = i;
             }
 
+            if (!col.ContainsKey("t_phys"))
+            {
+                throw new InvalidDataException($"Trajectory CSV is missing required 't_phys' column: '{path}'.");
+            }
+
+            float prevTime = float.NegativeInfinity;
             for (int row = 1; row < lines.Length; row++)
             {
                 string line = lines[row].Trim();
@@ -946,9 +983,20 @@ namespace Babinski.Unity.Editor
                 }
 
                 string[] parts = line.Split(',');
+                if (!TryReadCol(parts, col, "t_phys", out float sampleTime))
+                {
+                    throw new InvalidDataException($"Trajectory CSV row {row + 1} has missing or non-finite 't_phys'.");
+                }
+
+                if (sampleTime < prevTime)
+                {
+                    throw new InvalidDataException($"Trajectory CSV timestamps must be monotonically non-decreasing (row {row + 1}: {sampleTime} < {prevTime}).");
+                }
+
+                prevTime = sampleTime;
                 TrajectorySample s = new TrajectorySample
                 {
-                    Time = ReadCol(parts, col, "t_phys"),
+                    Time = sampleTime,
                     DxForward = ReadCol(parts, col, "dx_forward_m"),
                     DyUp = ReadCol(parts, col, "dy_up_m"),
                     DzLateral = ReadCol(parts, col, "dz_lateral_m"),
@@ -963,20 +1011,32 @@ namespace Babinski.Unity.Editor
             return list;
         }
 
-        private static float ReadCol(string[] parts, Dictionary<string, int> col, string name)
+        private static bool TryReadCol(string[] parts, Dictionary<string, int> col, string name, out float value)
         {
             if (col.TryGetValue(name, out int idx) && idx >= 0 && idx < parts.Length &&
-                float.TryParse(parts[idx].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float val) &&
-                math.isfinite(val))
+                float.TryParse(parts[idx].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) &&
+                math.isfinite(parsed))
             {
-                return val;
+                value = parsed;
+                return true;
             }
 
-            return 0.0f;
+            value = 0.0f;
+            return false;
+        }
+
+        private static float ReadCol(string[] parts, Dictionary<string, int> col, string name)
+        {
+            return TryReadCol(parts, col, name, out float val) ? val : 0.0f;
         }
 
         private static TrajectorySample EvaluateSampleAt(float t)
         {
+            if (_samples == null || _samples.Count == 0)
+            {
+                return default;
+            }
+
             if (t <= _samples[0].Time)
             {
                 return _samples[0];
