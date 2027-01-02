@@ -185,6 +185,29 @@ namespace Babinski.Unity.Rendering
             return activeColorSpace == ColorSpace.Linear ? srgbColor.linear : srgbColor;
         }
 
+        internal static void ApplyColorsToPropertyBlock(
+            MaterialPropertyBlock propertyBlock,
+            Color baseColor,
+            Color tipColor,
+            Color primarySpecColor,
+            Color secondarySpecColor,
+            Color transmissionColor,
+            ColorSpace activeColorSpace)
+        {
+            if (propertyBlock == null)
+            {
+                return;
+            }
+
+            // MaterialPropertyBlock.SetColor は Linear 環境で暗黙に sRGB->Linear 変換するため、
+            // ToShaderColor で1回だけ変換した値を SetVector で直接アップロードして二重 Linear 化を防ぐ。
+            propertyBlock.SetVector(BaseColorId, (Vector4)ToShaderColor(baseColor, activeColorSpace));
+            propertyBlock.SetVector(TipColorId, (Vector4)ToShaderColor(tipColor, activeColorSpace));
+            propertyBlock.SetVector(PrimarySpecColorId, (Vector4)ToShaderColor(primarySpecColor, activeColorSpace));
+            propertyBlock.SetVector(SecondarySpecColorId, (Vector4)ToShaderColor(secondarySpecColor, activeColorSpace));
+            propertyBlock.SetVector(TransmissionColorId, (Vector4)ToShaderColor(transmissionColor, activeColorSpace));
+        }
+
         public void SetSilhouetteBlackShader(Shader shader)
         {
             if (_silhouetteBlackShader == shader)
@@ -371,12 +394,14 @@ namespace Babinski.Unity.Rendering
 
             if (_hairMaterialOverride == null)
             {
-                ColorSpace activeColorSpace = QualitySettings.activeColorSpace;
-                _propertyBlock.SetColor(BaseColorId, ToShaderColor(_baseColor, activeColorSpace));
-                _propertyBlock.SetColor(TipColorId, ToShaderColor(_tipColor, activeColorSpace));
-                _propertyBlock.SetColor(PrimarySpecColorId, ToShaderColor(_primarySpecColor, activeColorSpace));
-                _propertyBlock.SetColor(SecondarySpecColorId, ToShaderColor(_secondarySpecColor, activeColorSpace));
-                _propertyBlock.SetColor(TransmissionColorId, ToShaderColor(_transmissionColor, activeColorSpace));
+                ApplyColorsToPropertyBlock(
+                    _propertyBlock,
+                    _baseColor,
+                    _tipColor,
+                    _primarySpecColor,
+                    _secondarySpecColor,
+                    _transmissionColor,
+                    QualitySettings.activeColorSpace);
                 _propertyBlock.SetFloat(MinPixelWidthId, _minPixelWidth);
                 _propertyBlock.SetFloat(OpacityId, _opacity);
             }

@@ -1,3 +1,4 @@
+using Babinski.Physics.Config;
 using Babinski.Unity.Character;
 using Babinski.Unity.Interaction;
 using Babinski.Unity.Rendering;
@@ -107,6 +108,20 @@ namespace Babinski.Unity.Harness
 
                 dummyBodyRenderer = GetOrAddComponent<DummyBodyMeshRenderer>(gameObject);
                 dummyBodyRenderer.Configure(runner, hairRenderer, _mannequinLitShader, _silhouetteBlackShader);
+
+                if (rigBinding != null && rigBinding.HasResolvedBones &&
+                    rigBinding.TryRefreshMatchedCharacterHairAppearance(
+                        out StudioHairAppearancePreset matchedHair,
+                        out string matchedHairSource))
+                {
+                    StudioPresetBridge.ApplyHairAppearance(matchedHair, hairRenderer, hairTieRenderer);
+                    Debug.Log(
+                        $"[Babinski Bootstrap] Auto-matched hair color from '{matchedHairSource}': " +
+                        $"Base=({matchedHair.BaseColor.R:F3}, {matchedHair.BaseColor.G:F3}, {matchedHair.BaseColor.B:F3}), " +
+                        $"Tip=({matchedHair.TipColor.R:F3}, {matchedHair.TipColor.G:F3}, {matchedHair.TipColor.B:F3}), " +
+                        $"Spec1=({matchedHair.PrimarySpecColor.R:F3}, {matchedHair.PrimarySpecColor.G:F3}, {matchedHair.PrimarySpecColor.B:F3}).",
+                        this);
+                }
 
                 // GPU ヘア描画が有効な構成では背景色管理を BabinskiHairRenderer 側へ一本化し、ガイドロッドを非表示にする
                 visualizer.ManageCameraBackground = false;

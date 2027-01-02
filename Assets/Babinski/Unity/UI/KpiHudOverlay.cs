@@ -117,6 +117,7 @@ namespace Babinski.Unity.UI
         private string[] _savedPresetNames = Array.Empty<string>();
         private bool _presetListLoaded;
         private int _selectedHairPaletteIndex = 0;
+        private bool _hairPaletteSelectionInitialized;
 
         private Rect _kpiRect = new Rect(12.0f, 12.0f, 315.0f, 272.0f);
         private Rect _controlRect = new Rect(0.0f, 12.0f, 348.0f, 740.0f);
@@ -1037,8 +1038,38 @@ namespace Babinski.Unity.UI
         {
             GUILayout.Label("<b>2.5 Hair Color & Studio Presets</b>", richLabel);
 
+            var rig = _runner != null ? _runner.CharacterRigBinding : null;
+            bool hasModelMatch = rig != null && rig.HasMatchedCharacterHairAppearance;
+            if (!_hairPaletteSelectionInitialized)
+            {
+                _hairPaletteSelectionInitialized = true;
+                if (hasModelMatch)
+                {
+                    _selectedHairPaletteIndex = -1;
+                }
+            }
+
             if (_hairRenderer != null || _hairTieRenderer != null)
             {
+                if (hasModelMatch)
+                {
+                    Color prevMatch = GUI.color;
+                    if (_selectedHairPaletteIndex == -1)
+                    {
+                        GUI.color = SelectedPresetColor;
+                    }
+
+                    if (GUILayout.Button("Match Model"))
+                    {
+                        _selectedHairPaletteIndex = -1;
+                        StudioPresetBridge.ApplyHairAppearance(rig.MatchedCharacterHairAppearance, _hairRenderer, _hairTieRenderer);
+                        SyncCharacterScalpColorWithRefresh(Color.white, restoreOriginal: true);
+                        _presetStatusMessage = $"Color: Match Model ({rig.MatchedHairSourceMaterialName})";
+                    }
+
+                    GUI.color = prevMatch;
+                }
+
                 var palettes = StudioPresetBridge.BuiltInHairPalettes;
                 int cols = 3;
                 for (int rowStart = 0; rowStart < palettes.Length; rowStart += cols)
@@ -1057,6 +1088,11 @@ namespace Babinski.Unity.UI
                         {
                             _selectedHairPaletteIndex = idx;
                             StudioPresetBridge.ApplyHairAppearance(palettes[idx].Appearance, _hairRenderer, _hairTieRenderer);
+                            if (_hairRenderer != null)
+                            {
+                                SyncCharacterScalpColorWithRefresh(_hairRenderer.BaseColor, restoreOriginal: false);
+                            }
+
                             _presetStatusMessage = $"Color: {palettes[idx].DisplayName}";
                         }
 
@@ -1074,6 +1110,11 @@ namespace Babinski.Unity.UI
                 StudioPreset def = StudioPreset.Default;
                 StudioPresetBridge.ApplyPreset(def, _runner, _strandExpand, _hairRenderer, _baseHairController, _hairTieRenderer);
                 _selectedHairPaletteIndex = 0;
+                if (_hairRenderer != null)
+                {
+                    SyncCharacterScalpColorWithRefresh(_hairRenderer.BaseColor, restoreOriginal: false);
+                }
+
                 _presetStatusMessage = "Applied: Default";
             }
 
@@ -1081,6 +1122,12 @@ namespace Babinski.Unity.UI
             {
                 StudioPreset tuned = StudioPreset.Hs2ShoulderTuned;
                 StudioPresetBridge.ApplyPreset(tuned, _runner, _strandExpand, _hairRenderer, _baseHairController, _hairTieRenderer);
+                _selectedHairPaletteIndex = -2;
+                if (_hairRenderer != null)
+                {
+                    SyncCharacterScalpColorWithRefresh(_hairRenderer.BaseColor, restoreOriginal: false);
+                }
+
                 _presetStatusMessage = "Applied: HS2 Shoulder";
             }
 
@@ -1135,6 +1182,12 @@ namespace Babinski.Unity.UI
                                 out _presetStatusMessage))
                         {
                             StudioPresetBridge.ApplyPreset(loaded, _runner, _strandExpand, _hairRenderer, _baseHairController, _hairTieRenderer);
+                            _selectedHairPaletteIndex = -2;
+                            if (_hairRenderer != null)
+                            {
+                                SyncCharacterScalpColorWithRefresh(_hairRenderer.BaseColor, restoreOriginal: false);
+                            }
+
                             _presetNameInput = loaded.PresetName;
                         }
                     }
@@ -1144,6 +1197,35 @@ namespace Babinski.Unity.UI
             if (!string.IsNullOrEmpty(_presetStatusMessage))
             {
                 GUILayout.Label(_presetStatusMessage);
+            }
+        }
+
+        private void SyncCharacterScalpColorWithRefresh(Color babinskiBaseSrgb, bool restoreOriginal)
+        {
+            var rig = _runner != null ? _runner.CharacterRigBinding : null;
+            if (rig == null || !rig.HasResolvedBones)
+            {
+                return;
+            }
+
+            bool wasSilhouette = _hairRenderer != null && _hairRenderer.SilhouetteMode;
+            if (wasSilhouette)
+            {
+                _hairRenderer.SetCharacterRenderersForSilhouette(null);
+            }
+
+            if (restoreOriginal)
+            {
+                rig.RestoreOriginalScalpSubmeshHairColor();
+            }
+            else
+            {
+                rig.SyncScalpSubmeshHairColor(babinskiBaseSrgb);
+            }
+
+            if (wasSilhouette && _hairRenderer != null)
+            {
+                _hairRenderer.SetCharacterRenderersForSilhouette(rig.BodyRenderers);
             }
         }
 

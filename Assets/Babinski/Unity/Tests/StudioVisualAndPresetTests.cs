@@ -213,6 +213,31 @@ namespace Babinski.Unity.Tests
         }
 
         [Test]
+        public void BabinskiHairRenderer_ApplyColorsToPropertyBlock_UploadsSingleLinearWithoutDoubleConversion()
+        {
+            Color srgb = new Color(0.24f, 0.18f, 0.36f, 1.0f);
+            Color expectedLinear = srgb.linear;
+            Color doubleLinear = expectedLinear.linear;
+
+            MaterialPropertyBlock mpb = new MaterialPropertyBlock();
+            BabinskiHairRenderer.ApplyColorsToPropertyBlock(
+                mpb,
+                srgb,
+                srgb,
+                srgb,
+                srgb,
+                srgb,
+                ColorSpace.Linear);
+
+            Vector4 uploaded = mpb.GetVector(Shader.PropertyToID("_BaseColor"));
+            Assert.AreEqual(expectedLinear.r, uploaded.x, 1e-5f);
+            Assert.AreEqual(expectedLinear.g, uploaded.y, 1e-5f);
+            Assert.AreEqual(expectedLinear.b, uploaded.z, 1e-5f);
+            Assert.AreEqual(expectedLinear.a, uploaded.w, 1e-5f);
+            Assert.Greater(Mathf.Abs(uploaded.x - doubleLinear.r), 0.01f, "Must not double-convert sRGB->Linear.");
+        }
+
+        [Test]
         public void StrandSeedGenerator_GenerateScalpBaseSeeds_UsesMultipleNearestNeighborsAndHandlesSmallCounts()
         {
             BodySdfFitProfile fit = BodySdfFitProfile.DefaultHs2;
@@ -342,6 +367,141 @@ namespace Babinski.Unity.Tests
             finally
             {
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [Test]
+        public void CharacterHairColorMatcher_MaterialClassification_IdentifiesHairBackAndExcludesFaceAndAccessories()
+        {
+            Assert.IsTrue(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("F00_000_HairBack_00_HAIR"));
+            Assert.IsTrue(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("F00_000_Hair_00_HAIR_01"));
+            Assert.IsTrue(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("ScalpHair"));
+
+            Assert.IsFalse(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("F00_000_00_FaceEyelash_00_FACE"));
+            Assert.IsFalse(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("F00_000_00_FaceBrow_00_FACE"));
+            Assert.IsFalse(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("Hairband_Mat"));
+            Assert.IsFalse(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("BabinskiHairRuntimeMaterial"));
+            Assert.IsFalse(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("Hair_Ribbon_01"));
+            Assert.IsFalse(CharacterHairColorMatcher.IsScalpOrHairBackMaterialName("Body_SKIN"));
+
+            Assert.IsTrue(CharacterHairColorMatcher.IsEyebrowMaterialName("F00_000_00_FaceBrow_00_FACE"));
+            Assert.IsTrue(CharacterHairColorMatcher.IsEyebrowMaterialName("cf_m_mayuge"));
+            Assert.IsFalse(CharacterHairColorMatcher.IsEyebrowMaterialName("F00_000_HairBack_00_HAIR"));
+        }
+
+        [Test]
+        public void CharacterHairColorMatcher_BuildMatchedHairAppearance_PreservesCoolIndigoHueAndPreventsBrightClipping()
+        {
+            // Shino-like dark indigo (lit * texAvg, shade * texAvg in sRGB)
+            Color indigoLit = new Color(0.065f, 0.093f, 0.145f, 1.0f);
+            Color indigoShade = new Color(0.166f, 0.140f, 0.287f, 1.0f);
+
+            StudioHairAppearancePreset indigo = CharacterHairColorMatcher.BuildMatchedHairAppearance(
+                indigoLit,
+                indigoShade,
+                hasShadeColor: true);
+
+            Assert.IsTrue(indigo.BaseColor.IsValid);
+            Assert.IsTrue(indigo.TipColor.IsValid);
+            Assert.IsTrue(indigo.PrimarySpecColor.IsValid);
+            Assert.IsTrue(indigo.SecondarySpecColor.IsValid);
+            Assert.IsTrue(indigo.TransmissionColor.IsValid);
+            Assert.IsTrue(indigo.HairTieColor.IsValid);
+
+            Assert.Greater(indigo.BaseColor.B, indigo.BaseColor.R, "Indigo base must stay blue-dominant.");
+            Assert.Greater(indigo.BaseColor.B, indigo.BaseColor.G, "Indigo base must stay blue-dominant.");
+            Assert.Greater(indigo.PrimarySpecColor.B, indigo.PrimarySpecColor.R, "Primary spec must carry cool hue tint.");
+            Assert.Greater(indigo.SecondarySpecColor.B, indigo.SecondarySpecColor.R, "Secondary spec must carry cool hue tint.");
+            Assert.Greater(indigo.TransmissionColor.B, indigo.TransmissionColor.R, "Transmission must carry cool hue tint.");
+
+            // Bright blonde must scale uniformly without shifting R/G/B ordering via per-channel clipping
+            Color brightBlonde = new Color(0.90f, 0.72f, 0.36f, 1.0f);
+            StudioHairAppearancePreset blonde = CharacterHairColorMatcher.BuildMatchedHairAppearance(
+                brightBlonde,
+                brightBlonde,
+                hasShadeColor: false);
+
+            Assert.IsTrue(blonde.BaseColor.IsValid);
+            Assert.Greater(blonde.BaseColor.R, blonde.BaseColor.G);
+            Assert.Greater(blonde.BaseColor.G, blonde.BaseColor.B);
+            Assert.LessOrEqual(blonde.BaseColor.R, 0.941f);
+            Assert.LessOrEqual(blonde.TipColor.R, 0.961f);
+        }
+
+        [Test]
+        public void CharacterHairColorMatcher_TryExtractCharacterHairColor_PrefersHairBackAndAppliesTextureMultiply()
+        {
+            GameObject root = new GameObject("HairColorExtractTest");
+            Shader shader = Shader.Find("VRM10/Universal Render Pipeline/MToon10");
+            if (shader == null) shader = Shader.Find("Universal Render Pipeline/Lit");
+            if (shader == null) shader = Shader.Find("Sprites/Default");
+            Assert.IsNotNull(shader, "A shader supporting _Color / _MainTex must exist.");
+
+            Texture2D tex = new Texture2D(4, 4, TextureFormat.RGBA32, false, linear: false);
+            Material skinMat = new Material(shader) { name = "Body_00_SKIN" };
+            Material hairBackMat = new Material(shader) { name = "F00_000_HairBack_00_HAIR" };
+
+            try
+            {
+                Color32[] pixels = new Color32[16];
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    pixels[i] = new Color32(128, 128, 128, 255); // ~0.502 sRGB
+                }
+
+                tex.SetPixels32(pixels);
+                tex.Apply(false, false);
+
+                if (skinMat.HasProperty("_Color")) skinMat.SetColor("_Color", Color.red);
+                if (skinMat.HasProperty("_BaseColor")) skinMat.SetColor("_BaseColor", Color.red);
+
+                Color matLit = new Color(0.20f, 0.30f, 0.60f, 1.0f);
+                if (hairBackMat.HasProperty("_Color")) hairBackMat.SetColor("_Color", matLit);
+                if (hairBackMat.HasProperty("_BaseColor")) hairBackMat.SetColor("_BaseColor", matLit);
+                if (hairBackMat.HasProperty("_MainTex")) hairBackMat.SetTexture("_MainTex", tex);
+                if (hairBackMat.HasProperty("_BaseMap")) hairBackMat.SetTexture("_BaseMap", tex);
+
+                Color matShade = new Color(0.40f, 0.36f, 0.80f, 1.0f);
+                bool shaderHasShade = hairBackMat.HasProperty("_ShadeColor");
+                if (shaderHasShade)
+                {
+                    hairBackMat.SetColor("_ShadeColor", matShade);
+                }
+
+                GameObject bodyGo = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                bodyGo.name = "Body";
+                bodyGo.transform.SetParent(root.transform, false);
+                bodyGo.GetComponent<Renderer>().sharedMaterials = new[] { skinMat, hairBackMat };
+
+                bool ok = CharacterHairColorMatcher.TryExtractCharacterHairColor(
+                    root,
+                    out Color extractedLit,
+                    out Color extractedShade,
+                    out bool hasShade,
+                    out string sourceMatName);
+
+                Assert.IsTrue(ok);
+                Assert.AreEqual("F00_000_HairBack_00_HAIR", sourceMatName);
+                Assert.AreEqual(shaderHasShade, hasShade);
+
+                float texAvg = 128.0f / 255.0f;
+                Assert.AreEqual(matLit.r * texAvg, extractedLit.r, 0.02f);
+                Assert.AreEqual(matLit.g * texAvg, extractedLit.g, 0.02f);
+                Assert.AreEqual(matLit.b * texAvg, extractedLit.b, 0.02f);
+
+                if (shaderHasShade)
+                {
+                    Assert.AreEqual(matShade.r * texAvg, extractedShade.r, 0.02f);
+                    Assert.AreEqual(matShade.g * texAvg, extractedShade.g, 0.02f);
+                    Assert.AreEqual(matShade.b * texAvg, extractedShade.b, 0.02f);
+                }
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(root);
+                UnityEngine.Object.DestroyImmediate(skinMat);
+                UnityEngine.Object.DestroyImmediate(hairBackMat);
+                UnityEngine.Object.DestroyImmediate(tex);
             }
         }
     }

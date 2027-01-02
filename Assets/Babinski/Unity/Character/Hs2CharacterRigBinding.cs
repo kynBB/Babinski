@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Babinski.Physics.Character;
+using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Unity.Mathematics;
 using UnityEngine;
@@ -111,6 +112,12 @@ namespace Babinski.Unity.Character
         private SiUnitValidationReport _lastScaleReport;
         private BodySdfFitProfile _cachedFitProfile = BodySdfFitProfile.DefaultHs2;
         private Renderer[] _bodyRenderers = Array.Empty<Renderer>();
+        private bool _hasMatchedCharacterHairAppearance;
+        private StudioHairAppearancePreset _matchedCharacterHairAppearance;
+        private string _matchedHairSourceMaterialName = string.Empty;
+        private readonly Dictionary<Material, Material> _scalpRuntimeMaterialClones = new Dictionary<Material, Material>();
+        private readonly Dictionary<Material, CharacterHairColorMatcher.OriginalScalpMaterialState> _scalpOriginalMaterialStates =
+            new Dictionary<Material, CharacterHairColorMatcher.OriginalScalpMaterialState>();
 
         public Animator TargetAnimator => _animator;
         /// <summary>Humanoid Animator と必須上半身ボーンの解決が完了しているか（SI 検証成否とは分離）。</summary>
@@ -127,6 +134,59 @@ namespace Babinski.Unity.Character
         public SiUnitValidationReport LastScaleReport => _lastScaleReport;
         public int DetectedLegacyHairRendererCount => _detectedLegacyHairRendererCount;
         public Renderer[] BodyRenderers => _bodyRenderers;
+        public bool HasMatchedCharacterHairAppearance => _hasMatchedCharacterHairAppearance;
+        public StudioHairAppearancePreset MatchedCharacterHairAppearance => _matchedCharacterHairAppearance;
+        public string MatchedHairSourceMaterialName => _matchedHairSourceMaterialName;
+
+        public void SetMatchedCharacterHairAppearance(in StudioHairAppearancePreset appearance, string sourceMaterialName)
+        {
+            _matchedCharacterHairAppearance = appearance.Sanitized();
+            _matchedHairSourceMaterialName = sourceMaterialName ?? string.Empty;
+            _hasMatchedCharacterHairAppearance = true;
+        }
+
+        public bool TryRefreshMatchedCharacterHairAppearance(
+            out StudioHairAppearancePreset appearance,
+            out string sourceMaterialName)
+        {
+            GameObject targetRoot = _animator != null ? _animator.gameObject : gameObject;
+            if (CharacterHairColorMatcher.TryBuildMatchedAppearance(targetRoot, out appearance, out sourceMaterialName))
+            {
+                SetMatchedCharacterHairAppearance(appearance, sourceMaterialName);
+                return true;
+            }
+
+            _hasMatchedCharacterHairAppearance = false;
+            _matchedHairSourceMaterialName = string.Empty;
+            return false;
+        }
+
+        /// <summary>
+        /// 可視ボディ上の頭皮サブメッシュ（HairBack 等）を Babinski パレット色へ同期させる。
+        /// 元アセットを汚さないようランタイム複製マテリアルを遅延生成する。
+        /// </summary>
+        public int SyncScalpSubmeshHairColor(Color babinskiBaseColorSrgb)
+        {
+            return CharacterHairColorMatcher.ApplyHairColorToCharacterScalpSubmeshes(
+                _bodyRenderers,
+                babinskiBaseColorSrgb,
+                restoreOriginal: false,
+                _scalpRuntimeMaterialClones,
+                _scalpOriginalMaterialStates);
+        }
+
+        /// <summary>
+        /// SyncScalpSubmeshHairColor で差し替えた頭皮サブメッシュを元のキャラクターマテリアルへ復元する。
+        /// </summary>
+        public int RestoreOriginalScalpSubmeshHairColor()
+        {
+            return CharacterHairColorMatcher.ApplyHairColorToCharacterScalpSubmeshes(
+                _bodyRenderers,
+                Color.white,
+                restoreOriginal: true,
+                _scalpRuntimeMaterialClones,
+                _scalpOriginalMaterialStates);
+        }
         public bool AutoFitHeadFromMesh
         {
             get => _autoFitHeadFromMesh;
@@ -818,6 +878,28 @@ namespace Babinski.Unity.Character
         private void OnValidate()
         {
             SyncFitProfileFromInspector();
+        }
+
+        private void OnDestroy()
+        {
+            RestoreOriginalScalpSubmeshHairColor();
+            foreach (KeyValuePair<Material, Material> kvp in _scalpRuntimeMaterialClones)
+            {
+                if (kvp.Value != null)
+                {
+                    if (Application.isPlaying)
+                    {
+                        Destroy(kvp.Value);
+                    }
+                    else
+                    {
+                        DestroyImmediate(kvp.Value);
+                    }
+                }
+            }
+
+            _scalpRuntimeMaterialClones.Clear();
+            _scalpOriginalMaterialStates.Clear();
         }
 
         private void InspectAndFilterRenderers()

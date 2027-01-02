@@ -28,6 +28,7 @@ Shader "Babinski/URP/HairRibbon"
         _RootOcclusion ("Root Occlusion", Range(0.0, 1.0)) = 0.42
         _RootOcclusionLength ("Root Occlusion Length (v)", Range(0.02, 0.6)) = 0.22
         _InnerOcclusion ("Inner Strand Occlusion", Range(0.2, 1.0)) = 0.62
+        _AmbientFill ("Ambient Color Fill", Range(0.0, 0.5)) = 0.14
         _Wetness ("Wetness", Range(0.0, 1.0)) = 0.0
 
         [Header(Ribbon Anti Aliasing and Coverage)]
@@ -94,6 +95,7 @@ Shader "Babinski/URP/HairRibbon"
             half _RootOcclusion;
             half _RootOcclusionLength;
             half _InnerOcclusion;
+            half _AmbientFill;
             half _Wetness;
 
             float _MinPixelWidth;
@@ -441,13 +443,13 @@ Shader "Babinski/URP/HairRibbon"
                 }
                 #endif
 
-                // 環境光（SH アンビエント × 根元＆内側 AO）
-                half3 ambient = SampleSH(cylNormalWS) * baseAlbedo * occlusion;
+                // 環境光（SH アンビエント＋色潰れ防止フィル × 根元＆内側 AO）
+                half3 ambient = (SampleSH(cylNormalWS) + (half3)_AmbientFill) * baseAlbedo * lerp((half)0.62, (half)1.0, occlusion);
                 color += ambient;
 
                 color = MixFog(color, input.radialFog.y);
                 float ign = frac(52.9829189 * frac(dot(input.positionCS.xy, float2(0.06711056, 0.00583715))));
-                half dither = (half)((frac(ign + strandHash) - 0.5) * 0.24);
+                half dither = (half)((frac(ign + strandHash) - 0.5) * 0.12);
                 half ditheredAlpha = saturate(alpha + dither);
                 return half4(color, ditheredAlpha);
             }
