@@ -60,6 +60,103 @@ namespace Babinski.Unity.Character
         public bool IsUsingSyntheticFallback => _isUsingSyntheticFallback;
         public string LastExtractionError => _lastExtractionError;
         public int SampleCount => _cachedSamples != null ? _cachedSamples.Length : 0;
+        public SkinnedMeshRenderer SkinnedHeadRenderer => _skinnedHeadRenderer;
+        public int SubmeshIndex => _submeshIndex;
+
+        public void Configure(
+            Hs2CharacterRigBinding rigBinding,
+            SkinnedMeshRenderer skinnedHeadRenderer,
+            int submeshIndex = -1,
+            ScalpMaskMode maskMode = ScalpMaskMode.GeometricHeadCap,
+            int targetSampleCount = 96)
+        {
+            _rigBinding = rigBinding;
+            _skinnedHeadRenderer = skinnedHeadRenderer;
+            _submeshIndex = submeshIndex;
+            _maskMode = maskMode;
+            _targetSampleCount = math.clamp(targetSampleCount, MinTargetSampleCount, MaxTargetSampleCount);
+            InvalidateCache();
+        }
+
+        /// <summary>
+        /// 非髪 SkinnedMeshRenderer 群から最適な頭皮抽出ソース（HairBack/Scalp サブメッシュ最優先）を探索する。
+        /// </summary>
+        public static bool TryFindBestScalpMeshSource(
+            GameObject characterRoot,
+            out SkinnedMeshRenderer renderer,
+            out int submeshIndex)
+        {
+            renderer = null;
+            submeshIndex = -1;
+            if (characterRoot == null)
+            {
+                return false;
+            }
+
+            SkinnedMeshRenderer[] smrs = characterRoot.GetComponentsInChildren<SkinnedMeshRenderer>(includeInactive: true);
+            SkinnedMeshRenderer priority2 = null;
+            SkinnedMeshRenderer priority3 = null;
+
+            for (int i = 0; i < smrs.Length; i++)
+            {
+                SkinnedMeshRenderer smr = smrs[i];
+                if (smr == null || smr.sharedMesh == null || Hs2CharacterRigBinding.IsLegacyHairRenderer(smr))
+                {
+                    continue;
+                }
+
+                Mesh mesh = smr.sharedMesh;
+                Material[] mats = smr.sharedMaterials;
+                if (mats != null)
+                {
+                    for (int s = 0; s < mats.Length && s < mesh.subMeshCount; s++)
+                    {
+                        Material mat = mats[s];
+                        if (mat == null || string.IsNullOrEmpty(mat.name))
+                        {
+                            continue;
+                        }
+
+                        string lowerMat = mat.name.ToLowerInvariant();
+                        if ((lowerMat.Contains("hairback") || lowerMat.Contains("scalp")) &&
+                            mesh.GetIndexCount(s) >= 3)
+                        {
+                            renderer = smr;
+                            submeshIndex = s;
+                            return true;
+                        }
+                    }
+                }
+
+                string lowerName = smr.name != null ? smr.name.ToLowerInvariant() : string.Empty;
+                if (priority2 == null &&
+                    (lowerName.Contains("head") || lowerName.Contains("body") || lowerName.Contains("face")))
+                {
+                    priority2 = smr;
+                }
+
+                if (priority3 == null && smr.enabled && mesh.vertexCount > 0)
+                {
+                    priority3 = smr;
+                }
+            }
+
+            if (priority2 != null)
+            {
+                renderer = priority2;
+                submeshIndex = -1;
+                return true;
+            }
+
+            if (priority3 != null)
+            {
+                renderer = priority3;
+                submeshIndex = -1;
+                return true;
+            }
+
+            return false;
+        }
 
         public float3 HeadCenterLocal => _rigBinding != null
             ? _rigBinding.FitProfile.HeadLocalCenter
@@ -114,7 +211,8 @@ namespace Babinski.Unity.Character
                 if (_skinnedHeadRenderer != null && _skinnedHeadRenderer.sharedMesh != null)
                 {
                     bakedTempMesh = new Mesh { name = "BabinskiScalpBakedTemp" };
-                    _skinnedHeadRenderer.BakeMesh(bakedTempMesh, false);
+                    // Unity の BakeMesh(mesh, true) は lossyScale を相殺してローカル単位へ戻すため、localToWorldMatrix 乗算で実ワールドメートル座標になる（二重スケールしない）
+                    _skinnedHeadRenderer.BakeMesh(bakedTempMesh, true);
                     sourceMesh = bakedTempMesh;
                     meshTransform = _skinnedHeadRenderer.transform;
                 }
@@ -205,21 +303,28 @@ namespace Babinski.Unity.Character
             }
 
             Transform headBone = ResolveHeadBone();
-            Matrix4x4 meshToHead;
-            if (headBone != null && meshTransform != null)
+            bool hasSpaceTransform = headBone != null && meshTransform != null;
+            Matrix4x4 meshToWorld = Matrix4x4.identity;
+            Matrix4x4 meshNormalMatrix = Matrix4x4.identity;
+            Quaternion invHeadRot = Quaternion.identity;
+            Vector3 headWorldPos = Vector3.zero;
+            if (hasSpaceTransform)
             {
-                meshToHead = headBone.worldToLocalMatrix * meshTransform.localToWorldMatrix;
+                // BodySdfBoneRigBuilder / ScalpBaseHairController はスケール非適用の頭ボーン姿勢（pos + rot * local）で評価する
+                meshToWorld = meshTransform.localToWorldMatrix;
+                meshNormalMatrix = Mathf.Abs(meshToWorld.determinant) > 1e-12f
+                    ? meshToWorld.inverse.transpose
+                    : meshToWorld;
+                invHeadRot = Quaternion.Inverse(headBone.rotation);
+                headWorldPos = headBone.position;
             }
             else
             {
-                meshToHead = Matrix4x4.identity;
                 string reason = headBone == null ? "head bone is unresolved" : "mesh Transform is null";
                 _lastExtractionError =
                     $"[Babinski ScalpMeshExtractor] Cannot convert mesh '{mesh.name}' into head-bone local space because {reason}. Falling back to identity transform; assign Hs2CharacterRigBinding or HeadBoneOverride.";
                 Debug.LogWarning(_lastExtractionError, this);
             }
-
-            Matrix4x4 normalMatrix = meshToHead.inverse.transpose;
 
             Vector3[] rawVerts = mesh.vertices;
             Vector3[] rawNormals = mesh.normals;
@@ -232,12 +337,32 @@ namespace Babinski.Unity.Character
 
             for (int i = 0; i < vCount; i++)
             {
-                Vector3 p = meshToHead.MultiplyPoint3x4(rawVerts[i]);
+                Vector3 p;
+                if (hasSpaceTransform)
+                {
+                    Vector3 worldV = meshToWorld.MultiplyPoint3x4(rawVerts[i]);
+                    p = invHeadRot * (worldV - headWorldPos);
+                }
+                else
+                {
+                    p = rawVerts[i];
+                }
+
                 localVerts[i] = new float3(p.x, p.y, p.z);
 
                 if (localNormals != null)
                 {
-                    Vector3 n = normalMatrix.MultiplyVector(rawNormals[i]).normalized;
+                    Vector3 n;
+                    if (hasSpaceTransform)
+                    {
+                        Vector3 worldN = meshNormalMatrix.MultiplyVector(rawNormals[i]);
+                        n = (invHeadRot * worldN).normalized;
+                    }
+                    else
+                    {
+                        n = rawNormals[i].normalized;
+                    }
+
                     localNormals[i] = new float3(n.x, n.y, n.z);
                 }
 
@@ -285,14 +410,15 @@ namespace Babinski.Unity.Character
             }
 
             Transform headBone = ResolveHeadBone();
-            Matrix4x4 headToWorld = headBone != null ? headBone.localToWorldMatrix : transform.localToWorldMatrix;
+            Vector3 headPos = headBone != null ? headBone.position : transform.position;
+            Quaternion headRot = headBone != null ? headBone.rotation : transform.rotation;
 
             for (int i = 0; i < _cachedSamples.Length; i++)
             {
                 ScalpSamplePoint sample = _cachedSamples[i];
                 Gizmos.color = GetRegionGizmoColor(sample.Region);
-                Vector3 posW = headToWorld.MultiplyPoint3x4(new Vector3(sample.LocalPosition.x, sample.LocalPosition.y, sample.LocalPosition.z));
-                Vector3 normW = headToWorld.MultiplyVector(new Vector3(sample.LocalNormal.x, sample.LocalNormal.y, sample.LocalNormal.z)).normalized;
+                Vector3 posW = headPos + headRot * new Vector3(sample.LocalPosition.x, sample.LocalPosition.y, sample.LocalPosition.z);
+                Vector3 normW = (headRot * new Vector3(sample.LocalNormal.x, sample.LocalNormal.y, sample.LocalNormal.z)).normalized;
                 Gizmos.DrawSphere(posW, 0.0035f);
                 Gizmos.DrawLine(posW, posW + normW * 0.012f);
             }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Babinski.Physics.Character;
+using Babinski.Physics.Collision;
 using Babinski.Physics.Config;
 using Babinski.Physics.Data;
 using Unity.Mathematics;
@@ -8,6 +9,37 @@ using UnityEngine;
 
 namespace Babinski.Unity.Character
 {
+    /// <summary>
+    /// ボディ SDF と実メッシュ頂点の部位別フィット監査統計（SI 単位系 [m]）。
+    /// </summary>
+    [Serializable]
+    public struct BodySdfZoneFitStats
+    {
+        public string ZoneName;
+        public int VertexCount;
+        public int ProtrudingVertexCount;
+        public float ProtrudingRatio;
+        public float MeanSignedDistanceMeters;
+        public float P95ProtrusionMeters;
+        public float MaxProtrusionMeters;
+        public float P95CushionMeters;
+        public float MaxCushionMeters;
+    }
+
+    /// <summary>
+    /// 上半身全体のボディ SDF と実メッシュ頂点のフィット監査レポート（SI 単位系 [m]）。
+    /// </summary>
+    [Serializable]
+    public sealed class BodySdfMeshFitReport
+    {
+        public int TotalUpperBodyVertices;
+        public int ProtrudingVertexCount;
+        public float ProtrudingRatio;
+        public float P95ProtrusionMeters;
+        public float MaxProtrusionMeters;
+        public float P95CushionMeters;
+        public BodySdfZoneFitStats[] Zones = Array.Empty<BodySdfZoneFitStats>();
+    }
     /// <summary>
     /// HS2 素体（1体固定・シンプル衣装・元髪抜き）を Humanoid Animator 経由で接続し、
     /// SI 単位系ガード検証および 8〜10 プリミティブの Smooth-Min ボディ SDF バインディングを行うコンポーネント。
@@ -51,6 +83,7 @@ namespace Babinski.Unity.Character
         [SerializeField] private Animator _animator;
         [SerializeField] private bool _autoFitSdfOnBind = true;
         [SerializeField] private bool _autoFitHeadFromMesh = false;
+        [SerializeField] private bool _autoFitUpperBodyFromMesh = false;
         [SerializeField] private bool _autoDisableLegacyHairRenderers = true;
 
         [Header("SI Unit Scale Guard (m / kg / s)")]
@@ -191,6 +224,12 @@ namespace Babinski.Unity.Character
         {
             get => _autoFitHeadFromMesh;
             set => _autoFitHeadFromMesh = value;
+        }
+
+        public bool AutoFitUpperBodyFromMesh
+        {
+            get => _autoFitUpperBodyFromMesh;
+            set => _autoFitUpperBodyFromMesh = value;
         }
 
         public void OverrideHeadEllipsoid(Vector3 headLocalCenter, Vector3 headRadii)
@@ -508,7 +547,720 @@ namespace Babinski.Unity.Character
                 TryAutoFitHeadEllipsoidFromBodyMeshes();
             }
 
+            if (_autoFitUpperBodyFromMesh)
+            {
+                TryAutoFitUpperBodySdfFromBodyMeshes();
+            }
+
             return true;
+        }
+
+        /// <summary>
+        /// 解決済みの非髪ボディメッシュから上半身各部位（首・左右鎖骨肩・上胴・上背部・下胴・左右上腕・骨盤）の
+        /// スケール非依存ワールドメートル頂点を計測し、Smooth-Min SDF 寸法を実メッシュへ自動フィットする。
+        /// 頭部楕円球（_headLocalCenter / _headRadii）は変更せず、バインド時のみ実行する（LateUpdate は Zero-GC）。
+        /// </summary>
+        public bool TryAutoFitUpperBodySdfFromBodyMeshes()
+        {
+            if (!_hasResolvedBones || _hips == null || _chest == null || _neck == null || _head == null ||
+                _leftUpperArm == null || _rightUpperArm == null ||
+                _bodyRenderers == null || _bodyRenderers.Length == 0)
+            {
+                return false;
+            }
+
+            const int minZoneVertices = 16;
+            List<Vector3> worldVerts = new List<Vector3>(8192);
+            CollectUpperBodyWorldVertices(worldVerts, _hips.position.y - 0.14f);
+            if (worldVerts.Count < minZoneVertices)
+            {
+                return false;
+            }
+
+            bool anyZoneFitted = false;
+            float shoulderSpan = Vector3.Distance(_leftUpperArm.position, _rightUpperArm.position);
+
+            Vector3 torsoAnchorPos = _upperChest != null
+                ? Vector3.Lerp(_chest.position, _upperChest.position, 0.45f)
+                : _chest.position;
+            Quaternion torsoAnchorRot = _upperChest != null ? _upperChest.rotation : _chest.rotation;
+            Quaternion invTorsoRot = Quaternion.Inverse(torsoAnchorRot);
+
+            Vector3 upperBackAnchorPos = _upperChest != null ? _upperChest.position : _chest.position;
+            Quaternion invUpperBackRot = invTorsoRot;
+
+            Quaternion spineRot = _spine != null ? _spine.rotation : torsoAnchorRot;
+            Quaternion invSpineRot = Quaternion.Inverse(spineRot);
+            Quaternion invHipsRot = Quaternion.Inverse(_hips.rotation);
+
+            // 1. 首 (slot 1): Neck -> Head + headRot*(0, 0.02, 0)（襟・顎・リボンの混入を抑えるため細めの半径上限と中央寄りパーセンタイルを使用）
+            Vector3 neckA = _neck.position;
+            Vector3 neckB = _head.position + _head.rotation * new Vector3(0.0f, 0.02f, 0.0f);
+            float headJawCutY = _head.position.y + 0.01f;
+            Vector3 neckAxis = neckB - neckA;
+            float neckLen = neckAxis.magnitude;
+            List<float> neckRadii = new List<float>(256);
+            if (neckLen > 1e-4f)
+            {
+                Vector3 neckDir = neckAxis / neckLen;
+                for (int i = 0; i < worldVerts.Count; i++)
+                {
+                    Vector3 v = worldVerts[i];
+                    if (v.y > headJawCutY)
+                    {
+                        continue;
+                    }
+
+                    float t = Vector3.Dot(v - neckA, neckDir) / neckLen;
+                    if (t < 0.22f || t > 0.85f)
+                    {
+                        continue;
+                    }
+
+                    Vector3 closest = neckA + neckDir * (t * neckLen);
+                    float r = Vector3.Distance(v, closest);
+                    if (r < 0.068f)
+                    {
+                        neckRadii.Add(r);
+                    }
+                }
+            }
+
+            if (neckRadii.Count >= minZoneVertices)
+            {
+                _neckRadius = Mathf.Clamp(ComputePercentile(neckRadii, 0.60f) * 1.03f, 0.028f, 0.056f);
+                anyZoneFitted = true;
+            }
+
+            // 2. 左右鎖骨〜肩 (slots 2, 3)（胸リボン・襟の前面突出による前方ドリフトを防ぐ）
+            Vector3 lShoulderAnchor = _leftShoulder != null
+                ? _leftShoulder.position
+                : Vector3.Lerp(_neck.position, _leftUpperArm.position, 0.25f);
+            Vector3 rShoulderAnchor = _rightShoulder != null
+                ? _rightShoulder.position
+                : Vector3.Lerp(_neck.position, _rightUpperArm.position, 0.25f);
+            Vector3 lClavInnerBase = Vector3.Lerp(_neck.position, lShoulderAnchor, 0.55f);
+            Vector3 rClavInnerBase = Vector3.Lerp(_neck.position, rShoulderAnchor, 0.55f);
+            Vector3 lClavOuterBase = _leftUpperArm.position;
+            Vector3 rClavOuterBase = _rightUpperArm.position;
+
+            List<float> clavOffsetsY = new List<float>(512);
+            List<float> clavOffsetsZ = new List<float>(512);
+            CollectClavicleOffsets(worldVerts, lClavInnerBase, lClavOuterBase, invTorsoRot, clavOffsetsY, clavOffsetsZ);
+            CollectClavicleOffsets(worldVerts, rClavInnerBase, rClavOuterBase, invTorsoRot, clavOffsetsY, clavOffsetsZ);
+
+            if (clavOffsetsY.Count >= minZoneVertices)
+            {
+                float y15 = ComputePercentile(clavOffsetsY, 0.15f);
+                float y85 = ComputePercentile(clavOffsetsY, 0.85f);
+                float z50 = ComputePercentile(clavOffsetsZ, 0.50f);
+                _clavicleVerticalOffset = Mathf.Clamp(0.5f * (y15 + y85), -0.025f, 0.025f);
+                _clavicleBackOffset = Mathf.Clamp(z50, -0.028f, 0.006f);
+
+                Vector3 offsetWorld = torsoAnchorRot * new Vector3(0.0f, _clavicleVerticalOffset, _clavicleBackOffset);
+                List<float> clavInnerRadii = new List<float>(256);
+                List<float> clavOuterRadii = new List<float>(256);
+                CollectClavicleHalfRadii(worldVerts, lClavInnerBase + offsetWorld, lClavOuterBase + offsetWorld * 0.5f, clavInnerRadii, clavOuterRadii);
+                CollectClavicleHalfRadii(worldVerts, rClavInnerBase + offsetWorld, rClavOuterBase + offsetWorld * 0.5f, clavInnerRadii, clavOuterRadii);
+
+                if (clavInnerRadii.Count >= minZoneVertices)
+                {
+                    _clavicleInnerRadius = Mathf.Clamp(ComputePercentile(clavInnerRadii, 0.72f), 0.030f, 0.062f);
+                }
+
+                if (clavOuterRadii.Count >= minZoneVertices)
+                {
+                    _clavicleOuterRadius = Mathf.Clamp(ComputePercentile(clavOuterRadii, 0.72f), 0.026f, 0.054f);
+                }
+
+                anyZoneFitted = true;
+            }
+
+            // 3. 上胴・胸郭 (slot 4)
+            float hipsLocalY = (invTorsoRot * (_hips.position - torsoAnchorPos)).y;
+            float neckLocalY = (invTorsoRot * (_neck.position - torsoAnchorPos)).y;
+            float torsoBandLo = Mathf.Min(0.5f * hipsLocalY, -0.06f);
+            float torsoBandHi = Mathf.Max(neckLocalY - 0.01f, 0.04f);
+            float torsoMaxAbsX = Mathf.Max(shoulderSpan * 0.62f, 0.14f);
+
+            List<float> torsoXs = new List<float>(1024);
+            List<float> torsoYs = new List<float>(1024);
+            List<float> torsoZs = new List<float>(1024);
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                Vector3 p = invTorsoRot * (worldVerts[i] - torsoAnchorPos);
+                if (p.y >= torsoBandLo && p.y <= torsoBandHi && Mathf.Abs(p.x) <= torsoMaxAbsX && Mathf.Abs(p.z) <= 0.22f)
+                {
+                    torsoXs.Add(p.x);
+                    torsoYs.Add(p.y);
+                    torsoZs.Add(p.z);
+                }
+            }
+
+            if (torsoXs.Count >= minZoneVertices)
+            {
+                float x05 = ComputePercentile(torsoXs, 0.05f);
+                float x95 = ComputePercentile(torsoXs, 0.95f);
+                float y05 = ComputePercentile(torsoYs, 0.05f);
+                float y95 = ComputePercentile(torsoYs, 0.95f);
+                float z05 = ComputePercentile(torsoZs, 0.05f);
+                float z95 = ComputePercentile(torsoZs, 0.95f);
+                _upperTorsoLocalOffset = new Vector3(
+                    0.0f,
+                    Mathf.Clamp(0.5f * (y05 + y95), -0.12f, 0.12f),
+                    Mathf.Clamp(0.5f * (z05 + z95), -0.10f, 0.10f));
+                _upperTorsoRadii = new Vector3(
+                    Mathf.Clamp(Mathf.Max(Mathf.Abs(x05), Mathf.Abs(x95)) * 1.02f, 0.075f, 0.24f),
+                    Mathf.Clamp(0.5f * (y95 - y05) * 1.02f, 0.065f, 0.22f),
+                    Mathf.Clamp(0.5f * (z95 - z05) * 1.02f, 0.060f, 0.20f));
+                anyZoneFitted = true;
+            }
+
+            // 4. 上背部・肩甲骨帯 (slot 8)
+            float backNeckLocalY = (invUpperBackRot * (_neck.position - upperBackAnchorPos)).y;
+            float backBandHi = Mathf.Max(backNeckLocalY - 0.01f, 0.05f);
+            float backMaxAbsX = Mathf.Max(shoulderSpan * 0.65f, 0.14f);
+
+            List<float> backXs = new List<float>(512);
+            List<float> backYs = new List<float>(512);
+            List<float> backZs = new List<float>(512);
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                Vector3 p = invUpperBackRot * (worldVerts[i] - upperBackAnchorPos);
+                if (p.z <= 0.015f && p.z >= -0.22f && p.y >= -0.09f && p.y <= backBandHi && Mathf.Abs(p.x) <= backMaxAbsX)
+                {
+                    backXs.Add(p.x);
+                    backYs.Add(p.y);
+                    backZs.Add(p.z);
+                }
+            }
+
+            if (backXs.Count >= minZoneVertices)
+            {
+                float x05 = ComputePercentile(backXs, 0.05f);
+                float x95 = ComputePercentile(backXs, 0.95f);
+                float y05 = ComputePercentile(backYs, 0.05f);
+                float y95 = ComputePercentile(backYs, 0.95f);
+                float z05 = ComputePercentile(backZs, 0.05f);
+                float z95 = ComputePercentile(backZs, 0.95f);
+                _upperBackLocalOffset = new Vector3(
+                    0.0f,
+                    Mathf.Clamp(0.5f * (y05 + y95), -0.10f, 0.14f),
+                    Mathf.Clamp(Mathf.Min(0.5f * (z05 + z95), -0.015f), -0.12f, -0.015f));
+                _upperBackRadii = new Vector3(
+                    Mathf.Clamp(Mathf.Max(Mathf.Abs(x05), Mathf.Abs(x95)) * 1.03f, 0.075f, 0.21f),
+                    Mathf.Clamp(0.5f * (y95 - y05) * 1.04f, 0.055f, 0.18f),
+                    Mathf.Clamp(Mathf.Max(0.055f, 0.5f * (z95 - z05) * 1.04f), 0.055f, 0.16f));
+                anyZoneFitted = true;
+            }
+
+            // 5. 下胴・腰部 (slot 5): Hips -> Chest（裾・プリーツの広がりを抑え胴体コアに沿わせる）
+            Vector3 spineA = _hips.position;
+            Vector3 spineB = _chest.position;
+            Vector3 spineAxis = spineB - spineA;
+            float spineLen = spineAxis.magnitude;
+            float lowerMaxAbsX = Mathf.Max(shoulderSpan * 0.52f, 0.12f);
+            List<float> lowerRadii = new List<float>(512);
+            if (spineLen > 1e-4f)
+            {
+                Vector3 spineDir = spineAxis / spineLen;
+                for (int i = 0; i < worldVerts.Count; i++)
+                {
+                    Vector3 v = worldVerts[i];
+                    float t = Vector3.Dot(v - spineA, spineDir) / spineLen;
+                    if (t < 0.22f || t > 0.85f)
+                    {
+                        continue;
+                    }
+
+                    Vector3 localP = invSpineRot * (v - spineA);
+                    if (Mathf.Abs(localP.x) > lowerMaxAbsX)
+                    {
+                        continue;
+                    }
+
+                    Vector3 closest = spineA + spineDir * (t * spineLen);
+                    float r = Vector3.Distance(v, closest);
+                    if (r < 0.19f)
+                    {
+                        lowerRadii.Add(r);
+                    }
+                }
+            }
+
+            if (lowerRadii.Count >= minZoneVertices)
+            {
+                _lowerTorsoRadius = Mathf.Clamp(ComputePercentile(lowerRadii, 0.78f), 0.065f, 0.140f);
+                anyZoneFitted = true;
+            }
+
+            // 6. 左右上腕 (slots 6, 7)（半袖のフレア影響を中央値寄りパーセンタイルで抑え、素腕・タイト袖の両方へ適合）
+            Vector3 lArmStart = _leftUpperArm.position;
+            Vector3 lArmEnd = _leftLowerArm != null
+                ? _leftLowerArm.position
+                : lArmStart + _leftUpperArm.rotation * new Vector3(-0.03f, -_defaultUpperArmLength, 0.0f);
+            Vector3 rArmStart = _rightUpperArm.position;
+            Vector3 rArmEnd = _rightLowerArm != null
+                ? _rightLowerArm.position
+                : rArmStart + _rightUpperArm.rotation * new Vector3(0.03f, -_defaultUpperArmLength, 0.0f);
+
+            List<float> lArmRadii = new List<float>(256);
+            List<float> rArmRadii = new List<float>(256);
+            CollectArmRadii(worldVerts, lArmStart, lArmEnd, spineA, spineB, lArmRadii);
+            CollectArmRadii(worldVerts, rArmStart, rArmEnd, spineA, spineB, rArmRadii);
+
+            bool hasLArm = lArmRadii.Count >= minZoneVertices;
+            bool hasRArm = rArmRadii.Count >= minZoneVertices;
+            if (hasLArm || hasRArm)
+            {
+                float armR = (hasLArm && hasRArm)
+                    ? 0.5f * (ComputePercentile(lArmRadii, 0.58f) + ComputePercentile(rArmRadii, 0.58f))
+                    : (hasLArm ? ComputePercentile(lArmRadii, 0.58f) : ComputePercentile(rArmRadii, 0.58f));
+                _upperArmRadius = Mathf.Clamp(armR * 1.04f, 0.024f, 0.062f);
+                anyZoneFitted = true;
+            }
+
+            // 7. 骨盤・ヒップ帯 (slot 9)
+            List<float> pelXs = new List<float>(512);
+            List<float> pelYs = new List<float>(512);
+            List<float> pelZs = new List<float>(512);
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                Vector3 p = invHipsRot * (worldVerts[i] - _hips.position);
+                if (p.y >= -0.12f && p.y <= 0.06f && Mathf.Abs(p.x) < 0.22f && Mathf.Abs(p.z) < 0.24f)
+                {
+                    pelXs.Add(p.x);
+                    pelYs.Add(p.y);
+                    pelZs.Add(p.z);
+                }
+            }
+
+            if (pelXs.Count >= minZoneVertices)
+            {
+                float x05 = ComputePercentile(pelXs, 0.05f);
+                float x95 = ComputePercentile(pelXs, 0.95f);
+                float y05 = ComputePercentile(pelYs, 0.05f);
+                float y95 = ComputePercentile(pelYs, 0.95f);
+                float z05 = ComputePercentile(pelZs, 0.05f);
+                float z95 = ComputePercentile(pelZs, 0.95f);
+                _pelvisLocalOffset = new Vector3(
+                    0.0f,
+                    Mathf.Clamp(0.5f * (y05 + y95), -0.12f, 0.06f),
+                    Mathf.Clamp(0.5f * (z05 + z95), -0.08f, 0.08f));
+                _pelvisRadii = new Vector3(
+                    Mathf.Clamp(Mathf.Max(Mathf.Abs(x05), Mathf.Abs(x95)) * 1.02f, 0.080f, 0.25f),
+                    Mathf.Clamp(0.5f * (y95 - y05) * 1.02f, 0.065f, 0.20f),
+                    Mathf.Clamp(0.5f * (z95 - z05) * 1.02f, 0.070f, 0.22f));
+                anyZoneFitted = true;
+            }
+
+            if (!anyZoneFitted)
+            {
+                return false;
+            }
+
+            SyncFitProfileFromInspector();
+            Debug.Log(
+                $"[Babinski HS2 Binding] Upper-body SDF auto-fitted from meshes (verts={worldVerts.Count}): " +
+                $"neckR={_neckRadius:F4}, clavIn/Out={_clavicleInnerRadius:F4}/{_clavicleOuterRadius:F4}, " +
+                $"clavOff=({_clavicleVerticalOffset:F4}, {_clavicleBackOffset:F4}), " +
+                $"upperTorsoR=({_upperTorsoRadii.x:F4}, {_upperTorsoRadii.y:F4}, {_upperTorsoRadii.z:F4}), " +
+                $"upperBackR=({_upperBackRadii.x:F4}, {_upperBackRadii.y:F4}, {_upperBackRadii.z:F4}), " +
+                $"lowerTorsoR={_lowerTorsoRadius:F4}, armR={_upperArmRadius:F4}, " +
+                $"pelvisR=({_pelvisRadii.x:F4}, {_pelvisRadii.y:F4}, {_pelvisRadii.z:F4}).",
+                this);
+            return true;
+        }
+
+        /// <summary>
+        /// 現在の BodySdfFitProfile と解決済みボディメッシュ（上半身）の符号付き距離分布を計測する。
+        /// d &gt; 0 が SDF からのメッシュはみ出し（Protrusion）、d &lt; 0 が SDF 外側余白（Cushion）。
+        /// </summary>
+        public BodySdfMeshFitReport MeasureBodySdfMeshFit()
+        {
+            BodySdfMeshFitReport report = new BodySdfMeshFitReport();
+            if (!_hasResolvedBones || _hips == null || _bodyRenderers == null || _bodyRenderers.Length == 0)
+            {
+                return report;
+            }
+
+            List<Vector3> worldVerts = new List<Vector3>(8192);
+            CollectUpperBodyWorldVertices(worldVerts, _hips.position.y - 0.12f);
+            if (worldVerts.Count == 0)
+            {
+                return report;
+            }
+
+            HumanoidBonePoseSnapshot pose = CapturePoseSnapshot();
+            BodySdfRigPair rigPair = BuildBodySdfRigPair(pose, pose);
+            EvaluatedBodySdfRig evalRig = BodySdfEvaluator.Precompute(rigPair, 1.0f, 1.0f);
+
+            string[] zoneNames =
+            {
+                "Head", "Neck", "LeftClavicle", "RightClavicle",
+                "UpperTorso", "LowerTorso", "LeftUpperArm", "RightUpperArm",
+                "UpperBack", "Pelvis"
+            };
+            List<float>[] zoneDists = new List<float>[zoneNames.Length];
+            for (int z = 0; z < zoneNames.Length; z++)
+            {
+                zoneDists[z] = new List<float>(512);
+            }
+
+            List<float> allProtrusions = new List<float>(worldVerts.Count);
+            List<float> allCushions = new List<float>(worldVerts.Count);
+            int totalCount = 0;
+            int totalProtruding = 0;
+            float maxProtrusion = 0.0f;
+
+            float shoulderSpanAudit = (_leftUpperArm != null && _rightUpperArm != null)
+                ? Vector3.Distance(_leftUpperArm.position, _rightUpperArm.position)
+                : 0.34f;
+            float hipSideCutoff = Mathf.Max(shoulderSpanAudit * 0.72f, 0.20f);
+            float hipExcludeHandsY = _hips.position.y + 0.08f;
+            Quaternion invHipsAuditRot = Quaternion.Inverse(_hips.rotation);
+
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                // 腰高付近で体側へ垂れ下がった前腕・手は SDF 対象外（8〜10プリミティブ上半身外）のため監査から除外
+                Vector3 rawV = worldVerts[i];
+                if (rawV.y < hipExcludeHandsY)
+                {
+                    Vector3 hp = invHipsAuditRot * (rawV - _hips.position);
+                    if (Mathf.Abs(hp.x) > hipSideCutoff)
+                    {
+                        continue;
+                    }
+                }
+
+                float3 wp = ToFloat3(rawV);
+                float d = BodySdfEvaluator.EvaluateDistance(in evalRig, wp);
+                if (!math.isfinite(d))
+                {
+                    continue;
+                }
+
+                totalCount++;
+                if (d > 0.0f)
+                {
+                    totalProtruding++;
+                    allProtrusions.Add(d);
+                    allCushions.Add(0.0f);
+                    if (d > maxProtrusion) maxProtrusion = d;
+                }
+                else
+                {
+                    allProtrusions.Add(0.0f);
+                    allCushions.Add(-d);
+                }
+
+                int zoneIdx = ClassifyNearestPrimitiveIndex(in rigPair, wp);
+                if ((uint)zoneIdx < (uint)zoneDists.Length)
+                {
+                    zoneDists[zoneIdx].Add(d);
+                }
+            }
+
+            report.TotalUpperBodyVertices = totalCount;
+            report.ProtrudingVertexCount = totalProtruding;
+            report.ProtrudingRatio = totalCount > 0 ? (float)totalProtruding / totalCount : 0.0f;
+            report.P95ProtrusionMeters = ComputePercentile(allProtrusions, 0.95f);
+            report.MaxProtrusionMeters = maxProtrusion;
+            report.P95CushionMeters = ComputePercentile(allCushions, 0.95f);
+
+            List<BodySdfZoneFitStats> zoneStats = new List<BodySdfZoneFitStats>(zoneNames.Length);
+            List<float> zProt = new List<float>(256);
+            List<float> zCush = new List<float>(256);
+            for (int z = 0; z < zoneNames.Length; z++)
+            {
+                List<float> dists = zoneDists[z];
+                if (dists.Count == 0)
+                {
+                    continue;
+                }
+
+                zProt.Clear();
+                zCush.Clear();
+                int zoneProtrudingCount = 0;
+                double sum = 0.0;
+                float zMaxProt = 0.0f;
+                float zMaxCush = 0.0f;
+                for (int k = 0; k < dists.Count; k++)
+                {
+                    float d = dists[k];
+                    sum += d;
+                    if (d > 0.0f)
+                    {
+                        zoneProtrudingCount++;
+                        zProt.Add(d);
+                        zCush.Add(0.0f);
+                        if (d > zMaxProt) zMaxProt = d;
+                    }
+                    else
+                    {
+                        float c = -d;
+                        zProt.Add(0.0f);
+                        zCush.Add(c);
+                        if (c > zMaxCush) zMaxCush = c;
+                    }
+                }
+
+                zoneStats.Add(new BodySdfZoneFitStats
+                {
+                    ZoneName = zoneNames[z],
+                    VertexCount = dists.Count,
+                    ProtrudingVertexCount = zoneProtrudingCount,
+                    ProtrudingRatio = (float)zoneProtrudingCount / dists.Count,
+                    MeanSignedDistanceMeters = (float)(sum / dists.Count),
+                    P95ProtrusionMeters = ComputePercentile(zProt, 0.95f),
+                    MaxProtrusionMeters = zMaxProt,
+                    P95CushionMeters = ComputePercentile(zCush, 0.95f),
+                    MaxCushionMeters = zMaxCush
+                });
+            }
+
+            report.Zones = zoneStats.ToArray();
+            return report;
+        }
+
+        private void CollectUpperBodyWorldVertices(List<Vector3> outVertices, float minWorldY)
+        {
+            outVertices.Clear();
+            Mesh bakedTemp = null;
+            try
+            {
+                for (int i = 0; i < _bodyRenderers.Length; i++)
+                {
+                    Renderer r = _bodyRenderers[i];
+                    if (r == null || !r.enabled)
+                    {
+                        continue;
+                    }
+
+                    Mesh meshToRead = null;
+                    if (r is SkinnedMeshRenderer smr && smr.sharedMesh != null)
+                    {
+                        if (bakedTemp == null)
+                        {
+                            bakedTemp = new Mesh { name = "BabinskiUpperBodyFitTemp" };
+                        }
+
+                        // useScale=true は Transform スケールを除外した頂点を返すため、localToWorldMatrix で実ワールドメートル座標へ変換する
+                        smr.BakeMesh(bakedTemp, true);
+                        meshToRead = bakedTemp;
+                    }
+                    else if (r.TryGetComponent<MeshFilter>(out MeshFilter mf) && mf.sharedMesh != null && mf.sharedMesh.isReadable)
+                    {
+                        meshToRead = mf.sharedMesh;
+                    }
+
+                    if (meshToRead == null || meshToRead.vertexCount <= 0)
+                    {
+                        continue;
+                    }
+
+                    Matrix4x4 meshToWorld = r.transform.localToWorldMatrix;
+                    Vector3[] verts = meshToRead.vertices;
+                    for (int v = 0; v < verts.Length; v++)
+                    {
+                        Vector3 worldV = meshToWorld.MultiplyPoint3x4(verts[v]);
+                        if (!math.isfinite(worldV.x) || !math.isfinite(worldV.y) || !math.isfinite(worldV.z))
+                        {
+                            continue;
+                        }
+
+                        if (worldV.y < minWorldY)
+                        {
+                            continue;
+                        }
+
+                        outVertices.Add(worldV);
+                    }
+                }
+            }
+            finally
+            {
+                if (bakedTemp != null)
+                {
+                    if (Application.isPlaying)
+                    {
+                        Destroy(bakedTemp);
+                    }
+                    else
+                    {
+                        DestroyImmediate(bakedTemp);
+                    }
+                }
+            }
+        }
+
+        private static void CollectClavicleOffsets(
+            List<Vector3> worldVerts,
+            Vector3 innerPoint,
+            Vector3 outerPoint,
+            Quaternion invTorsoRot,
+            List<float> outY,
+            List<float> outZ)
+        {
+            Vector3 axis = outerPoint - innerPoint;
+            float len = axis.magnitude;
+            if (len < 1e-4f)
+            {
+                return;
+            }
+
+            Vector3 dir = axis / len;
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                Vector3 v = worldVerts[i];
+                float t = Vector3.Dot(v - innerPoint, dir) / len;
+                if (t < 0.05f || t > 1.05f)
+                {
+                    continue;
+                }
+
+                Vector3 axisPoint = innerPoint + axis * t;
+                Vector3 offset = invTorsoRot * (v - axisPoint);
+                if (offset.y >= -0.045f && offset.y <= 0.055f && offset.z >= -0.055f && offset.z <= 0.045f)
+                {
+                    outY.Add(offset.y);
+                    outZ.Add(offset.z);
+                }
+            }
+        }
+
+        private static void CollectClavicleHalfRadii(
+            List<Vector3> worldVerts,
+            Vector3 innerPoint,
+            Vector3 outerPoint,
+            List<float> outInnerRadii,
+            List<float> outOuterRadii)
+        {
+            Vector3 axis = outerPoint - innerPoint;
+            float len = axis.magnitude;
+            if (len < 1e-4f)
+            {
+                return;
+            }
+
+            Vector3 dir = axis / len;
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                Vector3 v = worldVerts[i];
+                float t = Vector3.Dot(v - innerPoint, dir) / len;
+                if (t < 0.05f || t > 1.05f)
+                {
+                    continue;
+                }
+
+                Vector3 closest = innerPoint + axis * Mathf.Clamp01(t);
+                float r = Vector3.Distance(v, closest);
+                if (r > 0.080f)
+                {
+                    continue;
+                }
+
+                if (t < 0.50f)
+                {
+                    outInnerRadii.Add(r);
+                }
+                else
+                {
+                    outOuterRadii.Add(r);
+                }
+            }
+        }
+
+        private static void CollectArmRadii(
+            List<Vector3> worldVerts,
+            Vector3 armStart,
+            Vector3 armEnd,
+            Vector3 torsoStart,
+            Vector3 torsoEnd,
+            List<float> outRadii)
+        {
+            Vector3 axis = armEnd - armStart;
+            float len = axis.magnitude;
+            if (len < 1e-4f)
+            {
+                return;
+            }
+
+            Vector3 dir = axis / len;
+            for (int i = 0; i < worldVerts.Count; i++)
+            {
+                Vector3 v = worldVerts[i];
+                float t = Vector3.Dot(v - armStart, dir) / len;
+                if (t < 0.25f || t > 0.90f)
+                {
+                    continue;
+                }
+
+                Vector3 armClosest = armStart + axis * t;
+                float armDist = Vector3.Distance(v, armClosest);
+                if (armDist >= 0.072f)
+                {
+                    continue;
+                }
+
+                float torsoDist = DistanceToSegment(v, torsoStart, torsoEnd);
+                if (armDist < torsoDist)
+                {
+                    outRadii.Add(armDist);
+                }
+            }
+        }
+
+        private static float DistanceToSegment(Vector3 p, Vector3 a, Vector3 b)
+        {
+            Vector3 ab = b - a;
+            float lenSq = ab.sqrMagnitude;
+            if (lenSq < 1e-8f)
+            {
+                return Vector3.Distance(p, a);
+            }
+
+            float t = Mathf.Clamp01(Vector3.Dot(p - a, ab) / lenSq);
+            return Vector3.Distance(p, a + ab * t);
+        }
+
+        private static int ClassifyNearestPrimitiveIndex(in BodySdfRigPair rigPair, float3 worldPos)
+        {
+            int count = math.clamp(rigPair.PrimitiveCount, 0, BodySdfRigPair.MaxPrimitives);
+            int bestIdx = -1;
+            float bestDist = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                BodySdfPrimitivePair prim = rigPair.GetPrimitive(i);
+                if (prim.Type == SdfPrimitiveType.None)
+                {
+                    continue;
+                }
+
+                float d = BodySdfEvaluator.EvaluatePrimitiveDistance(prim.Type, prim.Curr, worldPos);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestIdx = i;
+                }
+            }
+
+            return bestIdx;
+        }
+
+        private static float ComputePercentile(List<float> values, float percentile)
+        {
+            if (values == null || values.Count == 0)
+            {
+                return 0.0f;
+            }
+
+            values.Sort();
+            float clamped = Mathf.Clamp01(percentile);
+            float idx = clamped * (values.Count - 1);
+            int lo = Mathf.FloorToInt(idx);
+            int hi = Mathf.Min(lo + 1, values.Count - 1);
+            return Mathf.Lerp(values[lo], values[hi], idx - lo);
         }
 
         /// <summary>
@@ -551,7 +1303,7 @@ namespace Babinski.Unity.Character
                             bakedTemp = new Mesh { name = "BabinskiHeadFitTemp" };
                         }
 
-                        // useScale=true は Transform スケールを除外した頂点を返すため、localToWorldMatrix で実ワールド座標へ変換する
+                        // Unity の BakeMesh(mesh, true) は lossyScale を相殺してローカル単位へ戻すため、localToWorldMatrix 乗算で実ワールドメートル座標になる（二重スケールしない）
                         smr.BakeMesh(bakedTemp, true);
                         meshToRead = bakedTemp;
                     }
@@ -869,7 +1621,7 @@ namespace Babinski.Unity.Character
         private void Awake()
         {
             SyncFitProfileFromInspector();
-            if (_animator != null || GetComponentInChildren<Animator>() != null)
+            if (!_hasResolvedBones && (_animator != null || GetComponentInChildren<Animator>() != null))
             {
                 BindAndValidate();
             }

@@ -39,7 +39,7 @@ namespace Babinski.Unity.Rendering
         [Range(0, 2400)]
         [SerializeField] private int _frontBangsStrandCount = 1800;
         [Range(0.001f, 0.015f)]
-        [SerializeField] private float _surfaceLoftMeters = 0.0028f;
+        [SerializeField] private float _surfaceLoftMeters = 0.0048f;
         [Range(0.0f, 0.012f)]
         [SerializeField] private float _crownLoftBoostMeters = 0.0030f;
         [Range(0.004f, 0.025f)]

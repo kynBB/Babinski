@@ -366,7 +366,28 @@ namespace Babinski.Unity.Editor
                     TrySetObjectReference(serializedRig, "_animator", charAnim, out _);
                     TrySetBoolValue(serializedRig, "_autoFitSdfOnBind", true, out _);
                     TrySetBoolValue(serializedRig, "_autoFitHeadFromMesh", true, out _);
+                    TrySetBoolValue(serializedRig, "_autoFitUpperBodyFromMesh", true, out _);
                     serializedRig.ApplyModifiedPropertiesWithoutUndo();
+
+                    if (ScalpMeshExtractor.TryFindBestScalpMeshSource(charGo, out SkinnedMeshRenderer scalpSmr, out int scalpSubmesh))
+                    {
+                        ScalpMeshExtractor scalpExtractor = studioGo.GetComponent<ScalpMeshExtractor>();
+                        if (scalpExtractor == null)
+                        {
+                            scalpExtractor = studioGo.AddComponent<ScalpMeshExtractor>();
+                        }
+                        SerializedObject serializedScalp = new SerializedObject(scalpExtractor);
+                        TrySetObjectReference(serializedScalp, "_rigBinding", rigBinding, out _);
+                        TrySetObjectReference(serializedScalp, "_skinnedHeadRenderer", scalpSmr, out _);
+                        SerializedProperty submeshProp = serializedScalp.FindProperty("_submeshIndex");
+                        if (submeshProp != null) submeshProp.intValue = scalpSubmesh;
+                        SerializedProperty maskModeProp = serializedScalp.FindProperty("_maskMode");
+                        if (maskModeProp != null) maskModeProp.enumValueIndex = (int)Babinski.Physics.Character.ScalpMaskMode.GeometricHeadCap;
+                        SerializedProperty targetCountProp = serializedScalp.FindProperty("_targetSampleCount");
+                        if (targetCountProp != null) targetCountProp.intValue = 96;
+                        serializedScalp.ApplyModifiedPropertiesWithoutUndo();
+                        Debug.Log($"[Babinski Studio Setup] Wired ScalpMeshExtractor: renderer='{scalpSmr.name}', submesh={scalpSubmesh}, mask=GeometricHeadCap.");
+                    }
 
                     Debug.Log($"[Babinski Studio Setup] Loaded local Humanoid character '{charAssetPath}' ({charGo.name}).");
                 }
