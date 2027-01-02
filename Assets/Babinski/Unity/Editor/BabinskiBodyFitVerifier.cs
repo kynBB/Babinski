@@ -793,6 +793,14 @@ namespace Babinski.Unity.Editor
                 }
 
                 float d = ScalpBaseHairGenerator.EvaluateHeadEllipsoidDistance(samples[i].LocalPosition, hc, hr);
+                if (!math.isfinite(d))
+                {
+                    summary.LastError = string.IsNullOrEmpty(summary.LastError)
+                        ? $"Non-finite scalp ellipsoid distance at sample {i}."
+                        : summary.LastError;
+                    continue;
+                }
+
                 if (d < minD) minD = d;
                 if (d > maxD) maxD = d;
             }
@@ -973,8 +981,11 @@ namespace Babinski.Unity.Editor
             Vector3 headPos = _rigBinding.HeadBone != null ? _rigBinding.HeadBone.position : new Vector3(0.0f, 1.63f, 0.0f);
             Vector3 targetPos = headPos + item.TargetOffset;
             Quaternion viewRot = Quaternion.Euler(item.PitchDeg, item.YawDeg, 0.0f);
-            _captureCamera.transform.position = targetPos + viewRot * new Vector3(0.0f, 0.0f, -item.DistanceMeters);
-            _captureCamera.transform.LookAt(targetPos, Vector3.up);
+            Vector3 camPos = targetPos + viewRot * new Vector3(0.0f, 0.0f, -item.DistanceMeters);
+            _captureCamera.transform.position = camPos;
+            Vector3 viewFwd = (targetPos - camPos).normalized;
+            Vector3 safeUp = Mathf.Abs(Vector3.Dot(viewFwd, Vector3.up)) > 0.99f ? Vector3.forward : Vector3.up;
+            _captureCamera.transform.LookAt(targetPos, safeUp);
 
             if (item.ShowGpuHair)
             {
@@ -1059,6 +1070,12 @@ namespace Babinski.Unity.Editor
                     int idx = state.GetNodeIndex(r, j);
                     float3 p = state.Positions[idx];
                     float d = BodySdfEvaluator.EvaluateDistance(in evalRig, p);
+                    if (!float.IsFinite(d))
+                    {
+                        res.IsAllFinite = false;
+                        continue;
+                    }
+
                     if (d < res.MinSdfDistanceNodesMeters) res.MinSdfDistanceNodesMeters = d;
                     if (d < 0.015f) res.ContactNodeCount++;
 
@@ -1087,12 +1104,18 @@ namespace Babinski.Unity.Editor
                     int idxA = state.GetNodeIndex(r, j);
                     float3 mid = 0.5f * (state.Positions[idxA] + state.Positions[idxA + 1]);
                     float dMid = BodySdfEvaluator.EvaluateDistance(in evalRig, mid);
+                    if (!float.IsFinite(dMid))
+                    {
+                        res.IsAllFinite = false;
+                        continue;
+                    }
+
                     if (dMid < res.MinSdfDistanceMidpointsMeters) res.MinSdfDistanceMidpointsMeters = dMid;
                 }
             }
 
-            if (float.IsInfinity(res.MinSdfDistanceNodesMeters)) res.MinSdfDistanceNodesMeters = 0.0f;
-            if (float.IsInfinity(res.MinSdfDistanceMidpointsMeters)) res.MinSdfDistanceMidpointsMeters = 0.0f;
+            if (float.IsPositiveInfinity(res.MinSdfDistanceNodesMeters)) res.MinSdfDistanceNodesMeters = 0.0f;
+            if (float.IsPositiveInfinity(res.MinSdfDistanceMidpointsMeters)) res.MinSdfDistanceMidpointsMeters = 0.0f;
             return res;
         }
 
@@ -1118,6 +1141,7 @@ namespace Babinski.Unity.Editor
                     if (r is SkinnedMeshRenderer smr && smr.sharedMesh != null)
                     {
                         if (bakedTemp == null) bakedTemp = new Mesh { name = "BabinskiFitAuditBakedTemp" };
+                        // useScale=true は Unity 内部で lossyScale を相殺してベイクするため、後段の localToWorldMatrix 乗算で実ワールドメートル座標になる（二重スケールしない）
                         smr.BakeMesh(bakedTemp, true);
                         mesh = bakedTemp;
                     }
@@ -1196,6 +1220,7 @@ namespace Babinski.Unity.Editor
             out Vector3 closestPoint,
             out Vector3 hitNormal)
         {
+            // 近傍 32mm 以内の表層貫通を高解像度検出し、32mm 超の深い貫通は全節点に対する MinSdfDistanceNodesMeters 監査で補完する
             const float searchRadius = 0.032f;
             float bestDistSq = searchRadius * searchRadius;
             bool found = false;
@@ -1273,7 +1298,9 @@ namespace Babinski.Unity.Editor
                 return b + w * (c - b);
             }
 
-            float denom = 1.0f / (va + vb + vc);
+            float denomSum = va + vb + vc;
+            if (denomSum <= 1e-12f || !float.IsFinite(denomSum)) return a;
+            float denom = 1.0f / denomSum;
             float vBary = vb * denom;
             float wBary = vc * denom;
             return a + ab * vBary + ac * wBary;
@@ -1359,24 +1386,50 @@ namespace Babinski.Unity.Editor
             RestoreOrbitCamera();
 
             List<string> failures = new List<string>();
+            HashSet<string> seenShotIds = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < _report.Shots.Count; i++)
             {
                 CapturedShotReport s = _report.Shots[i];
+                if (!seenShotIds.Add(s.ShotId))
+                {
+                    failures.Add($"Duplicate shot id '{s.ShotId}'.");
+                }
+
                 if (!s.Captured || !string.IsNullOrEmpty(s.Warning))
                 {
                     failures.Add($"Shot '{s.ShotId}' warning: {s.Warning}");
                 }
             }
 
-            if (_report.Shots.Count < 6)
+            if (_report.Shots.Count != 6)
             {
-                failures.Add($"Expected 6 fit verification shots, got {_report.Shots.Count}.");
+                failures.Add($"Expected exactly 6 fit verification shots, got {_report.Shots.Count}.");
             }
 
-            for (int i = 0; i < _report.Scenarios.Count; i++)
+            if (_report.Scenarios.Count != Scenarios.Length)
+            {
+                failures.Add($"Expected exactly {Scenarios.Length} scenarios, got {_report.Scenarios.Count}.");
+            }
+
+            int scenarioCheckCount = Math.Min(_report.Scenarios.Count, Scenarios.Length);
+            for (int i = 0; i < scenarioCheckCount; i++)
             {
                 BodyFitScenarioResult sc = _report.Scenarios[i];
                 if (!sc.IsAllFinite) failures.Add($"Scenario '{sc.ScenarioId}' produced non-finite state.");
+                if (sc.SampleTimeSeconds < Scenarios[i].TargetSimSeconds - 1e-3f)
+                {
+                    failures.Add($"Scenario '{sc.ScenarioId}' sampled early ({sc.SampleTimeSeconds:F3}s < {Scenarios[i].TargetSimSeconds:F3}s).");
+                }
+
+                if (!float.IsFinite(sc.MaxLengthErrorRatio) || sc.MaxLengthErrorRatio >= 0.005f)
+                {
+                    failures.Add($"Scenario '{sc.ScenarioId}' MaxLengthErrorRatio={sc.MaxLengthErrorRatio:F5} exceeds 0.005.");
+                }
+
+                if (sc.RealMeshPenetratingNodes != 0)
+                {
+                    failures.Add($"Scenario '{sc.ScenarioId}' detected {sc.RealMeshPenetratingNodes} real-mesh penetrating nodes ({sc.DeepestPenetrationContext}).");
+                }
             }
 
             if (failures.Count > 0)
@@ -1393,7 +1446,13 @@ namespace Babinski.Unity.Editor
                 _report.Status = "PASS";
                 _report.ExitCode = 0;
                 _report.ErrorMessage = string.Empty;
-                WriteReportFile(_options.OutputDirectory, _report);
+                if (!WriteReportFile(_options.OutputDirectory, _report))
+                {
+                    Debug.LogError("[Babinski BodyFit] FAILED: Could not persist body_fit_report.json.");
+                    FinishAndScheduleExit(1);
+                    return;
+                }
+
                 Debug.Log($"[Babinski BodyFit] PASS ({_report.Shots.Count} shots, {_report.Scenarios.Count} scenarios -> '{Path.GetFullPath(_options.OutputDirectory)}').");
                 FinishAndScheduleExit(0);
             }
@@ -1474,17 +1533,19 @@ namespace Babinski.Unity.Editor
             };
         }
 
-        private static void WriteReportFile(string outDir, BodyFitVerificationReport report)
+        private static bool WriteReportFile(string outDir, BodyFitVerificationReport report)
         {
-            if (string.IsNullOrWhiteSpace(outDir) || report == null) return;
+            if (string.IsNullOrWhiteSpace(outDir) || report == null) return false;
             try
             {
                 Directory.CreateDirectory(outDir);
                 File.WriteAllText(Path.Combine(outDir, "body_fit_report.json"), JsonUtility.ToJson(report, prettyPrint: true));
+                return true;
             }
             catch (Exception ex)
             {
                 Debug.LogError($"[Babinski BodyFit] Failed to write body_fit_report.json: {ex.Message}");
+                return false;
             }
         }
 

@@ -1303,7 +1303,7 @@ namespace Babinski.Unity.Character
                             bakedTemp = new Mesh { name = "BabinskiHeadFitTemp" };
                         }
 
-                        // useScale=true は Transform スケールを除外した頂点を返すため、localToWorldMatrix で実ワールド座標へ変換する
+                        // Unity の BakeMesh(mesh, true) は lossyScale を相殺してローカル単位へ戻すため、localToWorldMatrix 乗算で実ワールドメートル座標になる（二重スケールしない）
                         smr.BakeMesh(bakedTemp, true);
                         meshToRead = bakedTemp;
                     }

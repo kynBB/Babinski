@@ -84,12 +84,21 @@ namespace Babinski.Unity.Tests
                 Assert.AreEqual(sentinelHeadCenter.y, rig.FitProfile.HeadLocalCenter.y, 1e-4f);
                 Assert.AreEqual(sentinelHeadRadii.x, rig.FitProfile.HeadRadii.x, 1e-4f);
 
-                // 全パラメータが Sanitized() 範囲内かつ有限であること
+                // 全フィッティング対象パラメータが Sanitized() 範囲内かつ有限であること
                 BodySdfFitProfile sanitized = rig.FitProfile.Sanitized();
                 Assert.AreEqual(sanitized.NeckRadius, rig.FitProfile.NeckRadius, 1e-5f);
-                Assert.AreEqual(sanitized.UpperTorsoRadii.x, rig.FitProfile.UpperTorsoRadii.x, 1e-5f);
+                Assert.AreEqual(sanitized.ClavicleInnerRadius, rig.FitProfile.ClavicleInnerRadius, 1e-5f);
+                Assert.AreEqual(sanitized.ClavicleOuterRadius, rig.FitProfile.ClavicleOuterRadius, 1e-5f);
+                Assert.AreEqual(sanitized.ClavicleVerticalOffset, rig.FitProfile.ClavicleVerticalOffset, 1e-5f);
+                Assert.AreEqual(sanitized.ClavicleBackOffset, rig.FitProfile.ClavicleBackOffset, 1e-5f);
+                Assert.AreEqual(sanitized.UpperTorsoLocalOffset, rig.FitProfile.UpperTorsoLocalOffset);
+                Assert.AreEqual(sanitized.UpperTorsoRadii, rig.FitProfile.UpperTorsoRadii);
+                Assert.AreEqual(sanitized.UpperBackLocalOffset, rig.FitProfile.UpperBackLocalOffset);
+                Assert.AreEqual(sanitized.UpperBackRadii, rig.FitProfile.UpperBackRadii);
+                Assert.AreEqual(sanitized.LowerTorsoRadius, rig.FitProfile.LowerTorsoRadius, 1e-5f);
                 Assert.AreEqual(sanitized.UpperArmRadius, rig.FitProfile.UpperArmRadius, 1e-5f);
-                Assert.AreEqual(sanitized.PelvisRadii.x, rig.FitProfile.PelvisRadii.x, 1e-5f);
+                Assert.AreEqual(sanitized.PelvisLocalOffset, rig.FitProfile.PelvisLocalOffset);
+                Assert.AreEqual(sanitized.PelvisRadii, rig.FitProfile.PelvisRadii);
             }
             finally
             {
@@ -109,6 +118,7 @@ namespace Babinski.Unity.Tests
                 InjectResolvedBones(rig, bones);
 
                 // 空レンダラ配列でも false を返し NaN/Inf を作らないこと
+                rig.AutoFitUpperBodyFromMesh = true;
                 SetPrivateField(rig, "_bodyRenderers", Array.Empty<Renderer>());
                 Assert.IsFalse(rig.TryAutoFitUpperBodySdfFromBodyMeshes());
                 BodySdfMeshFitReport emptyReport = rig.MeasureBodySdfMeshFit();
@@ -214,6 +224,20 @@ namespace Babinski.Unity.Tests
                 Assert.IsTrue(found);
                 Assert.AreSame(bodySmr, chosen, "Must skip legacy hair renderer 'Hair001' and pick 'Body'.");
                 Assert.AreEqual(1, submeshIdx, "Must pick the HairBack submesh index.");
+
+                // 3. 'Scalp' マテリアル名でもサブメッシュが優先選択されること
+                Material scalpMat = new Material(Shader.Find("Sprites/Default")) { name = "Character_Scalp_Mat" };
+                try
+                {
+                    bodySmr.sharedMaterials = new[] { skinMat, scalpMat };
+                    Assert.IsTrue(ScalpMeshExtractor.TryFindBestScalpMeshSource(root, out SkinnedMeshRenderer scalpChosen, out int scalpSubmesh));
+                    Assert.AreSame(bodySmr, scalpChosen);
+                    Assert.AreEqual(1, scalpSubmesh, "Must pick the Scalp submesh index.");
+                }
+                finally
+                {
+                    UnityEngine.Object.DestroyImmediate(scalpMat);
+                }
             }
             finally
             {
@@ -248,6 +272,55 @@ namespace Babinski.Unity.Tests
             Assert.AreEqual(1280, defaults.Width);
             Assert.AreEqual(720, defaults.Height);
             Assert.AreEqual(240.0, defaults.TimeoutSeconds, 1e-6);
+        }
+
+        [Test]
+        public void SkinnedMeshRenderer_BakeMeshUseScaleTrue_WithLocalToWorldMatrix_ProducesExactWorldMeters()
+        {
+            const float uniformScale = 2.0f;
+            const float localRadius = 0.10f;
+            GameObject root = new GameObject("BakeScaleTestRoot");
+            GameObject bone = new GameObject("RootBone");
+            GameObject smrGo = new GameObject("SkinnedObj");
+            Mesh mesh = null;
+            Mesh bakedTrue = null;
+            try
+            {
+                root.transform.localScale = Vector3.one * uniformScale;
+                bone.transform.SetParent(root.transform, false);
+                smrGo.transform.SetParent(root.transform, false);
+
+                mesh = CreateUvSphereMesh(Vector3.zero, localRadius, rings: 6, sectors: 8);
+                BoneWeight[] weights = new BoneWeight[mesh.vertexCount];
+                for (int i = 0; i < weights.Length; i++) weights[i] = new BoneWeight { boneIndex0 = 0, weight0 = 1.0f };
+                mesh.boneWeights = weights;
+                mesh.bindposes = new[] { bone.transform.worldToLocalMatrix * smrGo.transform.localToWorldMatrix };
+
+                SkinnedMeshRenderer smr = smrGo.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMesh = mesh;
+                smr.bones = new[] { bone.transform };
+                smr.rootBone = bone.transform;
+
+                bakedTrue = new Mesh();
+                smr.BakeMesh(bakedTrue, true);
+                Vector3[] vTrue = bakedTrue.vertices;
+                float maxDist = 0.0f;
+                for (int i = 0; i < vTrue.Length; i++)
+                {
+                    float d = smrGo.transform.localToWorldMatrix.MultiplyPoint3x4(vTrue[i]).magnitude;
+                    if (d > maxDist) maxDist = d;
+                }
+
+                // 実ワールド半径は localRadius * uniformScale = 0.20m（二重スケール 0.40m にも未スケール 0.10m にもならない）
+                Assert.AreEqual(localRadius * uniformScale, maxDist, 1e-3f,
+                    "BakeMesh(mesh, true) + localToWorldMatrix must yield exact world-meter radius without double scaling.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(root);
+                if (bakedTrue != null) UnityEngine.Object.DestroyImmediate(bakedTrue);
+                if (mesh != null) UnityEngine.Object.DestroyImmediate(mesh);
+            }
         }
 
         private static Dictionary<string, Transform> CreateSyntheticBoneHierarchy(Transform root, float uniformScale)

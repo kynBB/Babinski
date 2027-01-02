@@ -371,7 +371,11 @@ namespace Babinski.Unity.Editor
 
                     if (ScalpMeshExtractor.TryFindBestScalpMeshSource(charGo, out SkinnedMeshRenderer scalpSmr, out int scalpSubmesh))
                     {
-                        ScalpMeshExtractor scalpExtractor = studioGo.AddComponent<ScalpMeshExtractor>();
+                        ScalpMeshExtractor scalpExtractor = studioGo.GetComponent<ScalpMeshExtractor>();
+                        if (scalpExtractor == null)
+                        {
+                            scalpExtractor = studioGo.AddComponent<ScalpMeshExtractor>();
+                        }
                         SerializedObject serializedScalp = new SerializedObject(scalpExtractor);
                         TrySetObjectReference(serializedScalp, "_rigBinding", rigBinding, out _);
                         TrySetObjectReference(serializedScalp, "_skinnedHeadRenderer", scalpSmr, out _);
