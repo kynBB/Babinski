@@ -65,7 +65,7 @@ namespace Babinski.Physics.Config
             MaxSubstepsPerFrame = 32,
             ConstraintIterations = 2,
             Gravity = new float3(0.0f, -9.81f, 0.0f),
-            RootOrientationCompliance = 1.0e-5f,
+            RootOrientationCompliance = HairBundlePhysicsSpec.Default.BundleRootOrientationCompliance * HairBundlePhysicsSpec.ReferenceRodCount,
             ConstraintDampingBeta = 0.024f,
             DragLinearNormal = 0.45f,
             DragLinearTangent = 0.06f,
@@ -77,10 +77,38 @@ namespace Babinski.Physics.Config
             BodySurfaceClearanceMeters = 0.0f,
             EnableSegmentMidpointSdfProjection = false,
             HairFriction = 0.15f,
-            RodRepulsionCompliance = 5.0e-4f,
+            RodRepulsionCompliance = HairBundlePhysicsSpec.Default.BundleRodRepulsionCompliance * HairBundlePhysicsSpec.ReferenceRodCount,
             MaxLinearSpeed = 40.0f,
             MaxAngularSpeed = 250.0f
         };
+
+        /// <summary>
+        /// 束全体の等価コンプライアンスを保存したまま目標ガイドロッド本数へスケーリングしたコピーを返す。
+        /// 同一本数の場合は一切の丸めを変えずにそのまま返す（0-ULP）。
+        /// </summary>
+        public SolverConfig WithScaledRodCount(int targetRodCount, int referenceRodCount = HairBundlePhysicsSpec.ReferenceRodCount)
+        {
+            int refR = math.max(1, referenceRodCount);
+            int targetR = math.max(1, targetRodCount);
+            if (refR == targetR)
+            {
+                return this;
+            }
+
+            double scale = (double)targetR / (double)refR;
+            SolverConfig result = this;
+            if (!float.IsPositiveInfinity(result.RootOrientationCompliance) && math.isfinite(result.RootOrientationCompliance))
+            {
+                result.RootOrientationCompliance = (float)((double)result.RootOrientationCompliance * scale);
+            }
+
+            if (math.isfinite(result.RodRepulsionCompliance))
+            {
+                result.RodRepulsionCompliance = (float)((double)result.RodRepulsionCompliance * scale);
+            }
+
+            return result.Sanitized();
+        }
 
         /// <summary>根元姿勢拘束コンプライアンスの正の下限（極小値）。</summary>
         public const float MinRootOrientationCompliance = 1.0e-7f;
