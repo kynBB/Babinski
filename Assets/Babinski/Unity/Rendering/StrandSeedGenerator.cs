@@ -331,7 +331,7 @@ namespace Babinski.Unity.Rendering
             uint seedSalt = 0xB4A95001u)
         {
             if (!outputSeeds.IsCreated || count <= 0 || bangsCurveCount <= 0 ||
-                startIndex < 0 || startIndex + count > outputSeeds.Length)
+                startIndex < 0 || startIndex > outputSeeds.Length || count > outputSeeds.Length - startIndex)
             {
                 return;
             }

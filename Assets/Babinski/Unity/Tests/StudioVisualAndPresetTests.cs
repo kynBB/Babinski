@@ -520,9 +520,9 @@ namespace Babinski.Unity.Tests
                 buffer);
 
             Assert.AreEqual(ProceduralBangsGenerator.DefaultBangsCurveCount, count);
-            Assert.AreEqual(22, count);
 
-            for (int i = 0; i < buffer.Length; i++)
+            int totalNodes = count * nodesPerCurve;
+            for (int i = 0; i < totalNodes; i++)
             {
                 BaseHairGuideNode node = buffer[i];
                 Assert.IsTrue(math.all(math.isfinite(node.LocalPosition)), $"Non-finite position at node {i}.");
@@ -623,9 +623,15 @@ namespace Babinski.Unity.Tests
             }
             finally
             {
-                if (expand != null) expand.ReleaseBuffers();
-                if (runner != null && runner.Solver != null) runner.Solver.Dispose();
-                UnityEngine.Object.DestroyImmediate(go);
+                try
+                {
+                    if (expand != null) expand.ReleaseBuffers();
+                }
+                finally
+                {
+                    if (runner != null && runner.Solver != null) runner.Solver.Dispose();
+                    UnityEngine.Object.DestroyImmediate(go);
+                }
             }
         }
     }

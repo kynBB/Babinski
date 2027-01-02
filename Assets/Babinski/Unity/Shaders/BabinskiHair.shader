@@ -275,15 +275,15 @@ Shader "Babinski/URP/HairRibbon"
                     macroNormalWS = SafeNormalize3(headRadial, faceNormalWS);
                     clumpHash = HashUintToFloat((seed.primaryGuideId * 2654435761u) ^ 0x51A7D00Du);
                 }
-                else
+                else if (_BabinskiGuideRodCount > 0u && _BabinskiGuideNodesPerRod >= 2u)
                 {
                     realRadial = saturate(length(seed.rootLocalOffset));
                     float subIdx = min(floor(frac(seed.frizzPhase * 0.4774648) * 3.0), 2.0);
                     clumpHash = HashUintToFloat((seed.primaryGuideId * 73856093u) ^ ((uint)subIdx * 19349663u));
 
-                    uint maxRod = max(_BabinskiGuideRodCount, 1u) - 1u;
+                    uint maxRod = _BabinskiGuideRodCount - 1u;
                     uint safeRod = min(seed.primaryGuideId, maxRod);
-                    uint lastLocal = max(_BabinskiGuideNodesPerRod, 2u) - 1u;
+                    uint lastLocal = _BabinskiGuideNodesPerRod - 1u;
                     float f = saturate(pt.vCoord * seed.lengthScale) * (float)lastLocal;
                     uint i1 = min((uint)floor(f), lastLocal - 1u);
                     uint i2 = i1 + 1u;
@@ -302,6 +302,11 @@ Shader "Babinski/URP/HairRibbon"
                     {
                         macroNormalWS = SafeNormalize3(centerWS - _BabinskiHeadCenterWS.xyz, faceNormalWS);
                     }
+                }
+                else
+                {
+                    realRadial = saturate(length(seed.rootLocalOffset));
+                    macroNormalWS = SafeNormalize3(centerWS - _BabinskiHeadCenterWS.xyz, faceNormalWS);
                 }
 
                 // 接線と直交化して滑らかな 3D マクロボリューム法線にする
@@ -327,6 +332,12 @@ Shader "Babinski/URP/HairRibbon"
 
         half ComputeStrandCoverageAlpha(float coverageFade, float uAcross, float vCoord, float regionKind)
         {
+            // 退化／範囲外リボン（coverageFade <= 0）は必ず alpha = 0 を返して破綻三角形を完全破棄する
+            if (coverageFade <= 0.0)
+            {
+                return (half)0.0;
+            }
+
             float absCross = abs(uAcross * 2.0 - 1.0);
             float edgeProfile = 1.0 - smoothstep(0.68, 1.0, absCross) * 0.25;
             float stableFade = lerp(1.0, coverageFade, 0.25);
