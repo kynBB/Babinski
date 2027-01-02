@@ -1,5 +1,6 @@
 using System;
 using System.Text.RegularExpressions;
+using Babinski.Physics.Config;
 using Babinski.Unity.Editor;
 using Babinski.Unity.Harness;
 using NUnit.Framework;
@@ -523,6 +524,208 @@ namespace Babinski.Unity.Tests
                 if (camGo != null) UnityEngine.Object.DestroyImmediate(camGo);
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             }
+        }
+
+        [Test]
+        public void ParseCommandLineArgs_GifOptionsDefaultsAreDisabledAndParsesAllGifFlags()
+        {
+            CaptureCliOptions defaults = BabinskiStudioCli.ParseCommandLineArgs(null);
+            Assert.IsFalse(defaults.CaptureGif);
+            Assert.IsFalse(defaults.GifOnly);
+            Assert.IsFalse(BabinskiStudioCli.IsGifCaptureRequested(defaults));
+            Assert.AreEqual(25, defaults.GifFps);
+            Assert.AreEqual(3.0f, defaults.GifDurationSeconds, 1e-4f);
+            Assert.AreEqual(1280, defaults.GifWidth);
+            Assert.AreEqual(720, defaults.GifHeight);
+            Assert.AreEqual(string.Empty, defaults.GifFileName);
+            Assert.AreEqual(string.Empty, defaults.GifCamera);
+            Assert.Less(defaults.GifPreRollSeconds, 0.0f);
+            Assert.AreEqual("motion_SuddenTurn90.gif", BabinskiStudioCli.ResolveGifFileName(defaults));
+
+            string[] args =
+            {
+                "-babinskiCaptureGif",
+                "-babinskiGifOnly=true",
+                "-babinskiGifFps=20",
+                "-babinskiGifDuration", "2.5",
+                "-babinskiGifWidth=960",
+                "-babinskiGifHeight", "540",
+                "-babinskiGifFileName=custom_turn.gif",
+                "-babinskiGifCamera=ThreeQuarter",
+                "-babinskiGifPreRollSeconds=1.5",
+                "-babinskiMotionPreset=JumpLanding"
+            };
+
+            CaptureCliOptions parsed = BabinskiStudioCli.ParseCommandLineArgs(args);
+            Assert.IsTrue(parsed.CaptureGif);
+            Assert.IsTrue(parsed.GifOnly);
+            Assert.IsTrue(BabinskiStudioCli.IsGifCaptureRequested(parsed));
+            Assert.AreEqual(20, parsed.GifFps);
+            Assert.AreEqual(2.5f, parsed.GifDurationSeconds, 1e-4f);
+            Assert.AreEqual(960, parsed.GifWidth);
+            Assert.AreEqual(540, parsed.GifHeight);
+            Assert.AreEqual("custom_turn.gif", parsed.GifFileName);
+            Assert.AreEqual("custom_turn.gif", BabinskiStudioCli.ResolveGifFileName(parsed));
+            Assert.AreEqual("ThreeQuarter", parsed.GifCamera);
+            Assert.AreEqual(1.5f, parsed.GifPreRollSeconds, 1e-4f);
+            Assert.IsTrue(BabinskiStudioCli.ValidateGifOptions(parsed, out string err), err);
+
+            CaptureCliOptions autoName = parsed;
+            autoName.GifFileName = string.Empty;
+            Assert.AreEqual("motion_JumpLanding.gif", BabinskiStudioCli.ResolveGifFileName(autoName));
+        }
+
+        [Test]
+        public void ValidateGifOptions_RejectsOutOfRangeValuesExcessiveFramesPathTraversalAndInvalidCamera()
+        {
+            // Non-GIF options ignore invalid unused GIF parameters
+            CaptureCliOptions disabled = CaptureCliOptions.Default;
+            disabled.GifFps = 99;
+            Assert.IsTrue(BabinskiStudioCli.ValidateGifOptions(disabled, out _));
+
+            // FPS out of range
+            CaptureCliOptions badFpsLow = CaptureCliOptions.Default;
+            badFpsLow.GifOnly = true;
+            badFpsLow.GifFps = 9;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badFpsLow, out _));
+
+            CaptureCliOptions badFpsHigh = CaptureCliOptions.Default;
+            badFpsHigh.GifOnly = true;
+            badFpsHigh.GifFps = 31;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badFpsHigh, out _));
+
+            // Duration out of range (below min 0.5s / above max 10.0s)
+            CaptureCliOptions badDur = CaptureCliOptions.Default;
+            badDur.GifOnly = true;
+            badDur.GifDurationSeconds = 0.2f;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badDur, out _));
+
+            CaptureCliOptions badDurHigh = CaptureCliOptions.Default;
+            badDurHigh.GifOnly = true;
+            badDurHigh.GifDurationSeconds = 10.5f;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badDurHigh, out _));
+
+            CaptureCliOptions badWidth = CaptureCliOptions.Default;
+            badWidth.GifOnly = true;
+            badWidth.GifWidth = 200;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badWidth, out _));
+
+            CaptureCliOptions badHeight = CaptureCliOptions.Default;
+            badHeight.GifOnly = true;
+            badHeight.GifHeight = 1440;
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badHeight, out _));
+
+            // Unparseable numeric value flagged during CLI parsing
+            LogAssert.Expect(LogType.Warning, new Regex(@"-babinskiGifFps"));
+            CaptureCliOptions unparseableFps = BabinskiStudioCli.ParseCommandLineArgs(new[] { "-babinskiGifOnly", "-babinskiGifFps=abc" });
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(unparseableFps, out _));
+
+            // File name traversal / invalid extension / Windows reserved name
+            string[] badNames =
+            {
+                "../escape.gif",
+                "sub/out.gif",
+                @"sub\out.gif",
+                "out.png",
+                "CON.gif",
+                "CON.extra.gif",
+                "bad:name.gif",
+                "trailing.gif "
+            };
+            for (int i = 0; i < badNames.Length; i++)
+            {
+                CaptureCliOptions badNameOpt = CaptureCliOptions.Default;
+                badNameOpt.GifOnly = true;
+                badNameOpt.GifFileName = badNames[i];
+                Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badNameOpt, out _), $"Expected rejection for '{badNames[i]}'.");
+            }
+
+            // Camera preset validation
+            CaptureCliOptions validDefaultCam = CaptureCliOptions.Default;
+            validDefaultCam.GifOnly = true;
+            validDefaultCam.GifCamera = "Default";
+            Assert.IsTrue(BabinskiStudioCli.ValidateGifOptions(validDefaultCam, out string camErr), camErr);
+
+            CaptureCliOptions badCam = CaptureCliOptions.Default;
+            badCam.GifOnly = true;
+            badCam.GifCamera = "NotACamera";
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(badCam, out _));
+
+            CaptureCliOptions numericCam = CaptureCliOptions.Default;
+            numericCam.GifOnly = true;
+            numericCam.GifCamera = "1";
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(numericCam, out _));
+
+            CaptureCliOptions commaCam = CaptureCliOptions.Default;
+            commaCam.GifOnly = true;
+            commaCam.GifCamera = "Side, ThreeQuarter";
+            Assert.IsFalse(BabinskiStudioCli.ValidateGifOptions(commaCam, out _));
+        }
+
+        [Test]
+        public void ComputeGifSimulationStepping_NeverExceedsPhysicsMaxSubstepWindowForAllValidFps()
+        {
+            SolverConfig defaultCfg = SolverConfig.Default;
+            float maxPhysicsWindowSec = defaultCfg.MaxSubstepsPerFrame * defaultCfg.FixedSubstepDt;
+            const float runnerDtClampSec = 0.05f;
+
+            for (int fps = 10; fps <= 30; fps++)
+            {
+                BabinskiStudioCli.ComputeGifSimulationStepping(fps, out int captureFramerate, out int intervalFrames);
+                Assert.GreaterOrEqual(intervalFrames, 2, $"fps={fps}");
+                Assert.AreEqual(fps * intervalFrames, captureFramerate, $"fps={fps}");
+                Assert.GreaterOrEqual(captureFramerate, 48, $"fps={fps} captureFramerate={captureFramerate}");
+                Assert.LessOrEqual(captureFramerate, 72, $"fps={fps} captureFramerate={captureFramerate}");
+
+                float simDt = 1.0f / captureFramerate;
+                Assert.LessOrEqual(simDt, maxPhysicsWindowSec + 1e-6f, $"fps={fps} simDt={simDt}");
+                Assert.LessOrEqual(simDt, runnerDtClampSec, $"fps={fps} simDt={simDt}");
+            }
+        }
+
+        [Test]
+        public void VerificationCaptureReport_JsonUtilityRoundTrip_PreservesGifPathAndMetadata()
+        {
+            VerificationCaptureReport original = new VerificationCaptureReport
+            {
+                Status = "PASS",
+                ExitCode = 0,
+                MotionPreset = "SuddenTurn90",
+                GifPath = "output/motion_SuddenTurn90.gif",
+                GifInfo = new GifCaptureMetadata
+                {
+                    Enabled = true,
+                    FileName = "motion_SuddenTurn90.gif",
+                    FilePath = "output/motion_SuddenTurn90.gif",
+                    Width = 1280,
+                    Height = 720,
+                    Fps = 25,
+                    FrameCount = 75,
+                    DurationSeconds = 3.0f,
+                    FileSizeBytes = 2345678L,
+                    EncodeMilliseconds = 1420L,
+                    CameraPreset = "Default",
+                    CaptureMsaaSamples = 4,
+                    PaletteColorCount = 255
+                }
+            };
+
+            string json = JsonUtility.ToJson(original);
+            VerificationCaptureReport roundTripped = JsonUtility.FromJson<VerificationCaptureReport>(json);
+
+            Assert.AreEqual(original.GifPath, roundTripped.GifPath);
+            Assert.IsTrue(roundTripped.GifInfo.Enabled);
+            Assert.AreEqual("motion_SuddenTurn90.gif", roundTripped.GifInfo.FileName);
+            Assert.AreEqual(1280, roundTripped.GifInfo.Width);
+            Assert.AreEqual(720, roundTripped.GifInfo.Height);
+            Assert.AreEqual(25, roundTripped.GifInfo.Fps);
+            Assert.AreEqual(75, roundTripped.GifInfo.FrameCount);
+            Assert.AreEqual(3.0f, roundTripped.GifInfo.DurationSeconds, 1e-4f);
+            Assert.AreEqual(2345678L, roundTripped.GifInfo.FileSizeBytes);
+            Assert.AreEqual(1420L, roundTripped.GifInfo.EncodeMilliseconds);
+            Assert.AreEqual("Default", roundTripped.GifInfo.CameraPreset);
+            Assert.AreEqual(4, roundTripped.GifInfo.CaptureMsaaSamples);
+            Assert.AreEqual(255, roundTripped.GifInfo.PaletteColorCount);
         }
     }
 }
