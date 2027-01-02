@@ -48,25 +48,37 @@ namespace Babinski.Physics.Config
         /// <summary>無応力ダルブー曲率 Omega^0 [rad/m]（物理純粋派の基準はゼロ直線）。</summary>
         public float3 RestDarbouxCurvature;
 
-        public static HairProfile Default => new HairProfile
+        public static HairProfile Default =>
+            HairBundlePhysicsSpec.Default.ToHairProfile(
+                HairBundlePhysicsSpec.ReferenceRodCount,
+                segmentsPerRod: 20,
+                lengthMeters: 0.40f,
+                wetness: 0.0f);
+
+        /// <summary>
+        /// 束全体の剛性・断面積を保存したまま目標ガイドロッド本数へスケーリングしたコピーを返す。
+        /// 同一本数の場合は一切の丸めを変えずにそのまま返す（0-ULP）。
+        /// </summary>
+        public HairProfile WithScaledRodCount(int targetRodCount)
         {
-            RodCount = 16,
-            SegmentsPerRod = 20,
-            LengthMeters = 0.40f,
-            TotalMassKg = 0.090f,
-            MassTipRatio = 0.25f,
-            BendingStiffnessRoot = 1.2e-3f,
-            BendingStiffnessTip = 3.0e-5f,
-            StiffnessScale = 1.0f,
-            StiffnessDecayLength = 0.22f,
-            TwistToBendRatio = 0.60f,
-            Wetness = 0.0f,
-            RootRadiusMeters = 0.008f,
-            MidRadiusMeters = 0.015f,
-            TipRadiusMeters = 0.012f,
-            TieDiskRadiusMeters = 0.012f,
-            RestDarbouxCurvature = float3.zero
-        };
+            int oldR = math.max(1, RodCount);
+            int newR = math.max(1, targetRodCount);
+            if (oldR == newR)
+            {
+                return this;
+            }
+
+            double ratio = (double)oldR / (double)newR;
+            double sqrtRatio = math.sqrt(ratio);
+            HairProfile result = this;
+            result.RodCount = newR;
+            result.BendingStiffnessRoot = (float)((double)result.BendingStiffnessRoot * ratio);
+            result.BendingStiffnessTip = (float)((double)result.BendingStiffnessTip * ratio);
+            result.RootRadiusMeters = (float)((double)result.RootRadiusMeters * sqrtRatio);
+            result.MidRadiusMeters = (float)((double)result.MidRadiusMeters * sqrtRatio);
+            result.TipRadiusMeters = (float)((double)result.TipRadiusMeters * sqrtRatio);
+            return result.Sanitized();
+        }
 
         /// <summary>1セグメントの自然長 l [m]。</summary>
         public float SegmentLength => LengthMeters / math.max(1, SegmentsPerRod);

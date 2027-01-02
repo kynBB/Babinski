@@ -58,7 +58,7 @@ namespace Babinski.Unity.Harness
         [SerializeField] private Transform _externalTieTransform;
 
         [Header("Topology (Rebuilt on Reset)")]
-        [Range(1, 24)]
+        [Range(StudioPhysicsPreset.MinRodCount, StudioPhysicsPreset.MaxRodCount)]
         [SerializeField] private int _rodCount = 16;
         [Range(8, 32)]
         [SerializeField] private int _segmentsPerRod = 20;
@@ -173,7 +173,20 @@ namespace Babinski.Unity.Harness
         public RuntimeKpiSnapshot LatestKpi => _latestKpi;
         public bool IsGustActive => _gustRemainingSeconds > 0.0f;
 
-        public int RodCount => _rodCount;
+        public int RodCount
+        {
+            get => _rodCount;
+            set
+            {
+                int clamped = math.clamp(value, StudioPhysicsPreset.MinRodCount, StudioPhysicsPreset.MaxRodCount);
+                if (clamped != _rodCount)
+                {
+                    _rodCount = clamped;
+                    ApplyRuntimeSolverConfig();
+                    ApplyRuntimeProfile();
+                }
+            }
+        }
         public int SegmentsPerRod => _segmentsPerRod;
 
         public float LengthMeters
@@ -546,6 +559,61 @@ namespace Babinski.Unity.Harness
         {
             _isPaused = true;
             _pendingSingleSubsteps++;
+        }
+
+        /// <summary>
+        /// 一時停止状態で指定固定刻み幅 <paramref name="fixedDeltaTime"/> だけ 1 フレーム分の物理ステップと
+        /// 内部姿勢キャッシュ（<see cref="CurrentMotionSample"/>・<see cref="LastBodySdfRigPair"/>・KPI）を同期更新する。
+        /// 検証リプレイ CLI でフレームレート揺らぎを排除し、ヘアゴム・ベース髪・GPU 展開と完全同期させるために使用する。
+        /// </summary>
+        public int StepPausedFrame(float fixedDeltaTime)
+        {
+            if (fixedDeltaTime <= 0.0f || !math.isfinite(fixedDeltaTime) || !EnsureSolverCreated())
+            {
+                return 0;
+            }
+
+            if (!_hasInitializedPose)
+            {
+                ResetSimulation();
+                if (!_hasInitializedPose)
+                {
+                    return 0;
+                }
+            }
+
+            MotionFrameSample candidateSample = EvaluateCurrentPose(_motionTime + fixedDeltaTime, captureFreshBonePose: true);
+            TieFramePair tiePair = new TieFramePair(_prevMotionSample.TieFrame, candidateSample.TieFrame);
+            BodySdfRigPair visualBodySdf = BuildVisualBodySdfRigPair(_prevMotionSample, candidateSample);
+            BodySdfRigPair solverBodySdf = _enableBodySdfCollision ? visualBodySdf : BodySdfRigPair.Empty;
+            WindField wind = BuildWindField();
+            _lastWindField = wind;
+            _lastStage2Input = Stage2Input.Empty;
+
+            _stepStopwatch.Restart();
+            int executedSubsteps = _solver.StepFrame(fixedDeltaTime, tiePair, solverBodySdf, wind, Stage2Input.Empty);
+            _stepStopwatch.Stop();
+            float stepMs = (float)_stepStopwatch.Elapsed.TotalMilliseconds;
+
+            if (executedSubsteps > 0)
+            {
+                _motionTime += fixedDeltaTime;
+                _unconsumedMotionDt = 0.0f;
+                _prevMotionSample = candidateSample;
+                _currMotionSample = candidateSample;
+                _lastAppliedTieFrame = candidateSample.TieFrame;
+                if (_hasBonePoseSnapshot)
+                {
+                    _prevBonePose = _currBonePose;
+                }
+
+                _lastBodySdfRigPair = visualBodySdf;
+                _lastBodySdfEvalTau = 1.0f;
+                RecordTipLateralHistory(fixedDeltaTime);
+            }
+
+            UpdateKpiSnapshot(stepMs, executedSubsteps);
+            return executedSubsteps;
         }
 
         public void ResetSimulation(bool applyFigureEightPerturbation = false)
@@ -1054,6 +1122,8 @@ namespace Babinski.Unity.Harness
         private SolverConfig BuildSolverConfig()
         {
             SolverConfig config = SolverConfig.Default;
+            int clampedRods = math.clamp(_rodCount, StudioPhysicsPreset.MinRodCount, StudioPhysicsPreset.MaxRodCount);
+            HairBundlePhysicsSpec.Default.ApplyToSolverConfig(ref config, clampedRods);
             config.BodyStaticFriction = _bodyStaticFriction;
             config.BodyDynamicFriction = math.min(_bodyDynamicFriction, _bodyStaticFriction);
             config.SmoothMinK = BodySmoothMinK;
@@ -1139,18 +1209,23 @@ namespace Babinski.Unity.Harness
 
         private HairProfile BuildHairProfile()
         {
-            HairProfile profile = HairProfile.Default;
-            profile.RodCount = math.clamp(_rodCount, 1, 24);
-            profile.SegmentsPerRod = math.clamp(_segmentsPerRod, 4, 32);
+            int clampedRods = math.clamp(_rodCount, StudioPhysicsPreset.MinRodCount, StudioPhysicsPreset.MaxRodCount);
+            int clampedSegs = math.clamp(_segmentsPerRod, 4, 32);
             // 設計の結び目〜毛先長レンジ（0.25 - 0.55 m）へ揃える（HairProfile.Sanitized 側は合成テスト用に広めの安全下限を保持）
-            profile.LengthMeters = math.clamp(_lengthMeters, MinLengthMeters, MaxLengthMeters);
+            float clampedLength = math.clamp(_lengthMeters, MinLengthMeters, MaxLengthMeters);
+            float clampedWetness = math.clamp(_wetness, 0.0f, 1.0f);
+
+            HairProfile profile = HairBundlePhysicsSpec.Default.ToHairProfile(
+                clampedRods,
+                clampedSegs,
+                clampedLength,
+                clampedWetness);
 
             // design_spec_v2 §3.3: 長さ変更時はセグメント長 l と総質量 M_total を比例更新する
             float lengthRatio = _scaleMassWithLength ? (profile.LengthMeters / ReferenceLengthMeters) : 1.0f;
             profile.TotalMassKg = math.clamp(_totalMassKg * lengthRatio, 0.02f, 0.30f);
 
             profile.StiffnessScale = math.clamp(_stiffnessScale, 0.2f, 3.0f);
-            profile.Wetness = math.clamp(_wetness, 0.0f, 1.0f);
             profile.TieDiskRadiusMeters = math.clamp(_tieDiskRadiusMeters, 0.005f, 0.025f);
             return profile;
         }

@@ -149,6 +149,70 @@ namespace Babinski.Physics.Config
     }
 
     /// <summary>
+    /// PC 性能に応じて切り替えるガイドロッド本数の品質プリセット。
+    /// </summary>
+    public enum GuideRodQualityPreset : byte
+    {
+        Standard16 = 0,
+        High32 = 1,
+        Ultra64 = 2,
+        Extreme128 = 3,
+        Custom = 255
+    }
+
+    /// <summary>
+    /// <see cref="GuideRodQualityPreset"/> とガイドロッド本数の相互変換ヘルパー（Zero-GC）。
+    /// </summary>
+    public static class GuideRodQualityPresetUtility
+    {
+        public static readonly int[] StandardRodCounts = { 16, 32, 64, 128 };
+
+        public static readonly GuideRodQualityPreset[] StandardPresets =
+        {
+            GuideRodQualityPreset.Standard16,
+            GuideRodQualityPreset.High32,
+            GuideRodQualityPreset.Ultra64,
+            GuideRodQualityPreset.Extreme128
+        };
+
+        public static int GetRodCount(GuideRodQualityPreset preset)
+        {
+            switch (preset)
+            {
+                case GuideRodQualityPreset.Standard16: return 16;
+                case GuideRodQualityPreset.High32: return 32;
+                case GuideRodQualityPreset.Ultra64: return 64;
+                case GuideRodQualityPreset.Extreme128: return 128;
+                default: return HairBundlePhysicsSpec.ReferenceRodCount;
+            }
+        }
+
+        public static GuideRodQualityPreset FromRodCount(int rodCount)
+        {
+            switch (rodCount)
+            {
+                case 16: return GuideRodQualityPreset.Standard16;
+                case 32: return GuideRodQualityPreset.High32;
+                case 64: return GuideRodQualityPreset.Ultra64;
+                case 128: return GuideRodQualityPreset.Extreme128;
+                default: return GuideRodQualityPreset.Custom;
+            }
+        }
+
+        public static string GetDisplayName(GuideRodQualityPreset preset)
+        {
+            switch (preset)
+            {
+                case GuideRodQualityPreset.Standard16: return "16";
+                case GuideRodQualityPreset.High32: return "32";
+                case GuideRodQualityPreset.Ultra64: return "64";
+                case GuideRodQualityPreset.Extreme128: return "128";
+                default: return "Custom";
+            }
+        }
+    }
+
+    /// <summary>
     /// Babinski スタジオの物理パラメータプリセット（すべて SI 単位系: m / kg / s）。
     /// </summary>
     public struct StudioPhysicsPreset
@@ -167,7 +231,7 @@ namespace Babinski.Physics.Config
         public const int MaxActiveStrandCount = 12000;
 
         public const int MinRodCount = 1;
-        public const int MaxRodCount = 24;
+        public const int MaxRodCount = 128;
 
         public const int MinSegmentsPerRod = 4;
         public const int MaxSegmentsPerRod = 32;
@@ -234,8 +298,7 @@ namespace Babinski.Physics.Config
         public HairProfile ToHairProfile(in HairProfile baseProfile, float tieDiskRadiusMeters)
         {
             StudioPhysicsPreset p = Sanitized();
-            HairProfile result = baseProfile;
-            result.RodCount = p.RodCount;
+            HairProfile result = baseProfile.WithScaledRodCount(p.RodCount);
             result.SegmentsPerRod = p.SegmentsPerRod;
             result.LengthMeters = p.LengthMeters;
 
@@ -255,11 +318,12 @@ namespace Babinski.Physics.Config
         }
 
         /// <summary>
-        /// 物理プリセットの摩擦・クリアランス・SmoothMinK を <see cref="SolverConfig"/> へ反映する。
+        /// 物理プリセットの摩擦・クリアランス・SmoothMinK および本数非依存コンプライアンスを <see cref="SolverConfig"/> へ反映する。
         /// </summary>
         public void ApplyToSolverConfig(ref SolverConfig config, float smoothMinK)
         {
             StudioPhysicsPreset p = Sanitized();
+            config = config.WithScaledRodCount(p.RodCount, HairBundlePhysicsSpec.ReferenceRodCount);
             config.BodyStaticFriction = p.BodyStaticFriction;
             config.BodyDynamicFriction = p.BodyDynamicFriction;
             config.BodySurfaceClearanceMeters = p.BodySurfaceClearanceMeters;

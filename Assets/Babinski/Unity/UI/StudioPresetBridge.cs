@@ -205,6 +205,7 @@ namespace Babinski.Unity.UI
 
             if (runner != null)
             {
+                runner.RodCount = p.Physics.RodCount;
                 runner.LengthMeters = p.Physics.LengthMeters;
                 runner.StiffnessScale = p.Physics.StiffnessScale;
                 runner.Wetness = p.Physics.Wetness;

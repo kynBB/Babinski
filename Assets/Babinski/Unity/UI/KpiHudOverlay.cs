@@ -90,6 +90,13 @@ namespace Babinski.Unity.UI
             "撫でる (3)",
             "頭を振る (4)"
         };
+        private static readonly string[] GuideRodQualityLabels =
+        {
+            "16",
+            "32",
+            "64",
+            "128"
+        };
 
         private struct SliderLabelCache
         {
@@ -1032,6 +1039,35 @@ namespace Babinski.Unity.UI
                     " deg",
                     isRepaint);
             }
+
+            // 6. ガイドロッド品質プリセット（PC 性能に応じた本数可変切替・束全体物理量保存）
+            GUILayout.Space(2.0f);
+            GUILayout.Label("Guide Rods (Quality):", richLabel);
+            GUILayout.BeginHorizontal();
+            int currentRodCount = _runner.RodCount;
+            int[] rodPresets = GuideRodQualityPresetUtility.StandardRodCounts;
+            for (int i = 0; i < rodPresets.Length; i++)
+            {
+                int count = rodPresets[i];
+                Color prev = GUI.color;
+                if (currentRodCount == count)
+                {
+                    GUI.color = SelectedPresetColor;
+                }
+
+                if (GUILayout.Button(GuideRodQualityLabels[i]))
+                {
+                    _runner.RodCount = count;
+                    if (_visualizer != null)
+                    {
+                        _visualizer.ClearTrailHistory();
+                    }
+                }
+
+                GUI.color = prev;
+            }
+
+            GUILayout.EndHorizontal();
         }
 
         private void DrawAppearanceAndPresetsSection(GUIStyle richLabel)
